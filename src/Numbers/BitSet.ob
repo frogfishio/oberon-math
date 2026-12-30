@@ -1,0 +1,196 @@
+(** Sets of whole numbers from 0, without the upper bound of 63 that SET has.
+    A set is a plain value: a new variable is empty, assignment copies, and
+    there is nothing to close. Results come last and may also be an operand.
+
+    Where `oberon doc` shows Set = Bits.Set, Bits is a private module
+    of this package. Use the name on the left. *)
+MODULE Numbers.BitSet;
+IMPORT Bits := Numbers.Internal.Bits, Numbers.Internal.Words, Text;
+
+CONST
+  (** What Next and Last give when there is no such member, and where Next starts. *)
+  None* = -1;
+  (** The largest number that can be a member. *)
+  MaxMember* = 9223372036854775806;  (* LIMITS.md#member-of-a-set *)
+
+TYPE
+  (** Whole numbers from 0 to MaxMember, each in it or not. A plain value: a new set is empty, assignment copies, and there is
+      nothing to close. The memory grows with the members that are there and not with the largest number. *)
+  Set* = Bits.Set;
+
+(* ---- Members ---- *)
+
+(** No members any more. *)
+PROCEDURE Clear*(VAR s: Set);
+VAR empty: Set;
+BEGIN s := empty
+END Clear;
+
+(** As with IN, a number that cannot be a member is not one. *)
+PROCEDURE Contains*(s: Set; member: INTEGER): BOOLEAN;
+RETURN (member >= 0) & (member MOD 64 IN Bits.Word(s, member DIV 64))
+END Contains;
+
+(** Add first, first + 1 and so on to last. Nothing if last < first. As with
+    INCL, a number that cannot be a member traps. *)
+PROCEDURE IncludeRange*(VAR s: Set; first, last: INTEGER);
+VAR w, top: INTEGER;
+
+  PROCEDURE Part(w: INTEGER): SET;
+  VAR from, to: INTEGER;
+  BEGIN
+    from := first - 64 * w; to := last - 64 * w;
+    IF from < 0 THEN from := 0 END; IF to > 63 THEN to := 63 END;  (* LIMITS.md#whole-numbers-in-64-bits *)
+    IF (from > 63) OR (to < 0) THEN from := 1; to := 0 END  (* LIMITS.md#whole-numbers-in-64-bits *)
+  RETURN {from..to}
+  END Part;
+
+  PROCEDURE Long(w, top: INTEGER);
+  VAR f: Bits.Filler; more: Set;
+  BEGIN WHILE w <= top DO Bits.Put(f, w, Part(w)); INC(w) END; Bits.Finish(f, more); Bits.Combine(s, more, Bits.Join, s)
+  END Long;
+
+BEGIN
+  IF first <= last THEN
+    ASSERT((first >= 0) & (last <= MaxMember));
+    FOR w := 0 TO Bits.Inner - 1 DO Bits.Change(s, w, Part(w), {}) END;
+    IF last >= Bits.Limit THEN
+      top := last DIV 64; w := Bits.Larger(first DIV 64, Bits.Inner);
+      IF w = top THEN Bits.Change(s, w, Part(w), {})
+      ELSE Long(w, top)
+      END
+    END
+  END
+END IncludeRange;
+
+(** Add a member. A number below 0 or above MaxMember stops the program. *)
+PROCEDURE Include*(VAR s: Set; member: INTEGER);
+BEGIN ASSERT((member >= 0) & (member <= MaxMember)); Bits.Change(s, member DIV 64, {member MOD 64}, {})
+END Include;
+
+(** Take a member away. A number that is no member changes nothing, but one below 0 or above MaxMember stops the program. *)
+PROCEDURE Exclude*(VAR s: Set; member: INTEGER);
+BEGIN ASSERT((member >= 0) & (member <= MaxMember)); Bits.Change(s, member DIV 64, {}, {member MOD 64})
+END Exclude;
+
+(** The number of members. *)
+PROCEDURE Count*(s: Set): INTEGER;
+VAR w, count: INTEGER; p: Bits.Walk;
+BEGIN
+  count := 0; FOR w := 0 TO Bits.Inner - 1 DO INC(count, Words.Members(Bits.Word(s, w))) END;
+  Bits.Start(s, Bits.Inner, p); WHILE p.more DO INC(count, Words.Members(p.word)); Bits.Step(s, p) END
+RETURN count
+END Count;
+
+(** The least member greater than after, or None. Start with None:
+    i := BitSet.Next(s, BitSet.None);
+    WHILE i # BitSet.None DO ...; i := BitSet.Next(s, i) END *)
+PROCEDURE Next*(s: Set; after: INTEGER): INTEGER;
+VAR w, found: INTEGER; word: SET; p: Bits.Walk;
+BEGIN
+  found := None; IF after < 0 THEN after := None END;
+  IF after < MaxMember THEN
+    INC(after); w := after DIV 64; word := Bits.Word(s, w) * {after MOD 64..63}; INC(w);
+    WHILE (word = {}) & (w < Bits.Inner) DO word := Bits.Word(s, w); INC(w) END;
+    IF word = {} THEN Bits.Start(s, w, p); IF p.more THEN word := p.word; w := p.number + 1 END END;
+    IF word # {} THEN found := 64 * (w - 1) + Words.Lowest(word) END
+  END
+RETURN found
+END Next;
+
+(** The greatest member, or None. *)
+PROCEDURE Last*(s: Set): INTEGER;
+VAR w, found: INTEGER;
+BEGIN
+  found := None; w := Bits.Top(s); WHILE (w > 0) & (Bits.Word(s, w) = {}) DO DEC(w) END;
+  IF Bits.Word(s, w) # {} THEN found := 64 * w + Words.Highest(Bits.Word(s, w)) END
+RETURN found
+END Last;
+
+(* ---- Two sets ---- *)
+
+(** The members of a or of b. In this call and those below, result may be the same variable as a or b. *)
+PROCEDURE Union*(a, b: Set; VAR result: Set);
+BEGIN Bits.Combine(a, b, Bits.Join, result)
+END Union;
+
+(** The members of both. *)
+PROCEDURE Intersection*(a, b: Set; VAR result: Set);
+BEGIN Bits.Combine(a, b, Bits.Meet, result)
+END Intersection;
+
+(** The members of a that are not in b. *)
+PROCEDURE Difference*(a, b: Set; VAR result: Set);
+BEGIN Bits.Combine(a, b, Bits.Less, result)
+END Difference;
+
+(** The members of exactly one of the two. *)
+PROCEDURE SymmetricDifference*(a, b: Set; VAR result: Set);
+BEGIN Bits.Combine(a, b, Bits.Either, result)
+END SymmetricDifference;
+
+(** There are no members. *)
+PROCEDURE IsEmpty*(s: Set): BOOLEAN;
+RETURN Next(s, None) = None
+END IsEmpty;
+
+(** Every member of a is in b. *)
+PROCEDURE IsSubset*(a, b: Set): BOOLEAN;
+VAR w: INTEGER; p, q: Bits.Walk; x, y: SET;
+BEGIN
+  w := 0; WHILE (w < Bits.Inner) & (Bits.Word(a, w) - Bits.Word(b, w) = {}) DO INC(w) END; x := {}; y := {};
+  IF w = Bits.Inner THEN Bits.Start(a, Bits.Inner, p); Bits.Start(b, Bits.Inner, q); WHILE (x - y = {}) & Bits.Both(a, b, p, q, w, x, y) DO END ELSE x := {0} END
+RETURN x - y = {}
+END IsSubset;
+
+(** Both have the same members. *)
+PROCEDURE Equal*(a, b: Set): BOOLEAN;
+RETURN IsSubset(a, b) & IsSubset(b, a)
+END Equal;
+
+(** No number is in both. *)
+PROCEDURE IsDisjoint*(a, b: Set): BOOLEAN;
+VAR w: INTEGER; p, q: Bits.Walk; x, y: SET;
+BEGIN
+  w := 0; WHILE (w < Bits.Inner) & (Bits.Word(a, w) * Bits.Word(b, w) = {}) DO INC(w) END; x := {}; y := {};
+  IF w = Bits.Inner THEN Bits.Start(a, Bits.Inner, p); Bits.Start(b, Bits.Inner, q); WHILE (x * y = {}) & Bits.Both(a, b, p, q, w, x, y) DO END ELSE x := {0}; y := {0} END
+RETURN x * y = {}
+END IsDisjoint;
+
+(* ---- Other forms ---- *)
+
+(** A set of the language as a Set: its members 0 to 63. *)
+PROCEDURE FromSet*(small: SET; VAR s: Set);
+BEGIN Clear(s); Bits.Change(s, 0, small, {})
+END FromSet;
+
+(** The numbers of the TRUE elements. The quick way to fill a large set. *)
+PROCEDURE FromFlags*(flags: ARRAY OF BOOLEAN; VAR s: Set);
+VAR i: INTEGER; word: SET; filler: Bits.Filler;
+BEGIN
+  word := {};
+  FOR i := 0 TO LEN(flags) - 1 DO
+    IF flags[i] THEN INCL(word, i MOD 64) END;
+    IF (i MOD 64 = 63) OR (i = LEN(flags) - 1) THEN Bits.Fill(filler, word); word := {} END
+  END;
+  Bits.Finish(filler, s)
+END FromFlags;
+
+(** The members in order as text, such as "{0, 3, 5..9}". *)
+PROCEDURE Format*(s: Set): STRING;
+VAR text: STRING; first, last, next: INTEGER;
+BEGIN
+  text := "{"; first := Next(s, None);
+  WHILE first # None DO
+    last := first; next := Next(s, last);
+    WHILE next = last + 1 DO last := next; next := Next(s, last) END;
+    text := text + Text.FromInt(first);
+    IF last = first + 1 THEN text := text + (", " + Text.FromInt(last))
+    ELSIF last > first THEN text := text + (".." + Text.FromInt(last))
+    END;
+    IF next # None THEN text := text + ", " END;
+    first := next
+  END
+RETURN text + "}"
+END Format;
+END Numbers.BitSet.

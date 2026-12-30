@@ -1,0 +1,65 @@
+MODULE Times;
+(* The time of the hardest whole numbers and of the largest exact tests. *)
+IMPORT N := Numbers, I := Numbers.Integers, R := Numbers.Residues, H := Numbers.Tests, D := Numbers.Distributions, U := Numbers.Statistics, Draws, Time, Text, IO, C := IO.Console;
+
+VAR clock: Time.Clock; start: Time.Instant; times: ARRAY 20 OF REAL; x, y, tiedX, tiedY: ARRAY 2000 OF REAL;
+
+PROCEDURE Stop(i: INTEGER);
+VAR took: Time.Duration;
+BEGIN ASSERT(Time.Since(clock, start, took)); times[i] := FLT(Time.InNanoseconds(took)) / 1.0E+6 END Stop;
+
+PROCEDURE Say(name: STRING);
+BEGIN
+  ASSERT(U.Sort(times, LEN(times)) = N.Ok); ASSERT(C.PrintLine(name + (": median " + (Text.FromReal(times[LEN(times) DIV 2]) + (" ms, longest " + Text.FromReal(times[LEN(times) - 1]))))) = IO.Ok)
+END Say;
+
+(* Logarithms modulo 2 q + 1 for primes q below a bound. *)
+PROCEDURE Logarithms*(bound: INTEGER);
+VAR i, q, g, k, v: INTEGER;
+BEGIN
+  Draws.Seed(1); q := bound;
+  FOR i := 0 TO LEN(times) - 1 DO
+    REPEAT ASSERT(I.PreviousPrime(q, q) = N.Ok) UNTIL I.IsPrime(2 * q + 1); ASSERT(R.PrimitiveRoot(2 * q + 1, g) = N.Ok); k := Draws.Whole(1, 2 * q - 1);
+    Time.Now(clock, start); ASSERT(R.Logarithm(g, I.PowerMod(g, k, 2 * q + 1), 2 * q + 1, v) = N.Ok); Stop(i); ASSERT(v = k)
+  END;
+  Say("Logarithm, " + Text.FromInt(bound))
+END Logarithms;
+
+(* Products of two primes near 3e9. *)
+PROCEDURE Factors*;
+VAR i, p, q: INTEGER; f: I.Factors;
+BEGIN
+  p := 3000000000;
+  FOR i := 0 TO LEN(times) - 1 DO
+    ASSERT(I.PreviousPrime(p, q) = N.Ok); ASSERT(I.PreviousPrime(q, p) = N.Ok); Time.Now(clock, start); ASSERT(I.Factor(p * q, f) = N.Ok); Stop(i); ASSERT((f.prime[0] = p) & (f.prime[1] = q))
+  END;
+  Say("Factor")
+END Factors;
+
+(* The exact tests at their limits. *)
+PROCEDURE Tests*;
+VAR k, i: INTEGER; d: D.Distribution; r: H.Result; name: STRING;
+BEGIN
+  Draws.Seed(1); FOR i := 0 TO LEN(x) - 1 DO x[i] := Draws.Even(0.0, 1.0); y[i] := Draws.Even(0.0, 1.0); tiedX[i] := FLT(FLOOR(200.0 * x[i])); tiedY[i] := FLT(FLOOR(200.0 * y[i])) END; ASSERT(D.Uniform(0.0, 1.0, d) = N.Ok);
+  FOR k := 0 TO 8 DO
+    FOR i := 0 TO LEN(times) - 1 DO
+      Time.Now(clock, start);
+      CASE k OF
+        0: name := "MannWhitney, 50 and 50"; ASSERT(H.MannWhitney(x, 50, y, 50, r) = N.Ok)
+      | 1: name := "MannWhitney, 8 and 992"; ASSERT(H.MannWhitney(x, 8, y, 992, r) = N.Ok)
+      | 3: name := "MannWhitney, 50 and 50 with ties"; ASSERT(H.MannWhitney(tiedX, 50, tiedY, 50, r) = N.Ok)
+      | 4: name := "MannWhitney, 8 and 992 with ties"; ASSERT(H.MannWhitney(tiedX, 8, tiedY, 992, r) = N.Ok)
+      | 2: name := "Wilcoxon, 200"; ASSERT(H.Wilcoxon(x, y, 200, r) = N.Ok)
+      | 5: name := "KolmogorovSmirnov, 2000"; ASSERT(H.KolmogorovSmirnov(x, 2000, d, r) = N.Ok)
+      | 6: name := "KolmogorovSmirnovTwo, 1000 and 1000"; ASSERT(H.KolmogorovSmirnovTwo(x, 1000, y, 1000, r) = N.Ok)
+      | 7: name := "Wilcoxon, 200 with ties"; ASSERT(H.Wilcoxon(tiedX, tiedY, 200, r) = N.Ok)
+      | 8: name := "KolmogorovSmirnovTwo, 1000 and 1000 with ties"; ASSERT(H.KolmogorovSmirnovTwo(tiedX, 1000, tiedY, 1000, r) = N.Ok)
+      END;
+      ASSERT(r.exact); Stop(i)
+    END;
+    Say(name)
+  END
+END Tests;
+
+BEGIN Time.System(clock)
+END Times.

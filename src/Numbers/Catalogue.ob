@@ -1,0 +1,241 @@
+(** All graphs of an order without a clique of one size and an independent set
+    of another, each once: no two are the same but for the names of their
+    vertices. Start begins with the graph without vertices, and Extend goes on
+    to graphs with one vertex more.
+    Every graph of the next order is one of this order with a vertex added in
+    some way. Each way is tried. To meet every graph once, the method is again
+    McKay's: a graph counts only if the vertex just added is the one that its
+    canonical form would take away. *)
+MODULE Numbers.Catalogue;
+IMPORT Edges := Numbers.Internal.Edges, Common := Numbers, Sentences := Numbers.Text, Numbers.Internal.Words, Numbers.Internal.Arrays, Numbers.List, Numbers.Graph, Numbers.Graph6, Numbers.Symmetry;
+
+CONST
+  (** The call did what it says. With any other status its results are unchanged, unless their description says more. *)
+  Ok* = Common.Ok;
+  (** The limit was reached, and the catalogue is unchanged. *)
+  Unfinished* = Common.Unfinished;
+  (** More than MaxOrder vertices. *)
+  TooLarge* = Common.TooLarge;
+  (** The computer has not enough memory for this. *)
+  NoMemory* = Common.NoMemory;
+  (** The counts do not agree: a fault in the library or the machine. *)
+  Internal* = Common.Internal;
+  (** No condition on the size of cliques, or of independent sets, for Start. *)
+  Any* = -1;
+  (** The largest number of vertices of the graphs. *)
+  MaxOrder* = 4096;  (* LIMITS.md#vertices-of-a-catalogue *)
+  Prime = 2147483647;
+
+TYPE
+  (** Steps is the work that ExtendWithin may take. A step is one pass over one row of a graph. Call Defaults first and then change
+      what you need. *)
+  Limits* = RECORD steps*: INTEGER END;            (* a step is one pass over one row of a graph *)
+
+  Bits = ARRAY MaxOrder DIV 64 OF SET;  (* LIMITS.md#whole-numbers-in-64-bits *)
+  Row = POINTER TO RECORD bits: Bits END;
+
+  (** All graphs of one order without a clique and without an independent set of the sizes given to Start, each once and in
+      canonical form. A plain value: assignment copies. *)
+  Catalogue* = RECORD clique, independent, order, count: INTEGER; rows, weights: List.List END;
+
+  Search = RECORD
+    old, new: Catalogue; row: ARRAY MaxOrder OF Row; words, steps, status: INTEGER;
+    ways, want, sum: INTEGER;                      (* see ExtendWithin *)
+    joined, apart: Bits;                    (* what the new vertex is joined to, and the rest so far *)
+    degree: ARRAY MaxOrder OF INTEGER;
+    hashes: List.List; first: INTEGER              (* the graphs found from the present one, from first on *)
+  END;
+
+(** What a status of this module means, in a sentence for a person. *)
+PROCEDURE Describe*(status: INTEGER): STRING;
+VAR text: STRING;
+BEGIN
+  IF status = Ok THEN text := "All graphs were found."
+  ELSIF status = Unfinished THEN text := "The search stopped at its limit."
+  ELSIF status = Internal THEN text := "The numbers of graphs do not agree. This is a fault in the library or the machine."
+  ELSE text := Sentences.Describe(status)
+  END
+RETURN text
+END Describe;
+
+(** Ten thousand million steps. *)
+PROCEDURE Defaults*(VAR limits: Limits);
+BEGIN limits.steps := 10000000000  (* LIMITS.md#steps-of-a-check *)
+END Defaults;
+
+(** The one graph without vertices. Graphs added by Extend will have no clique
+    of this size and no independent set of that size. A size is 1 or more, or Any
+    for no condition. Any other size, such as 0, is a programming error and stops
+    the program. *)
+PROCEDURE Start*(clique, independent: INTEGER; VAR c: Catalogue);
+VAR new: Catalogue;
+BEGIN
+  ASSERT((clique = Any) OR (clique >= 1)); ASSERT((independent = Any) OR (independent >= 1)); new.clique := clique; new.independent := independent;
+  new.count := 1; List.Add(new.weights, 1); c := new
+END Start;
+
+(** The number of vertices of its graphs. *)
+PROCEDURE Order*(c: Catalogue): INTEGER;
+RETURN c.order
+END Order;
+
+(** The number of graphs. 0 means that no graph of this order meets the conditions. *)
+PROCEDURE Count*(c: Catalogue): INTEGER;
+RETURN c.count
+END Count;
+
+PROCEDURE Width(c: Catalogue): INTEGER;
+RETURN (c.order + 63) DIV 64
+END Width;
+
+(** Graph number i, from 0 to Count - 1, in canonical form. *)
+PROCEDURE Get*(c: Catalogue; i: INTEGER; VAR g: Graph.Graph);
+VAR f: Edges.Filler; v, w, at: INTEGER;
+BEGIN
+  ASSERT((i >= 0) & (i < c.count)); Edges.StartFill(c.order, FALSE, f); at := i * c.order * Width(c);
+  FOR v := 0 TO c.order - 1 DO FOR w := 0 TO Width(c) - 1 DO Edges.Fill(f, v, w, BITS(List.Get(c.rows, at))); INC(at) END END; Edges.Finish(f, g)
+END Get;
+
+(** One line of graph6 for each graph, as nauty's programs read them. *)
+PROCEDURE Format*(c: Catalogue): STRING;
+VAR text: STRING; i: INTEGER; g: Graph.Graph;
+BEGIN text := ""; FOR i := 0 TO c.count - 1 DO Get(c, i, g); text := text + (Graph6.Format(g) + STR(0AX)) END
+RETURN text
+END Format;
+
+(* ---- Extending ---- *)
+
+PROCEDURE In(set: Bits; v: INTEGER): BOOLEAN;
+RETURN v MOD 64 IN set[v DIV 64]
+END In;
+
+(* Size members of set are all joined, or with wanted = FALSE, none are. *)
+PROCEDURE Has(VAR s: Search; set: Bits; size: INTEGER; wanted: BOOLEAN): BOOLEAN;
+VAR w, v, k: INTEGER; rest, next: Bits; found: BOOLEAN;
+BEGIN
+  found := size = 0; w := 0; rest := set;
+  WHILE ~found & (w < s.words) & (s.status = Ok) DO
+    IF rest[w] = {} THEN INC(w)
+    ELSE
+      v := 64 * w + Words.Lowest(rest[w]); EXCL(rest[w], v MOD 64);
+      IF s.steps = 0 THEN s.status := Unfinished ELSE DEC(s.steps) END;
+      FOR k := w TO s.words - 1 DO IF wanted THEN next[k] := rest[k] * s.row[v].bits[k] ELSE next[k] := rest[k] - s.row[v].bits[k] END END;
+      found := Has(s, next, size - 1, wanted)
+    END
+  END
+RETURN found
+END Has;
+
+PROCEDURE Hash(form: List.List): INTEGER;
+VAR i, h: INTEGER;
+BEGIN FOR i := 0 TO List.Count(form) - 1 DO h := (h * 1000003 + List.Get(form, i) MOD Prime) MOD 4398046511093 END
+RETURN h
+END Hash;
+
+(* 1 / x MOD Prime *)
+PROCEDURE Inverse(x: INTEGER): INTEGER;
+VAR power, result, e: INTEGER;
+BEGIN
+  power := x MOD Prime; result := 1; e := Prime - 2;
+  WHILE e > 0 DO IF ODD(e) THEN result := result * power MOD Prime END; power := power * power MOD Prime; e := e DIV 2 END
+RETURN result
+END Inverse;
+
+(* The new vertex, with number old.order, was joined in a way that the
+   conditions allow. Take the graph if this vertex is the one to take away
+   again, and no graph found from the present one is the same. The vertex to
+   take away is, of those with most neighbours, the one that comes last in the
+   canonical form, or one that an automorphism makes equal to it. *)
+PROCEDURE Found(VAR s: Search);
+VAR n, u, v, w, i, k, most, last, start: INTEGER; joined: SET; g: Graph.Graph; a: Symmetry.Analysis; none, form: List.List;
+  limits: Symmetry.Limits; f: Edges.Filler; same: BOOLEAN;
+BEGIN
+  INC(s.ways); n := s.old.order; most := 0; u := 0;
+  FOR w := 0 TO s.words - 1 DO most := most + Words.Members(s.joined[w]) END;
+  WHILE (u < n) & (s.degree[u] + ORD(In(s.joined, u)) <= most) DO INC(u) END;
+  IF u = n THEN
+    s.row[n].bits := s.joined;
+    FOR v := 0 TO n - 1 DO IF In(s.joined, v) THEN INCL(s.row[v].bits[n DIV 64], n MOD 64) END END;
+    Edges.StartFill(n + 1, FALSE, f); FOR v := 0 TO n DO FOR w := 0 TO n DIV 64 DO Edges.Fill(f, v, w, s.row[v].bits[w]) END END; Edges.Finish(f, g);  (* LIMITS.md#whole-numbers-in-64-bits *)
+    FOR v := 0 TO n - 1 DO EXCL(s.row[v].bits[n DIV 64], n MOD 64) END;
+    Symmetry.Defaults(limits); limits.steps := s.steps; i := Symmetry.AnalyseWithin(g, none, limits, a);
+    IF i = Symmetry.Ok THEN
+      DEC(s.steps, a.steps); last := n;
+      FOR v := 0 TO n - 1 DO
+        IF (s.degree[v] + ORD(In(s.joined, v)) = most) & (List.Get(a.places, v) > List.Get(a.places, last)) THEN last := v END
+      END;
+      IF List.Get(a.orbits, last) = List.Get(a.orbits, n) THEN
+        FOR v := 0 TO n DO FOR w := 0 TO n DIV 64 DO List.Add(form, ORD(Edges.Word(a.form, v, w))) END END;  (* LIMITS.md#whole-numbers-in-64-bits *)
+        i := s.first; same := FALSE;
+        WHILE ~same & (i < s.new.count) DO
+          IF List.Get(s.hashes, i) = Hash(form) THEN
+            start := i * List.Count(form); k := 0;
+            WHILE (k < List.Count(form)) & (List.Get(s.new.rows, start + k) = List.Get(form, k)) DO INC(k) END;
+            same := k = List.Count(form)
+          END;
+          INC(i)
+        END;
+        IF ~same THEN
+          List.Append(s.new.rows, form); List.Add(s.hashes, Hash(form)); INC(s.new.count);
+          k := 1; FOR i := 0 TO List.Count(a.factors) - 1 DO k := k * List.Get(a.factors, i) MOD Prime END;
+          List.Add(s.new.weights, Inverse(k)); s.sum := (s.sum + (n + 1) * Inverse(k)) MOD Prime
+        END
+      END
+    ELSIF i = Symmetry.Unfinished THEN s.status := Unfinished ELSIF i = Symmetry.NoMemory THEN s.status := NoMemory ELSE s.status := Internal
+    END
+  END
+END Found;
+
+(* Join the new vertex to vertex v and to those after it, or not, in every way
+   that the conditions allow. *)
+PROCEDURE Choose(VAR s: Search; v: INTEGER);
+VAR near: Bits; w: INTEGER; allowed: BOOLEAN;
+BEGIN
+  IF s.steps = 0 THEN s.status := Unfinished ELSE DEC(s.steps) END;
+  IF s.status # Ok THEN                                (* stop *)
+  ELSIF v = s.old.order THEN Found(s)
+  ELSE
+    FOR w := 0 TO s.words - 1 DO near[w] := s.apart[w] - s.row[v].bits[w] END;
+    allowed := TRUE; IF s.old.independent # Any THEN allowed := ~Has(s, near, s.old.independent - 2, FALSE) END;
+    IF allowed THEN INCL(s.apart[v DIV 64], v MOD 64); Choose(s, v + 1); EXCL(s.apart[v DIV 64], v MOD 64) END;
+    FOR w := 0 TO s.words - 1 DO near[w] := s.joined[w] * s.row[v].bits[w] END;
+    allowed := TRUE; IF s.old.clique # Any THEN allowed := ~Has(s, near, s.old.clique - 2, TRUE) END;
+    IF allowed THEN INCL(s.joined[v DIV 64], v MOD 64); Choose(s, v + 1); EXCL(s.joined[v DIV 64], v MOD 64) END
+  END
+END Choose;
+
+(** The same as Extend, within limits. *)
+PROCEDURE ExtendWithin*(VAR c: Catalogue; limits: Limits): INTEGER;
+VAR s: POINTER TO Search; i, v, w, at, status: INTEGER;
+BEGIN
+  status := NoMemory; IF c.order >= MaxOrder THEN status := TooLarge ELSE NEW(s) END;
+  IF s # NIL THEN
+    s.old := c; s.new.clique := c.clique; s.new.independent := c.independent; s.new.order := c.order + 1; s.steps := Arrays.Allowed(limits.steps);
+    s.words := Width(c); i := 0;
+    FOR v := 0 TO c.order DO NEW(s.row[v]); IF s.row[v] = NIL THEN s.status := NoMemory END END;
+    WHILE (i < c.count) & (s.status = Ok) & (c.clique # 1) & (c.independent # 1) DO
+      at := i * c.order * s.words; FOR v := 0 TO c.order - 1 DO FOR w := 0 TO s.words - 1 DO s.row[v].bits[w] := BITS(List.Get(c.rows, at)); INC(at) END END;
+      s.first := s.new.count; s.ways := 0;
+      FOR v := 0 TO c.order - 1 DO s.degree[v] := 0; FOR w := 0 TO s.words - 1 DO s.degree[v] := s.degree[v] + Words.Members(s.row[v].bits[w]) END END;
+      Choose(s^, 0); s.want := (s.want + s.ways MOD Prime * List.Get(c.weights, i)) MOD Prime; INC(i)
+    END;
+    IF (s.status = Ok) & (s.want # s.sum) THEN s.status := Internal END;
+    status := s.status; IF status = Ok THEN c := s.new END; FOR v := 0 TO s.old.order DO FREE(s.row[v]) END; FREE(s)
+  END
+RETURN status
+END ExtendWithin;
+
+(** Go on to the graphs with one vertex more. The catalogue is unchanged unless
+    the status is Ok.
+    The result is checked by counting in two ways. The ways to extend graph H,
+    divided by its automorphisms and added up over all H, are as many as the
+    vertices of G, divided by the automorphisms of G and added up over all G
+    that were found. This is compared MOD a prime. A graph that is missing or
+    there twice makes a difference.
+    The limits are those of Defaults. *)
+PROCEDURE Extend*(VAR c: Catalogue): INTEGER;
+VAR limits: Limits;
+BEGIN Defaults(limits)
+RETURN ExtendWithin(c, limits)
+END Extend;
+END Numbers.Catalogue.

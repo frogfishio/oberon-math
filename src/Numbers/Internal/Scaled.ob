@@ -1,0 +1,52 @@
+MODULE Numbers.Internal.Scaled;
+(* Private to this package; it may change in any version.
+
+   Numbers of 32 digits with an exponent of their own. Products, quotients and roots never
+   leave the range, so that a square may be far smaller or larger than any REAL.
+   Results come last and may be operands. *)
+IMPORT Math, W := Numbers.Internal.Wide;
+
+TYPE Number* = RECORD r*: W.Real; n*: INTEGER END;      (* r * 2^n with r from 1/2 to 1, or 0 *)
+
+PROCEDURE Tidy*(VAR a: Number);
+VAR h: REAL; k: INTEGER;
+BEGIN h := a.r.hi; IF h = 0.0 THEN W.Set(0.0, 0.0, a.r); a.n := 0 ELSE UNPK(h, k); W.Scale(a.r, -k); a.n := a.n + k END END Tidy;
+
+PROCEDURE Set*(x: REAL; VAR a: Number);
+VAR k: INTEGER;
+BEGIN k := 0; IF x # 0.0 THEN UNPK(x, k) END; W.Set(x, 0.0, a.r); a.n := k; Tidy(a) END Set;
+
+PROCEDURE Take*(x: W.Real; VAR a: Number);
+BEGIN a.r := x; a.n := 0; Tidy(a) END Take;
+
+PROCEDURE Times*(a, b: Number; VAR c: Number);
+VAR n: INTEGER;      (* c may be a or b *)
+BEGIN n := a.n + b.n; W.Multiply(a.r, b.r, c.r); c.n := n; Tidy(c) END Times;
+
+PROCEDURE Over*(a, b: Number; VAR c: Number);
+VAR n: INTEGER;
+BEGIN n := a.n - b.n; W.Divide(a.r, b.r, c.r); c.n := n; Tidy(c) END Over;
+
+PROCEDURE Plus*(a, b: Number; VAR c: Number);
+VAR x, y: Number;
+BEGIN
+  IF (a.r.hi = 0.0) OR (b.r.hi # 0.0) & (b.n > a.n) THEN x := b; y := a ELSE x := a; y := b END;      (* y is the smaller one *)
+  IF (y.r.hi # 0.0) & (x.n - y.n < 200) THEN W.Scale(y.r, y.n - x.n); W.Add(x.r, y.r, x.r); Tidy(x) END;  (* LIMITS.md#parts-too-small-to-count *)
+  c := x
+END Plus;
+
+PROCEDURE Less*(a: Number; VAR b: Number);      (* -a *)
+BEGIN b := a; W.Negate(b.r, b.r) END Less;
+
+PROCEDURE Root*(a: Number; VAR b: Number);
+VAR x: Number;
+BEGIN x := a; IF ODD(x.n) THEN W.Scale(x.r, 1); DEC(x.n) END; W.Sqrt(x.r, b.r); b.n := x.n DIV 2; Tidy(b) END Root;
+
+PROCEDURE Value*(a: Number): REAL;
+BEGIN RETURN W.Round(a.r, a.n) END Value;
+
+PROCEDURE Short*(a: Number): REAL;      (* for tests of size *)
+VAR h: REAL;
+BEGIN h := a.r.hi; PACK(h, Math.Max(-900, Math.Min(900, a.n))) RETURN h END Short;
+
+END Numbers.Internal.Scaled.

@@ -1,0 +1,348 @@
+MODULE Numbers.Internal.Layers;
+(* Internal to @oberon/math: words of 64 bits by number, from 0 on. All are {}
+   at the start, and only the others take memory. It is a plain value:
+   assignment copies, and there is nothing to close.
+
+   A BYTES cannot be changed in place, so a change must not copy everything.
+   A change says which bits to add to a word and which to take away. The last
+   few are in the record. When it is full they go to the first layer, and a
+   layer that is full goes to the next, which is eight times as large. A layer
+   has its changes sorted by number, one for each. When the changes are many
+   enough to pay for it, all go into solid, which holds the words 0, 1, 2 and
+   so on themselves. So n changes take a time of about n log n in any order,
+   and n if they come in order.
+   To read one byte of a BYTES takes longer than from an array, but
+   to copy it into an array is quick. So all work on whole layers is done there,
+   and numbers take no more bytes than they need. *)
+IMPORT Numbers.Internal.Words, Numbers.Internal.Arrays;
+
+CONST
+  Recent = 8; Depth = 7; Growth = 8;        (* the last layer has no limit. LIMITS.md#pages-of-a-table *)
+  Worth = 4;                                (* so many words may be written for each change when all go into solid. LIMITS.md#two-ways-to-the-same-result *)
+  Far = 9223372036854775807;  (* LIMITS.md#whole-numbers-in-64-bits *)
+
+TYPE
+  Layers* = RECORD
+    solid: BYTES;
+    layer: ARRAY Depth OF BYTES;            (* for each change the number, then the bits to add and those to take away *)
+    digits: ARRAY Depth OF INTEGER;         (* the bytes that a number takes there *)
+    filled: INTEGER;                        (* the layers from here on are empty *)
+    number: ARRAY Recent OF INTEGER; add, take: ARRAY Recent OF SET; used: INTEGER         (* the last changes, sorted *)
+  END;
+
+  (* A place on the way through all words that are not {}. *)
+  Cursor* = RECORD
+    solid, end, other: INTEGER;                (* the next in solid, and the least of the next in all others *)
+    at, next: ARRAY Depth + 1 OF INTEGER    (* the next in each layer and its number, last those in the record *)
+  END;
+
+  (* Collects words in the order of their numbers. *)
+  Filler* = RECORD solid: Words.Builder; end, put: INTEGER; s: Layers END;
+
+  Packing = RECORD (Arrays.Task) s: Layers; from, bare, digits: INTEGER; result: BYTES END;       (* see Pack *)
+
+PROCEDURE Clear*(VAR s: Layers);
+VAR empty: Layers;
+BEGIN s := empty
+END Clear;
+
+(* ---- Reading ---- *)
+
+PROCEDURE Changes(s: Layers; layer: INTEGER): INTEGER;
+RETURN LEN(s.layer[layer]) DIV (s.digits[layer] + 16)
+END Changes;
+
+PROCEDURE NumberAt(s: Layers; layer, k: INTEGER): INTEGER;
+VAR i, at, number: INTEGER;
+BEGIN at := k * (s.digits[layer] + 16); number := 0; FOR i := at + s.digits[layer] - 1 TO at BY -1 DO number := 256 * number + s.layer[layer][i] END
+RETURN number
+END NumberAt;
+
+PROCEDURE SetAt(data: BYTES; at: INTEGER): SET;
+VAR i, value: INTEGER;
+BEGIN value := 0; FOR i := at + 7 TO at BY -1 DO value := ORD(BITS(LSL(value, 8)) + BITS(data[i])) END
+RETURN BITS(value)
+END SetAt;
+
+(* Make change k of the layer to the word. *)
+PROCEDURE Apply(s: Layers; layer, k: INTEGER; VAR word: SET);
+VAR at: INTEGER;
+BEGIN at := k * (s.digits[layer] + 16) + s.digits[layer]; word := word - SetAt(s.layer[layer], at + 8) + SetAt(s.layer[layer], at)
+END Apply;
+
+(* The first change in the layer with this number or a larger one. *)
+PROCEDURE Find(s: Layers; layer, number: INTEGER): INTEGER;
+VAR low, high, middle, first, last, now: INTEGER; half: BOOLEAN;
+BEGIN                                                         (* guess where it is from the numbers around, and every other time take the middle *)
+  low := 0; high := Changes(s, layer); half := FALSE;
+  IF high > 0 THEN
+    first := NumberAt(s, layer, 0); last := NumberAt(s, layer, high - 1);
+    IF number <= first THEN high := 0 ELSIF number > last THEN low := high ELSE INC(low); DEC(high) END
+  END;
+  WHILE low < high DO                                         (* first < number <= last, which are the numbers before low and at high *)
+    middle := (low + high) DIV 2;
+    IF ~half THEN now := low + FLOOR(FLT(number - first) / FLT(last - first) * FLT(high - low)); IF now < high THEN middle := now END END;
+    half := ~half; now := NumberAt(s, layer, middle);
+    IF now < number THEN low := middle + 1; first := now ELSE high := middle; last := now END
+  END
+RETURN low
+END Find;
+
+PROCEDURE FindRecent(s: Layers; number: INTEGER): INTEGER;
+VAR k: INTEGER;
+BEGIN k := s.used; WHILE (k > 0) & (s.number[k - 1] >= number) DO DEC(k) END
+RETURN k
+END FindRecent;
+
+PROCEDURE Get*(s: Layers; number: INTEGER): SET;
+VAR layer, k: INTEGER; word: SET;
+BEGIN
+  word := {}; IF number < Words.Count(s.solid) THEN word := SetAt(s.solid, 8 * number) END;
+  FOR layer := s.filled - 1 TO 0 BY -1 DO                     (* from old to new *)
+    k := Find(s, layer, number);
+    IF k < Changes(s, layer) THEN IF NumberAt(s, layer, k) = number THEN Apply(s, layer, k, word) END END
+  END;
+  k := FindRecent(s, number); IF (k < s.used) & (s.number[k] = number) THEN word := word - s.take[k] + s.add[k] END
+RETURN word
+END Get;
+
+(* ---- All in order ---- *)
+
+PROCEDURE Look(s: Layers; VAR c: Cursor; layer: INTEGER);
+BEGIN
+  c.next[layer] := Far;
+  IF layer = Depth THEN IF c.at[layer] < s.used THEN c.next[layer] := s.number[c.at[layer]] END
+  ELSIF c.at[layer] < Changes(s, layer) THEN c.next[layer] := NumberAt(s, layer, c.at[layer])
+  END
+END Look;
+
+PROCEDURE Least(s: Layers; VAR c: Cursor);
+VAR k: INTEGER;
+BEGIN c.other := c.next[Depth]; FOR k := 0 TO s.filled - 1 DO IF c.next[k] < c.other THEN c.other := c.next[k] END END
+END Least;
+
+(* Go to the first word with this number or a larger one. *)
+PROCEDURE Start*(s: Layers; number: INTEGER; VAR c: Cursor);
+VAR k: INTEGER;
+BEGIN
+  c.solid := number; c.end := Words.Count(s.solid); c.at[Depth] := FindRecent(s, number); Look(s, c, Depth);
+  FOR k := 0 TO s.filled - 1 DO c.at[k] := Find(s, k, number); Look(s, c, k) END;
+  Least(s, c)
+END Start;
+
+(* The next word that is not {}, and its number. FALSE if there is none. The
+   layers must not have changed since Start. *)
+PROCEDURE Next*(s: Layers; VAR c: Cursor; VAR number: INTEGER; VAR word: SET): BOOLEAN;
+VAR k: INTEGER;
+BEGIN
+  word := {}; number := 0;
+  WHILE (word = {}) & (number < Far) DO
+    number := Far; IF c.solid < c.end THEN number := c.solid; word := SetAt(s.solid, 8 * number); INC(c.solid) END;
+    IF c.other <= number THEN
+      IF c.other < number THEN word := {}; IF number < Far THEN DEC(c.solid) END; number := c.other END;
+      IF number < Far THEN
+        FOR k := s.filled - 1 TO 0 BY -1 DO IF c.next[k] = number THEN Apply(s, k, c.at[k], word); INC(c.at[k]); Look(s, c, k) END END;
+        IF c.next[Depth] = number THEN k := c.at[Depth]; word := word - s.take[k] + s.add[k]; INC(c.at[Depth]); Look(s, c, Depth) END;
+        Least(s, c)
+      END
+    END
+  END
+RETURN number < Far
+END Next;
+
+(* The greatest number whose word is not {}, or -1. *)
+PROCEDURE Last*(s: Layers): INTEGER;
+VAR last, k, top, before: INTEGER; at: ARRAY Depth OF INTEGER;
+BEGIN
+  last := Far; FOR k := 0 TO s.filled - 1 DO at[k] := Changes(s, k) END;
+  REPEAT                                                      (* the greatest number below last, until its word is not {} *)
+    before := -1; k := FindRecent(s, last); IF k > 0 THEN before := s.number[k - 1] END;
+    FOR k := 0 TO s.filled - 1 DO
+      top := -1; IF at[k] > 0 THEN top := NumberAt(s, k, at[k] - 1); IF top >= last THEN DEC(at[k]); top := -1; IF at[k] > 0 THEN top := NumberAt(s, k, at[k] - 1) END END END;
+      IF top > before THEN before := top END
+    END;
+    top := Words.Count(s.solid) - 1; IF top >= last THEN top := last - 1 END; IF top > before THEN before := top END;
+    last := before
+  UNTIL (last < 0) OR (Get(s, last) # {})
+RETURN last
+END Last;
+
+PROCEDURE Equal*(a, b: Layers): BOOLEAN;
+VAR c, d: Cursor; i, k: INTEGER; x, y: SET; more, same: BOOLEAN;
+BEGIN
+  Start(a, 0, c); Start(b, 0, d);
+  REPEAT more := Next(a, c, i, x); same := more = Next(b, d, k, y); IF more & same THEN same := (i = k) & (x = y) END UNTIL ~more OR ~same
+RETURN same
+END Equal;
+
+(* ---- All at once ---- *)
+
+PROCEDURE Decode(raw: ARRAY OF BYTE; at, digits: INTEGER): INTEGER;
+VAR i, value: INTEGER;
+BEGIN value := 0; FOR i := at + digits - 1 TO at BY -1 DO value := ORD(BITS(LSL(value, 8)) + BITS(raw[i])) END
+RETURN value
+END Decode;
+
+(* The size of the largest BYTES, which Load and Unpack need as raw. *)
+PROCEDURE Raw*(s: Layers): INTEGER;
+VAR k, raw: INTEGER;
+BEGIN raw := LEN(s.solid); FOR k := 0 TO s.filled - 1 DO IF LEN(s.layer[k]) > raw THEN raw := LEN(s.layer[k]) END END
+RETURN raw
+END Raw;
+
+(* Write every word to word[at + its number], where there are only {}. *)
+PROCEDURE Load*(s: Layers; at: INTEGER; VAR word: ARRAY OF SET; VAR raw: ARRAY OF BYTE);
+VAR i, k, from, to, digits, count: INTEGER;
+BEGIN
+  raw := s.solid; count := Words.Count(s.solid); FOR i := 0 TO count - 1 DO word[at + i] := BITS(Words.Decode(raw, 8 * i)) END;
+  FOR k := s.filled - 1 TO 0 BY -1 DO
+    raw := s.layer[k]; from := 0; digits := s.digits[k]; count := Changes(s, k);
+    FOR i := 1 TO count DO
+      to := at + Decode(raw, from, digits); word[to] := word[to] - BITS(Words.Decode(raw, from + digits + 8)) + BITS(Words.Decode(raw, from + digits)); INC(from, digits + 16)
+    END
+  END;
+  FOR i := 0 TO s.used - 1 DO word[at + s.number[i]] := word[at + s.number[i]] - s.take[i] + s.add[i] END
+END Load;
+
+(* No more words than this are not {}. *)
+PROCEDURE Bound*(s: Layers): INTEGER;
+VAR k, bound: INTEGER;
+BEGIN bound := s.used + Words.Count(s.solid); FOR k := 0 TO s.filled - 1 DO INC(bound, Changes(s, k)) END
+RETURN bound
+END Bound;
+
+(* Write the numbers of the words that are not {}, in order, to number[0], number[1]
+   and so on, and the words to word[0], word[1] and so on. The result is how many.
+   Both arrays need 4 * Bound(s) places, as the rest is used to work in. With
+   changes = TRUE all changes are written. Then word has the bits to add, and
+   from place Bound(s) on those to take away. *)
+PROCEDURE Unpack*(s: Layers; changes: BOOLEAN; VAR word: ARRAY OF SET; VAR number: ARRAY OF INTEGER; VAR raw: ARRAY OF BYTE): INTEGER;
+VAR at, end: ARRAY Depth + 2 OF INTEGER; parts, k, i, count, bound, free, least, first, from, digits: INTEGER; add, take: SET;
+BEGIN
+  bound := Bound(s); free := 2 * bound; parts := 1;           (* the parts from new to old, each with take at places by bound higher *)
+  at[0] := free; FOR i := 0 TO s.used - 1 DO number[free] := s.number[i]; word[free] := s.add[i]; word[free + bound] := s.take[i]; INC(free) END; end[0] := free;
+  FOR k := 0 TO s.filled - 1 DO
+    IF LEN(s.layer[k]) > 0 THEN
+      raw := s.layer[k]; at[parts] := free; from := 0; digits := s.digits[k]; count := Changes(s, k);
+      FOR i := 1 TO count DO
+        number[free] := Decode(raw, from, digits); word[free] := BITS(Words.Decode(raw, from + digits)); word[free + bound] := BITS(Words.Decode(raw, from + digits + 8));
+        INC(free); INC(from, digits + 16)
+      END;
+      end[parts] := free; INC(parts)
+    END
+  END;
+  IF LEN(s.solid) > 0 THEN
+    raw := s.solid; at[parts] := free; count := Words.Count(s.solid);
+    FOR i := 0 TO count - 1 DO number[free] := i; word[free] := BITS(Words.Decode(raw, 8 * i)); INC(free) END;
+    end[parts] := free; INC(parts)
+  END;
+  count := 0;
+  IF (parts = 2) & (s.used = 0) & ~changes THEN             (* one part, as is usual *)
+    FOR i := at[1] TO free - 1 DO IF word[i] # {} THEN number[count] := number[i]; word[count] := word[i]; INC(count) END END
+  ELSE
+  REPEAT
+    least := Far; first := 0; FOR k := 0 TO parts - 1 DO IF (at[k] < end[k]) & (number[at[k]] < least) THEN least := number[at[k]]; first := k END END;
+    IF least < Far THEN
+      add := {}; take := {};
+      FOR k := first TO parts - 1 DO
+        IF (at[k] < end[k]) & (number[at[k]] = least) THEN i := at[k]; add := add + (word[i] - take); take := take + (word[i + bound] - add); INC(at[k]) END
+      END;
+      IF changes OR (add # {}) THEN number[count] := least; word[count] := add; IF changes THEN word[count + bound] := take END; INC(count) END
+    END
+  UNTIL least = Far
+  END
+RETURN count
+END Unpack;
+
+(* ---- Changing ---- *)
+
+(* Give up the only reference, so + can extend the value in place. *)
+PROCEDURE Give(VAR data: BYTES): BYTES;
+VAR result, empty: BYTES;
+BEGIN result := data; data := empty
+RETURN result
+END Give;
+
+(* The bytes for a number up to this one. *)
+PROCEDURE Digits(number: INTEGER): INTEGER;
+VAR digits: INTEGER;
+BEGIN digits := 1; WHILE number >= 256 DO number := number DIV 256; INC(digits) END  (* LIMITS.md#whole-numbers-in-64-bits *)
+RETURN digits
+END Digits;
+
+(* All changes of s in one: into solid if from is not negative, starting with
+   this number, and else into a layer. From number bare on nothing older is
+   below, so there is nothing to take away. *)
+PROCEDURE Pack(VAR word: ARRAY OF SET; VAR number: ARRAY OF INTEGER; VAR raw: ARRAY OF BYTE; VAR task: Arrays.Task);
+VAR i, at, count, bound, bare, digits: INTEGER; b: Words.Builder;
+BEGIN
+  count := Unpack(task(Packing).s, TRUE, word, number, raw); at := task(Packing).from; bound := Bound(task(Packing).s); bare := task(Packing).bare; digits := task(Packing).digits;
+  FOR i := 0 TO count - 1 DO
+    IF at >= 0 THEN WHILE at < number[i] DO Words.Put(b, 0); INC(at) END; Words.Put(b, ORD(word[i])); INC(at)
+    ELSIF number[i] < bare THEN Words.PutDigits(b, number[i], digits); Words.Put(b, ORD(word[i])); Words.Put(b, ORD(word[i + bound]))
+    ELSIF word[i] # {} THEN Words.PutDigits(b, number[i], digits); Words.Put(b, ORD(word[i])); Words.Put(b, 0)
+    END
+  END;
+  task(Packing).result := Words.Finish(b)
+END Pack;
+
+PROCEDURE Run(VAR p: Packing);
+VAR places: INTEGER;
+BEGIN places := 4 * Bound(p.s); ASSERT(Arrays.Give(places, places, Raw(p.s), Pack, p))
+END Run;
+
+(* Empty the places in the record. *)
+PROCEDURE Flush(VAR s: Layers);
+VAR changes, low, high, have, cost, k, i, size, sum: INTEGER; p: Packing; empty: BYTES;
+BEGIN
+  changes := s.used; low := s.number[0]; high := s.number[s.used - 1]; have := Words.Count(s.solid);
+  FOR k := 0 TO s.filled - 1 DO
+    IF LEN(s.layer[k]) > 0 THEN
+      INC(changes, Changes(s, k)); i := NumberAt(s, k, 0); IF i < low THEN low := i END; i := NumberAt(s, k, Changes(s, k) - 1); IF i > high THEN high := i END
+    END
+  END;
+  cost := high + 1; IF low >= have THEN DEC(cost, have) ELSIF cost < have THEN cost := have END;
+  p.s := s;
+  IF cost <= Worth * changes THEN
+    IF low >= have THEN p.s.solid := empty; p.from := have END; Run(p);
+    IF low >= have THEN p.s := s; Clear(s); s.solid := Give(p.s.solid) + p.result ELSE Clear(s); s.solid := p.result END
+  ELSE                                                      (* into the first layer that has room for it and all before *)
+    k := 0; size := Recent * Growth; sum := s.used; IF s.filled > 0 THEN INC(sum, Changes(s, 0)) END;
+    WHILE (sum > size) & (k < Depth - 1) DO INC(k); size := size * Growth; IF k < s.filled THEN INC(sum, Changes(s, k)) END END;
+    p.s.solid := empty; p.from := -1; p.bare := have; p.digits := Digits(high);
+    FOR i := k + 1 TO s.filled - 1 DO p.s.layer[i] := empty; IF LEN(s.layer[i]) > 0 THEN p.bare := Far END END; Run(p);
+    FOR i := 0 TO k - 1 DO s.layer[i] := empty END; s.layer[k] := p.result; s.digits[k] := p.digits; IF k >= s.filled THEN s.filled := k + 1 END; s.used := 0
+  END
+END Flush;
+
+(* Add bits to a word, and take others away. *)
+PROCEDURE Change*(VAR s: Layers; number: INTEGER; add, take: SET);
+VAR k, i: INTEGER;
+BEGIN
+  k := FindRecent(s, number);
+  IF (k = s.used) OR (s.number[k] # number) THEN
+    IF s.used = Recent THEN Flush(s); k := 0 END;
+    FOR i := s.used TO k + 1 BY -1 DO s.number[i] := s.number[i - 1]; s.add[i] := s.add[i - 1]; s.take[i] := s.take[i - 1] END;
+    s.number[k] := number; s.add[k] := {}; s.take[k] := {}; INC(s.used)
+  END;
+  s.add[k] := s.add[k] - take + add; s.take[k] := s.take[k] - add + take
+END Change;
+
+(* The filler must be new. A number must be larger than those before. *)
+PROCEDURE Fill*(VAR f: Filler; number: INTEGER; word: SET);
+BEGIN
+  IF word # {} THEN
+    IF (f.end >= 0) & (number < Worth * (f.put + Recent)) THEN
+      WHILE f.end < number DO Words.Put(f.solid, 0); INC(f.end) END;
+      Words.Put(f.solid, ORD(word)); INC(f.end); INC(f.put)
+    ELSE                                                    (* too far apart, now and for all that come *)
+      IF f.end >= 0 THEN f.s.solid := Words.Finish(f.solid); f.end := -1 END;
+      Change(f.s, number, word, {})
+    END
+  END
+END Fill;
+
+PROCEDURE Finish*(VAR f: Filler; VAR s: Layers);
+BEGIN IF f.end >= 0 THEN f.s.solid := Words.Finish(f.solid) END; s := f.s
+END Finish;
+END Numbers.Internal.Layers.

@@ -1,0 +1,154 @@
+MODULE Samples;
+(* The two samples of a test, and their exact sums and statistics. All sums are exact:
+   everything is multiplied by the size, so that nothing is divided before the end. *)
+IMPORT Math, L := Long, F := Functions;
+
+TYPE Number = L.Number; List* = ARRAY 4096 OF REAL;
+VAR first*, second*: List;
+
+PROCEDURE Put*(list, i: INTEGER; x: REAL);
+BEGIN IF list = 1 THEN first[i] := x ELSE second[i] := x END END Put;
+
+PROCEDURE Finite(x: List; n: INTEGER): BOOLEAN;
+VAR i: INTEGER;
+BEGIN i := 0; WHILE (i < n) & Math.IsFinite(x[i]) DO INC(i) END RETURN i = n END Finite;
+
+(* Zero comes as +0. *)
+PROCEDURE Total*(n: INTEGER; VAR v: F.Value);
+VAR s, t: Number; i, old: INTEGER; x: REAL;
+BEGIN
+  IF Finite(first, n) THEN
+    old := L.Exactly(); L.FromInt(0, s); FOR i := 0 TO n - 1 DO L.FromReal(first[i], t); L.Add(s, t, s) END; F.Plain(L.ToReal(s), v); L.Keep(old)
+  ELSE x := 0.0; FOR i := 0 TO n - 1 DO IF ~Math.IsFinite(first[i]) THEN x := x + first[i] END END; F.Plain(x, v)
+  END
+END Total;
+
+PROCEDURE Dot*(n: INTEGER; VAR v: F.Value);
+VAR s, t, u: Number; i, old: INTEGER;
+BEGIN
+  old := L.Exactly(); L.FromInt(0, s); FOR i := 0 TO n - 1 DO L.FromReal(first[i], t); L.FromReal(second[i], u); L.Multiply(t, u, t); L.Add(s, t, s) END;
+  F.Plain(L.ToReal(s), v); L.Keep(old)
+END Dot;
+
+PROCEDURE MulAdd*(a, b, c: REAL; VAR v: F.Value);
+VAR s, t: Number; old: INTEGER;
+BEGIN
+  IF Math.IsFinite(a) & Math.IsFinite(b) & Math.IsFinite(c) THEN
+    old := L.Exactly(); L.FromReal(a, s); L.FromReal(b, t); L.Multiply(s, t, s); L.FromReal(c, t); L.Add(s, t, s); F.Plain(L.ToReal(s), v); L.Keep(old)
+  ELSIF Math.IsFinite(c) THEN F.Plain(a * b + c, v) ELSE F.Plain(c, v)
+  END
+END MulAdd;
+
+PROCEDURE Norm*(x: List; n: INTEGER; VAR v: F.Value);
+VAR s, t: Number; i, old: INTEGER;
+BEGIN
+  IF Finite(x, n) THEN
+    old := L.Exactly(); L.FromInt(0, s); FOR i := 0 TO n - 1 DO L.FromReal(x[i], t); L.Multiply(t, t, t); L.Add(s, t, s) END;
+    i := L.Digits(80); L.Sqrt(s, s); F.Give(s, v); L.Keep(old)
+  ELSE F.Plain(L.Infinity(), v); FOR i := 0 TO n - 1 DO IF F.IsNaN(x[i]) THEN F.Plain(x[i], v) END END
+  END
+END Norm;
+
+(* The status of the library as the tests turn it into a number. *)
+PROCEDURE Fail(status: INTEGER; VAR v: F.Value);
+BEGIN F.Plain(-FLT(status) * 1.0E+99, v) END Fail;
+
+PROCEDURE Rounded(s: Number; VAR v: F.Value);
+BEGIN F.Give(s, v); IF ABS(v.real) = L.Infinity() THEN Fail(3, v) END END Rounded;
+
+(* The sum, and n times the sum of the squares about the mean. *)
+PROCEDURE Spread*(x: List; n: INTEGER; VAR sum, squares: Number);
+VAR t: Number; i, old: INTEGER;
+BEGIN
+  old := L.Exactly(); L.FromInt(0, sum); L.FromInt(0, squares);
+  FOR i := 0 TO n - 1 DO L.FromReal(x[i], t); L.Add(sum, t, sum); L.Multiply(t, t, t); L.Add(squares, t, squares) END;
+  L.Times(squares, n, squares); L.Multiply(sum, sum, t); L.Subtract(squares, t, squares); L.Keep(old)
+END Spread;
+
+(* The number of a statistic is the one that Stat of tests/statistics gives it. *)
+PROCEDURE Statistic*(k, n: INTEGER; VAR v: F.Value);
+VAR s, t, u, w, d: Number; i, old, need: INTEGER; x: REAL;
+BEGIN
+  IF (k = 1) OR (k = 3) OR (k = 5) THEN need := 2 ELSIF k = 7 THEN need := 3 ELSIF k = 9 THEN need := 4 ELSE need := 1 END;
+  IF n < need THEN Fail(4, v) ELSIF ~Finite(first, n) THEN Fail(5, v)
+  ELSIF k >= 10 THEN x := first[0]; FOR i := 1 TO n - 1 DO IF (first[i] < x) = (k = 10) THEN x := first[i] END END; F.Plain(x, v)
+  ELSE
+    old := L.Exactly(); Spread(first, n, s, t);
+    IF k = 0 THEN L.Over(s, n, u)
+    ELSIF k <= 5 THEN
+      IF ODD(k) THEN L.Over(t, n * (n - 1), u) ELSE L.Over(t, n * n, u) END; IF k = 5 THEN L.Over(u, n, u) END; i := L.Digits(120); IF k >= 3 THEN L.Sqrt(u, u) END
+    ELSIF L.Sign(t) = 0 THEN L.FromInt(0, u)
+    ELSE                                          (* w: the sum of (n x - s)^3, or ^4 *)
+      L.FromInt(0, w);
+      FOR i := 0 TO n - 1 DO L.FromReal(first[i], d); L.Times(d, n, d); L.Subtract(d, s, d); L.Multiply(d, d, u); IF k <= 7 THEN L.Multiply(u, d, u) ELSE L.Multiply(u, u, u) END; L.Add(w, u, w) END;
+      L.Times(t, n, t); i := L.Digits(400);        (* now the sum of (n x - s)^2 *)
+      IF k <= 7 THEN
+        L.Multiply(w, w, u); L.Times(u, n, u); L.Multiply(t, t, d); L.Multiply(d, t, d); L.Divide(u, d, u);
+        IF k = 7 THEN L.Times(u, n * (n - 1), u); L.Over(u, (n - 2) * (n - 2), u) END; L.Sqrt(u, u); IF L.Sign(w) < 0 THEN L.Negate(u) END
+      ELSE
+        L.Times(w, n, u); L.Multiply(t, t, d); L.Divide(u, d, u); L.FromInt(3, d); L.Subtract(u, d, u);
+        IF k = 9 THEN L.Times(u, n + 1, u); L.FromInt(6, d); L.Add(u, d, u); L.Times(u, n - 1, u); L.Over(u, (n - 2) * (n - 3), u) END
+      END
+    END;
+    IF (k >= 6) & (L.Sign(t) = 0) THEN Fail(6, v) ELSE Rounded(u, v) END; L.Keep(old)
+  END
+END Statistic;
+
+PROCEDURE PairStatistic(k, n: INTEGER; VAR v: F.Value);
+VAR sx, sy, xx, yy, xy, t, u: Number; i, old: INTEGER;
+BEGIN
+  old := L.Exactly(); Spread(first, n, sx, xx); Spread(second, n, sy, yy); L.FromInt(0, xy);      (* n times the sums about the means *)
+  FOR i := 0 TO n - 1 DO L.FromReal(first[i], t); L.FromReal(second[i], u); L.Multiply(t, u, t); L.Add(xy, t, xy) END;
+  L.Times(xy, n, xy); L.Multiply(sx, sy, t); L.Subtract(xy, t, xy);
+  IF k < 2 THEN IF k = 0 THEN L.Over(xy, n * (n - 1), u) ELSE L.Over(xy, n * n, u) END; Rounded(u, v)
+  ELSIF (L.Sign(xx) = 0) OR (k = 2) & (L.Sign(yy) = 0) THEN Fail(6, v)
+  ELSIF (k = 8) & (L.Sign(yy) = 0) OR (k >= 5) & (k <= 7) & (n = 2) THEN F.Plain(L.NaN(), v)
+  ELSE
+    IF k = 3 THEN L.Divide(xy, xx, u)
+    ELSIF k = 4 THEN L.Multiply(sy, xx, t); L.Multiply(sx, xy, u); L.Subtract(t, u, u); L.Divide(u, xx, u); L.Over(u, n, u)
+    ELSIF (k = 2) OR (k = 8) THEN L.Multiply(xy, xy, u); L.Divide(u, xx, u); L.Divide(u, yy, u)
+    ELSE
+      L.Multiply(xx, yy, u); L.Multiply(xy, xy, t); L.Subtract(u, t, u); L.Divide(u, xx, u); L.Over(u, n * (n - 2), u);      (* the residual variance *)
+      IF k = 5 THEN L.Divide(u, xx, u); L.Times(u, n, u) ELSIF k = 6 THEN L.Multiply(sx, sx, t); L.Add(t, xx, t); L.Multiply(u, t, u); L.Divide(u, xx, u); L.Over(u, n, u) END
+    END;
+    i := L.Digits(120); IF (k = 2) OR (k >= 5) & (k <= 7) THEN L.Sqrt(u, u); IF (k = 2) & (L.Sign(xy) < 0) THEN L.Negate(u) END END; Rounded(u, v)
+  END;
+  L.Keep(old)
+END PairStatistic;
+
+(* A line comes as a whole, or not at all if one of its fields is too large. *)
+PROCEDURE OfPairs*(k, n: INTEGER; VAR v: F.Value);
+VAR i: INTEGER; w: F.Value;
+BEGIN
+  IF (n = 0) OR (n = 1) & (k # 1) THEN Fail(4, v) ELSIF ~Finite(first, n) OR ~Finite(second, n) THEN Fail(5, v)
+  ELSE PairStatistic(k, n, v); IF k >= 3 THEN FOR i := 3 TO 7 DO PairStatistic(i, n, w); IF w.plain & (w.real = -3.0 * 1.0E+99) THEN Fail(3, v) END END END
+  END
+END OfPairs;
+
+PROCEDURE Sort*(x: List; n: INTEGER; VAR y: List);
+VAR i, j: INTEGER; t: REAL;
+BEGIN FOR i := 0 TO n - 1 DO t := x[i]; j := i; WHILE (j > 0) & (y[j - 1] > t) DO y[j] := y[j - 1]; DEC(j) END; y[j] := t END END Sort;
+
+PROCEDURE Quantile*(n: INTEGER; p: REAL; VAR v: F.Value);
+VAR y: List; h, a, b: Number; k, old: INTEGER;
+BEGIN
+  IF ~(p >= 0.0) OR (p > 1.0) THEN Fail(1, v) ELSIF n = 0 THEN Fail(4, v) ELSIF ~Finite(first, n) THEN Fail(5, v)
+  ELSE
+    old := L.Exactly(); Sort(first, n, y); L.FromReal(p, h); L.Times(h, n - 1, h); k := L.Floor(h); L.FromInt(k, a); L.Subtract(h, a, h);
+    L.FromReal(y[k], a); L.FromReal(y[Math.Min(k + 1, n - 1)], b); L.Subtract(b, a, b); L.Multiply(b, h, b); L.Add(a, b, a); Rounded(a, v); L.Keep(old)
+  END
+END Quantile;
+
+(* How many values are in bin k of 7. *)
+PROCEDURE Bin*(n, k: INTEGER; VAR v: F.Value);
+VAR low, width, t, a, b: Number; i, count, old: INTEGER;
+BEGIN
+  old := L.Exactly(); count := 0; L.FromReal(second[0], low); L.FromReal(second[1], width); L.Subtract(width, low, width); L.Times(width, k, a); L.Times(width, k + 1, b);
+  FOR i := 0 TO n - 1 DO
+    L.FromReal(first[i], t); L.Subtract(t, low, t); L.Times(t, 7, t);
+    IF (L.Compare(a, t) <= 0) & ((L.Compare(t, b) < 0) OR (k = 6) & (L.Compare(t, b) = 0)) THEN INC(count) END
+  END;
+  F.Plain(FLT(count), v); L.Keep(old)
+END Bin;
+
+END Samples.

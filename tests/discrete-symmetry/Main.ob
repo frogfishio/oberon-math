@@ -1,0 +1,335 @@
+(* Canonical forms, isomorphism and automorphisms against trying every
+   permutation, against the
+   published numbers of graphs, and on regular graphs that are hard to tell
+   apart. *)
+MODULE Main;
+IMPORT Symmetry := Numbers.Symmetry, Graph := Numbers.Graph, Bits := Numbers.BitSet, List := Numbers.List, BigNum, Text;
+
+CONST Cases = (* generated *) """
+  graph 0 1 1
+  graph 1 1 31
+  graph 2 1 775039068
+  graph 3 1 105182649
+  graph 4 1 891290070
+  graph 5 1 591408600
+  graph 6 1 512106034
+  graph 1 3 369329368
+  graph 2 3 421407338
+  graph 3 3 334528861
+  graph 4 3 84037592
+  loops 0 1 1
+  loops 1 1 924513
+  loops 2 1 91348565
+  loops 3 1 713728007
+  loops 3 2 960009700
+  arcs 4 1 330597756
+  """;
+  Slots = 65536;
+
+TYPE Table = RECORD key, value: ARRAY Slots OF INTEGER; count: INTEGER END;
+
+VAR seed: INTEGER; table: Table;
+
+PROCEDURE Random(below: INTEGER): INTEGER;
+BEGIN seed := (seed * 16807) MOD 2147483647
+RETURN seed MOD below
+END Random;
+
+(* The value of key in the table, where it is put with this value if it is new. *)
+PROCEDURE Lookup(VAR t: Table; key, value: INTEGER): INTEGER;
+VAR h: INTEGER;
+BEGIN
+  h := key * 40503 MOD 1000000007 MOD Slots; WHILE (t.key[h] # -1) & (t.key[h] # key) DO h := (h + 1) MOD Slots END;
+  IF t.key[h] = -1 THEN t.key[h] := key; t.value[h] := value; INC(t.count); ASSERT(t.count < Slots DIV 2) END
+RETURN t.value[h]
+END Lookup;
+
+PROCEDURE Clear(VAR t: Table);
+VAR i: INTEGER;
+BEGIN FOR i := 0 TO Slots - 1 DO t.key[i] := -1 END; t.count := 0
+END Clear;
+
+PROCEDURE Shuffled(n: INTEGER; VAR places: List.List);
+VAR at: ARRAY 4096 OF INTEGER; i, k, t: INTEGER;
+BEGIN
+  FOR i := 0 TO n - 1 DO at[i] := i END; List.Clear(places);
+  FOR i := n - 1 TO 1 BY -1 DO k := Random(i + 1); t := at[i]; at[i] := at[k]; at[k] := t END;
+  FOR i := 0 TO n - 1 DO List.Add(places, at[i]) END
+END Shuffled;
+
+(* What an analysis says about itself holds, seen from outside. *)
+PROCEDURE CheckOwn(g: Graph.Graph; colours: List.List; a: Symmetry.Analysis);
+VAR again: Graph.Graph; map: List.List; root: ARRAY 4096 OF INTEGER; i, v, u, x: INTEGER;
+BEGIN
+  Graph.Relabel(g, a.places, again); ASSERT(Graph.Equal(again, a.form));
+  FOR v := 0 TO List.Count(colours) - 1 DO ASSERT(List.Get(a.colours, List.Get(a.places, v)) = List.Get(colours, v)) END;
+  FOR v := 0 TO Graph.Order(g) - 1 DO root[v] := v END;
+  FOR i := 0 TO a.generators - 1 DO
+    Symmetry.Generator(a, i, map); ASSERT(Symmetry.IsIsomorphism(g, g, map));
+    FOR v := 0 TO List.Count(colours) - 1 DO ASSERT(List.Get(colours, List.Get(map, v)) = List.Get(colours, v)) END;
+    FOR v := 0 TO Graph.Order(g) - 1 DO
+      u := v; x := List.Get(map, v); WHILE root[u] # u DO u := root[u] END; WHILE root[x] # x DO x := root[x] END;
+      IF u < x THEN root[x] := u ELSE root[u] := x END
+    END
+  END;
+  FOR v := 0 TO Graph.Order(g) - 1 DO u := v; WHILE root[u] # u DO u := root[u] END; ASSERT(List.Get(a.orbits, v) = u) END
+END CheckOwn;
+
+PROCEDURE Size(a: Symmetry.Analysis): INTEGER;
+VAR size, at: INTEGER;
+BEGIN ASSERT(Text.ParseInt(Symmetry.GroupOrder(a), size, at) = 0)
+RETURN size
+END Size;
+
+(* A graph as a number: bit i is the edge with number i. *)
+PROCEDURE Code(g: Graph.Graph; loops: BOOLEAN): INTEGER;
+VAR code, bit, u, v, last: INTEGER;
+BEGIN
+  bit := 1;
+  FOR v := 0 TO Graph.Order(g) - 1 DO
+    IF Graph.IsDirected(g) THEN last := Graph.Order(g) - 1 ELSE last := v - 1 END;
+    FOR u := 0 TO last DO IF (u # v) OR loops THEN IF Graph.HasEdge(g, v, u) THEN code := code + bit END; bit := 2 * bit END END
+  END
+RETURN code
+END Code;
+
+PROCEDURE Decode(VAR g: Graph.Graph; code, n: INTEGER; directed, loops: BOOLEAN);
+VAR u, v, last: INTEGER;
+BEGIN
+  IF directed THEN Graph.CreateDirected(n, g) ELSE Graph.Create(n, g) END;
+  FOR v := 0 TO n - 1 DO
+    IF directed THEN last := n - 1 ELSE last := v - 1 END;
+    FOR u := 0 TO last DO IF (u # v) OR loops THEN IF ODD(code) THEN Graph.AddEdge(g, v, u) END; code := code DIV 2 END END
+  END
+END Decode;
+
+(* Every graph, or directed graph with or without loops, with n vertices. *)
+PROCEDURE Every(kind: STRING; n, shades, want: INTEGER);
+VAR g: Graph.Graph; a: Symmetry.Analysis; colours: List.List; limits: Symmetry.Limits;
+  pairs, code, key, shade, v, i, rest, total: INTEGER;
+BEGIN
+  Symmetry.Defaults(limits); Clear(table); total := 0; shade := 0; rest := 1;
+  IF kind = "graph" THEN pairs := n * (n - 1) DIV 2 ELSIF kind = "loops" THEN pairs := n * n ELSE pairs := n * (n - 1) END;
+  FOR v := 1 TO n DO rest := rest * shades END;
+  WHILE shade < rest DO
+    List.Clear(colours); i := shade;
+    IF shades > 1 THEN
+      FOR v := 1 TO n DO
+        CASE i MOD shades OF 0: List.Add(colours, -9223372036854775807) | 1: List.Add(colours, 7) | 2: List.Add(colours, 9223372036854775807) END;
+        i := i DIV shades
+      END
+    END;
+    FOR code := 0 TO LSL(1, pairs) - 1 DO
+      Decode(g, code, n, kind # "graph", kind = "loops");
+      ASSERT(Symmetry.AnalyseWithin(g, colours, limits, a) = Symmetry.Ok);  (* every graph there is *)
+      IF code MOD 53 = 0 THEN CheckOwn(g, colours, a) END;
+      key := 0;                                        (* the shades of the form, as a number *)
+      FOR v := List.Count(a.colours) - 1 TO 0 BY -1 DO
+        key := key * 3 + ORD(List.Get(a.colours, v) > 0) + ORD(List.Get(a.colours, v) > 7)
+      END;
+      key := key * 1048576 + Code(a.form, kind = "loops");
+      total := (total * 31 + Lookup(table, key, shade * 1048576 + code)) MOD 1000000007;
+      total := (total * 31 + Size(a)) MOD 1000000007;
+      FOR v := 0 TO n - 1 DO total := (total * 31 + List.Get(a.orbits, v)) MOD 1000000007 END
+    END;
+    INC(shade)
+  END;
+  ASSERT(total = want)
+END Every;
+
+PROCEDURE Oracle;
+VAR lines: Text.LineScanner; scan: Text.Scanner; line, kind: STRING; n, shades, count: INTEGER;
+
+  PROCEDURE Number(VAR scan: Text.Scanner): INTEGER;
+  VAR item: STRING; value, at: INTEGER;
+  BEGIN ASSERT(Text.NextField(scan, item)); ASSERT(Text.ParseInt(item, value, at) = 0)
+  RETURN value
+  END Number;
+
+BEGIN
+  Text.Lines(Cases, lines); count := 0;
+  WHILE Text.NextLine(lines, line) DO
+    ASSERT(Text.Fields(line, " ", scan)); ASSERT(Text.NextField(scan, kind)); n := Number(scan); shades := Number(scan);
+    Every(kind, n, shades, Number(scan)); INC(count)
+  END;
+  ASSERT(count = 17)
+END Oracle;
+
+(* All graphs with n vertices, from those with n - 1 and one more vertex. The
+   numbers are OEIS A000088, and n! / automorphisms added up is the number of
+   graphs with names. *)
+PROCEDURE Numbers;
+CONST Want = "1 2 4 11 34 156 1044 12346";
+VAR old, new: ARRAY 12400 OF INTEGER; count, before, n, i, set, code, at, labelled, factorial, want: INTEGER;
+  g: Graph.Graph; a: Symmetry.Analysis; scan: Text.Scanner; item: STRING;
+BEGIN
+  ASSERT(Text.Fields(Want, " ", scan)); before := 1; factorial := 1;
+  FOR n := 1 TO 8 DO
+    Clear(table); count := 0; labelled := 0; factorial := factorial * n;
+    FOR i := 0 TO before - 1 DO
+      FOR set := 0 TO LSL(1, n - 1) - 1 DO           (* the edges of the last vertex have the highest numbers *)
+        Decode(g, old[i] + LSL(set, (n - 1) * (n - 2) DIV 2), n, FALSE, FALSE);
+        ASSERT(Symmetry.Analyse(g, a) = Symmetry.Ok); code := Code(a.form, FALSE);
+        IF Lookup(table, code, count) = table.count - 1 THEN
+          IF table.count > count THEN new[count] := code; INC(count); labelled := labelled + factorial DIV Size(a) END
+        END
+      END
+    END;
+    ASSERT(Text.NextField(scan, item)); ASSERT(Text.ParseInt(item, want, at) = 0); ASSERT(count = want);
+    ASSERT(labelled = LSL(1, n * (n - 1) DIV 2)); old := new; before := count
+  END
+END Numbers;
+
+(* The graph under other names gives the same form, and Isomorphic finds a
+   renaming. The number of automorphisms is as stated. *)
+PROCEDURE Known(g: Graph.Graph; order: STRING; orbits: INTEGER);
+VAR h, renamed: Graph.Graph; a, b: Symmetry.Analysis; places, map, none: List.List; k, v, count: INTEGER;
+BEGIN
+  ASSERT(Symmetry.Analyse(g, a) = Symmetry.Ok); CheckOwn(g, none, a);
+  ASSERT(Symmetry.GroupOrder(a) = order);
+  count := 0; FOR v := 0 TO Graph.Order(g) - 1 DO IF List.Get(a.orbits, v) = v THEN INC(count) END END; ASSERT(count = orbits);
+  FOR k := 1 TO 5 DO
+    Shuffled(Graph.Order(g), places); Graph.Relabel(g, places, h);
+    ASSERT(Symmetry.Analyse(h, b) = Symmetry.Ok); ASSERT(Graph.Equal(a.form, b.form)); ASSERT(Symmetry.GroupOrder(b) = order);
+    ASSERT(Symmetry.Isomorphic(g, h, map) = Symmetry.Ok); Graph.Relabel(g, map, renamed); ASSERT(Graph.Equal(renamed, h))
+  END
+END Known;
+
+(* Vertices x + side * y. Joined where test says so for the differences. *)
+PROCEDURE Grid(VAR g: Graph.Graph; side: INTEGER; shrikhande: BOOLEAN);
+VAR u, v, x, y: INTEGER; joined: BOOLEAN;
+BEGIN
+  Graph.Create(side * side, g);
+  FOR v := 0 TO side * side - 1 DO FOR u := 0 TO v - 1 DO
+    x := (v - u) MOD side; y := (v DIV side - u DIV side) MOD side;
+    IF shrikhande THEN joined := (x = 0) & ODD(y) OR (y = 0) & ODD(x) OR (x = y) & ODD(x) ELSE joined := (x = 0) OR (y = 0) END;
+    IF joined THEN Graph.AddEdge(g, u, v) END
+  END END
+END Grid;
+
+(* The pairs of n things: joined if they share one, or if they share none. *)
+PROCEDURE Pairs(VAR g: Graph.Graph; n: INTEGER; sharing: BOOLEAN);
+VAR a, b, c, d, i, k: INTEGER;
+BEGIN
+  Graph.Create(n * (n - 1) DIV 2, g); i := 0;
+  FOR a := 1 TO n - 1 DO FOR b := 0 TO a - 1 DO
+    k := 0;
+    FOR c := 1 TO n - 1 DO FOR d := 0 TO c - 1 DO
+      IF (k < i) & (((a = c) OR (a = d) OR (b = c) OR (b = d)) = sharing) THEN Graph.AddEdge(g, i, k) END; INC(k)
+    END END;
+    INC(i)
+  END END
+END Pairs;
+
+PROCEDURE Copies(part: Graph.Graph; count: INTEGER; VAR g: Graph.Graph);
+VAR n, i, u, v: INTEGER; near: Bits.Set;
+BEGIN
+  n := Graph.Order(part); Graph.Create(n * count, g);
+  FOR u := 0 TO n - 1 DO
+    Graph.Neighbours(part, u, near); v := Bits.Next(near, u);
+    WHILE v # Bits.None DO FOR i := 0 TO count - 1 DO Graph.AddEdge(g, i * n + u, i * n + v) END; v := Bits.Next(near, v) END
+  END
+END Copies;
+
+(* The parts of g and h side by side. *)
+PROCEDURE Beside(g, h: Graph.Graph; VAR both: Graph.Graph);
+VAR u, v, n: INTEGER; near: Bits.Set;
+BEGIN
+  n := Graph.Order(g); Graph.Create(n + Graph.Order(h), both);
+  FOR u := 0 TO n - 1 DO Graph.Neighbours(g, u, near); v := Bits.Next(near, u); WHILE v # Bits.None DO Graph.AddEdge(both, u, v); v := Bits.Next(near, v) END END;
+  FOR u := 0 TO Graph.Order(h) - 1 DO Graph.Neighbours(h, u, near); v := Bits.Next(near, u); WHILE v # Bits.None DO Graph.AddEdge(both, n + u, n + v); v := Bits.Next(near, v) END END
+END Beside;
+
+(* Seidel switching: exchange edges and gaps between the vertices of set and
+   the others. *)
+PROCEDURE Switch(VAR g: Graph.Graph; set: Bits.Set);
+VAR u, v: INTEGER;
+BEGIN
+  FOR v := 1 TO Graph.Order(g) - 1 DO FOR u := 0 TO v - 1 DO
+    IF Bits.Contains(set, u) # Bits.Contains(set, v) THEN IF Graph.HasEdge(g, u, v) THEN Graph.RemoveEdge(g, u, v) ELSE Graph.AddEdge(g, u, v) END END
+  END END
+END Switch;
+
+PROCEDURE Pair(a, b: INTEGER): INTEGER;                (* the vertex of Pairs for the things a < b *)
+RETURN b * (b - 1) DIV 2 + a
+END Pair;
+
+PROCEDURE Differ(g, h: Graph.Graph);
+VAR map, before: List.List;
+BEGIN List.Add(map, 77); before := map;
+  ASSERT(Symmetry.Isomorphic(g, h, map) = Symmetry.Different); ASSERT(List.Equal(map, before))
+END Differ;
+
+(* K copies of a connected graph have |Aut|^k * k! automorphisms, and with m copies of a different one the product of both. *)
+PROCEDURE Wreath(g: Graph.Graph; own: STRING; k: INTEGER; h: Graph.Graph; other: STRING; m: INTEGER);
+VAR many, more, all, mixed: Graph.Graph; a, b: Symmetry.Analysis; want: BigNum.Integer; none, places: List.List;
+
+  PROCEDURE Times(order: STRING; copies: INTEGER);
+  VAR i: INTEGER; x: BigNum.Integer;
+  BEGIN
+    FOR i := 1 TO copies DO ASSERT(BigNum.Parse(order, x) = BigNum.Ok); BigNum.Multiply(want, x, want); BigNum.FromInteger(i, x); BigNum.Multiply(want, x, want) END
+  END Times;
+
+BEGIN
+  BigNum.FromInteger(1, want); Times(own, k); Times(other, m); Copies(g, k, many); Copies(h, m, more); Beside(many, more, all);
+  ASSERT(Symmetry.Analyse(all, a) = Symmetry.Ok); ASSERT(Symmetry.GroupOrder(a) = BigNum.Format(want)); CheckOwn(all, none, a);                  (* copies *)
+  Shuffled(Graph.Order(all), places); Graph.Relabel(all, places, mixed);
+  ASSERT(Symmetry.Analyse(mixed, b) = Symmetry.Ok); ASSERT(Symmetry.GroupOrder(b) = BigNum.Format(want)); ASSERT(Graph.Equal(a.form, b.form)); CheckOwn(mixed, none, b)
+END Wreath;
+
+PROCEDURE Hard;
+VAR g, h, two: Graph.Graph; chang: ARRAY 4 OF Graph.Graph; set: Bits.Set; steps, status, i, k, u, v: INTEGER;
+  limits: Symmetry.Limits; a, before: Symmetry.Analysis; none, colours, map: List.List;
+BEGIN
+  Graph.Paley(5, g); Known(g, "10", 1); Graph.Paley(13, g); Known(g, "78", 1);                    (* p (p - 1) / 2 *)
+  Graph.Paley(17, g); Known(g, "136", 1); Graph.Paley(37, g); Known(g, "666", 1); Graph.Paley(101, g); Known(g, "5050", 1);
+  Pairs(g, 5, FALSE); Known(g, "120", 1);                                                        (* Petersen *)
+  Copies(g, 4, h); Known(h, "4976640000", 1);                                                    (* 120^4 * 4! *)
+  (* Two strongly regular graphs with 16 vertices, degree 6, and 2 and 2 common neighbours. *)
+  Grid(g, 4, TRUE); Known(g, "192", 1); Grid(h, 4, FALSE); Known(h, "1152", 1); Differ(g, h);
+  Copies(g, 2, two); Known(two, "73728", 1);
+  FOR i := 0 TO 5 DO Wreath(g, "192", i, h, "1152", 5 - i) END; Wreath(g, "192", 13, h, "1152", 11);
+  Graph.Create(1, two); Wreath(two, "1", 40, g, "192", 2); Graph.Create(2, two); Graph.AddEdge(two, 0, 1); Wreath(two, "2", 100, h, "1152", 3);
+  Graph.Create(6, two); FOR i := 0 TO 4 DO Graph.AddEdge(two, i, i + 1) END; Graph.AddEdge(two, 1, 3); Wreath(two, "1", 50, g, "192", 7);          (* six vertices without symmetry *)
+  (* The four with 28 vertices, degree 12, and 6 and 4: T(8) and Chang's three,
+     with 40320, 384, 360 and 96 automorphisms. *)
+  FOR i := 0 TO 3 DO Pairs(chang[i], 8, TRUE) END;
+  Bits.Clear(set); FOR i := 0 TO 3 DO Bits.Include(set, Pair(2 * i, 2 * i + 1)) END; Switch(chang[1], set);
+  Bits.Clear(set); FOR i := 0 TO 6 DO Bits.Include(set, Pair(i, i + 1)) END; Bits.Include(set, Pair(0, 7)); Switch(chang[3], set);
+  Bits.Clear(set); Bits.Include(set, Pair(0, 1)); Bits.Include(set, Pair(1, 2)); Bits.Include(set, Pair(0, 2));
+  FOR i := 3 TO 6 DO Bits.Include(set, Pair(i, i + 1)) END; Bits.Include(set, Pair(3, 7)); Switch(chang[2], set);
+  Known(chang[0], "40320", 1); Known(chang[1], "384", 2); Known(chang[2], "360", 2); Known(chang[3], "96", 2);
+  FOR i := 0 TO 3 DO FOR k := 0 TO i - 1 DO Differ(chang[i], chang[k]) END END;
+  (* Regular, equal degrees, and yet different. *)
+  Graph.Create(0, g); Known(g, "1", 0); Graph.Create(1, g); Known(g, "1", 1);
+  Bits.Clear(set); Bits.Include(set, 1); Graph.Circulant(6, set, g); Known(g, "12", 1); Graph.Complete(3, h); Copies(h, 2, two); Known(two, "72", 1); Differ(g, two);
+  Graph.Circulant(5, set, g); Copies(g, 8, h); Known(h, "4032000000000", 1);                     (* 10^8 * 8! *)
+  Graph.Create(256, g);                                                                          (* the cube of 8 dimensions: 2^8 * 8! *)
+  FOR v := 0 TO 255 DO FOR i := 0 TO 7 DO u := v + LSL(1, i); IF ~ODD(ASR(v, i)) THEN Graph.AddEdge(g, v, u) END END END;
+  Known(g, "10321920", 1);
+  Graph.Complete(25, g); Known(g, "15511210043330985984000000", 1);                              (* 25! *)
+  Graph.Create(25, h); Known(h, "15511210043330985984000000", 1);
+  (* A large graph without symmetry, but likely with the same degrees often. *)
+  Graph.Create(300, g); FOR i := 1 TO 9000 DO u := Random(300); v := Random(300); IF u # v THEN IF ~Graph.HasEdge(g, u, v) THEN Graph.AddEdge(g, u, v) END END END;
+  Known(g, "1", 300);
+  (* Colours hold vertices apart, and matter for what is equal. *)
+  Pairs(g, 5, FALSE); FOR v := 0 TO 9 DO List.Add(colours, ORD(v = 3)) END; Symmetry.Defaults(limits);
+  ASSERT(Symmetry.AnalyseWithin(g, colours, limits, a) = Symmetry.Ok); ASSERT(Symmetry.GroupOrder(a) = "12"); CheckOwn(g, colours, a);
+  List.Clear(colours); FOR v := 0 TO 9 DO List.Add(colours, ORD(v = 8)) END;
+  ASSERT(Symmetry.AnalyseWithin(g, colours, limits, before) = Symmetry.Ok); ASSERT(Symmetry.Match(a, before, map)); ASSERT(List.Get(map, 3) = 8);
+  List.Clear(colours); FOR v := 0 TO 9 DO List.Add(colours, 2 * ORD(v = 8)) END;
+  ASSERT(Symmetry.AnalyseWithin(g, colours, limits, before) = Symmetry.Ok); ASSERT(~Symmetry.Match(a, before, map));
+  (* A limit at any point gives Unfinished and changes nothing. *)
+  Grid(g, 4, TRUE); before := a; steps := 0; status := Symmetry.Unfinished;
+  WHILE status = Symmetry.Unfinished DO
+    ASSERT(steps < 100000); limits.steps := steps; status := Symmetry.AnalyseWithin(g, none, limits, a);
+    IF status = Symmetry.Unfinished THEN ASSERT(Graph.Equal(a.form, before.form) & (a.steps = before.steps)) END; INC(steps)
+  END;
+  ASSERT(status = Symmetry.Ok); ASSERT((steps > 100) & (a.steps = steps - 1)); ASSERT(Symmetry.GroupOrder(a) = "192")
+END Hard;
+
+PROCEDURE main(): INTEGER;
+BEGIN seed := 12345; Oracle; Hard; Numbers
+RETURN 0
+END main;
+END Main.

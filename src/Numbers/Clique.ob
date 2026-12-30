@@ -1,0 +1,313 @@
+(** Exact searches for cliques: sets of vertices that are all joined to each
+    other. Such a search can take longer than any computer will run, so each
+    has a limit on its work and says honestly when it stopped there.
+    Undirected graphs only. For independent sets, where no two are joined,
+    search the complement. *)
+MODULE Numbers.Clique;
+IMPORT Edges := Numbers.Internal.Edges, Common := Numbers, Sentences := Numbers.Text, Numbers.Internal.Words, Numbers.Internal.Layers, Numbers.Internal.Arrays, Numbers.BitSet, Numbers.Graph;
+
+CONST
+  (** The search is complete and the answer exact. *)
+  Ok* = Common.Ok;
+  (** The limit was reached and the answer is only a lower bound. *)
+  Unfinished* = Common.Unfinished;
+  (** The search needs more memory than the limit allows. There is no answer. *)
+  TooLarge* = Common.TooLarge;
+  (** There is not so much memory. There is no answer. *)
+  NoMemory* = Common.NoMemory;
+
+TYPE
+  (** A step is one pass over one row of the graph. A search keeps the rows in
+      memory, about order * order / 8 bytes, and up to three times as many in all.
+      Memory is the most it may take, in bytes. Call Defaults first and then
+      change what you need: 0 allows nothing, neither steps nor memory. *)
+  Limits* = RECORD steps*, memory*: INTEGER END;
+
+  (** The place in a listing. It is a plain value, and a copy goes on from the
+      same place. *)
+  Listing* = RECORD
+    graph: Graph.Graph; size, depth, steps, status: INTEGER;
+    clique: Layers.Layers                 (* the vertices chosen so far, in order *)
+  END;
+
+  Task = RECORD (Arrays.Task) g: Graph.Graph; other: BOOLEAN; order, words, size, steps, most, found: INTEGER; stopped: BOOLEAN; best: BitSet.Set END;
+
+(** What a status of this module means, in a sentence for a person. *)
+PROCEDURE Describe*(status: INTEGER): STRING;
+VAR text: STRING;
+BEGIN
+  IF status = Ok THEN text := "The search is complete."
+  ELSIF status = Unfinished THEN text := "The search stopped at its limit, so the answer is only a bound."
+  ELSIF status = TooLarge THEN text := "The search needs more memory than limits.memory allows."
+  ELSE text := Sentences.Describe(status)
+  END
+RETURN text
+END Describe;
+
+(** 200 million steps, which is some seconds on a small graph, and 1 GB, which is
+    enough for some 50,000 vertices. *)
+PROCEDURE Defaults*(VAR limits: Limits);
+BEGIN limits.steps := 200000000; limits.memory := 1073741824             (* LIMITS.md#steps-of-a-search, LIMITS.md#memory-of-a-search *)
+END Defaults;
+
+(* ---- The largest clique ---- *)
+
+(* Find a clique larger than task.found, which starts as 0, until none is left. Words
+   has the rows, then for each depth the vertices joined to all of the path and
+   those of them that are late, and one set to work with. *)
+PROCEDURE Search(VAR word: ARRAY OF SET; VAR number: ARRAY OF INTEGER; VAR raw: ARRAY OF BYTE; VAR task: Arrays.Task);
+
+  PROCEDURE Do(VAR t: Task);
+  VAR n, words, sorted, vertices, late, rest, place, name, path, found, at, degree, depth, v, u, w, k, d: INTEGER; set: SET;
+
+    PROCEDURE Step;
+    BEGIN IF t.steps = 0 THEN t.stopped := TRUE ELSE DEC(t.steps) END
+    END Step;
+
+    (* The path is a clique of depth vertices, and vertices has those joined to
+       all of them. Take vertices away in colour classes, where no two are
+       joined. Since a clique has at most one vertex of each class, the first
+       found - depth classes cannot make a clique larger than found. So every
+       larger clique has one of the late vertices, those that are left. *)
+    PROCEDURE Enter;
+    VAR w, v, k, class: INTEGER;
+    BEGIN
+      IF depth > t.found THEN t.found := depth; FOR k := 0 TO depth - 1 DO number[found + k] := number[path + k] END END;
+      vertices := (n + 2 * depth) * words; late := vertices + words; number[at + depth] := words - 1;
+      FOR k := 0 TO words - 1 DO word[late + k] := word[vertices + k] END;
+      FOR class := 1 TO t.found - depth DO
+        FOR k := 0 TO words - 1 DO word[rest + k] := word[late + k] END;
+        FOR w := 0 TO words - 1 DO
+          WHILE (word[rest + w] # {}) & ~t.stopped DO
+            Step; v := 64 * w + Words.Lowest(word[rest + w]); EXCL(word[late + w], v MOD 64); EXCL(word[rest + w], v MOD 64);
+            FOR k := w TO words - 1 DO word[rest + k] := word[rest + k] - word[v * words + k] END
+          END
+        END
+      END
+    END Enter;
+
+  BEGIN
+    n := t.order; words := t.words; rest := (n + 2 * t.most + 2) * words; sorted := rest + words;
+    place := 0; name := n; path := 2 * n; found := path + t.most + 1; at := found + t.most + 1; degree := at + t.most + 1;
+    Edges.Load(t.g, sorted, word, raw);
+    FOR v := 0 TO n - 1 DO
+      IF t.other THEN                                       (* the graph with the other edges *)
+        FOR w := 0 TO words - 1 DO word[sorted + v * words + w] := -word[sorted + v * words + w] END; EXCL(word[sorted + v * words + v DIV 64], v MOD 64);
+        IF n MOD 64 # 0 THEN word[sorted + v * words + words - 1] := word[sorted + v * words + words - 1] * {0..n MOD 64 - 1} END
+      END;
+      (* Vertices of high degree get low numbers, which makes the search shorter. *)
+      d := n - 1; FOR w := 0 TO words - 1 DO DEC(d, Words.Members(word[sorted + v * words + w])) END; number[name + v] := d; INC(number[degree + d + 1])
+    END;
+    FOR d := 1 TO n DO INC(number[degree + d], number[degree + d - 1]) END;
+    FOR v := 0 TO n - 1 DO d := number[name + v]; number[place + v] := number[degree + d]; INC(number[degree + d]) END;
+    FOR v := 0 TO n - 1 DO number[name + number[place + v]] := v END;
+    FOR v := 0 TO n - 1 DO
+      d := number[place + v] * words;
+      FOR w := 0 TO words - 1 DO
+        set := word[sorted + v * words + w];
+        WHILE set # {} DO u := 64 * w + Words.Lowest(set); EXCL(set, u MOD 64); u := number[place + u]; INCL(word[d + u DIV 64], u MOD 64) END
+      END;
+      INCL(word[n * words + v DIV 64], v MOD 64)
+    END;
+    depth := 0; Enter;
+    WHILE (depth >= 0) & ~t.stopped DO
+      w := number[at + depth]; vertices := (n + 2 * depth) * words; late := vertices + words;
+      WHILE (w >= 0) & (word[late + w] = {}) DO DEC(w) END; number[at + depth] := w;
+      IF w >= 0 THEN                                        (* go on with the last late vertex *)
+        Step; v := 64 * w + Words.Highest(word[late + w]); number[path + depth] := v;
+        FOR k := 0 TO words - 1 DO word[late + words + k] := word[vertices + k] * word[v * words + k] END;
+        INC(depth); Enter
+      ELSE                                                  (* go back, and take away the vertex that is done with *)
+        DEC(depth);
+        IF depth >= 0 THEN v := number[path + depth]; w := (n + 2 * depth) * words + v DIV 64; EXCL(word[w], v MOD 64); EXCL(word[w + words], v MOD 64) END
+      END
+    END;
+    FOR k := 0 TO t.found - 1 DO BitSet.Include(t.best, number[name + number[found + k]]) END
+  END Do;
+
+BEGIN Do(task(Task))
+END Search;
+
+(* Call body with this many words and numbers, if the limits allow it. *)
+PROCEDURE Run(VAR task: Task; limits: Limits; words, numbers: INTEGER; body: Arrays.Body): INTEGER;
+VAR status, most, raw: INTEGER;
+BEGIN
+  status := Ok; raw := Edges.Raw(task.g); most := limits.memory DIV 8;
+  IF words + numbers + raw DIV 8 > most THEN status := TooLarge
+  ELSIF ~Arrays.Give(words, numbers, raw, body, task) THEN status := NoMemory
+  ELSIF task.stopped THEN status := Unfinished
+  END
+RETURN status
+END Run;
+
+PROCEDURE Begin(VAR task: Task; g: Graph.Graph; limits: Limits);
+BEGIN
+  ASSERT(~Graph.IsDirected(g));
+  task.g := g; task.order := Graph.Order(g); task.words := (task.order + 63) DIV 64; task.steps := Arrays.Allowed(limits.steps); task.most := Edges.Most(Graph.EdgeCount(g))
+END Begin;
+
+PROCEDURE Largest(g: Graph.Graph; other: BOOLEAN; limits: Limits; VAR best: BitSet.Set): INTEGER;
+VAR task: Task; status: INTEGER;
+BEGIN
+  Begin(task, g, limits); task.other := other; IF other THEN task.most := Edges.Most(task.order * (task.order - 1) DIV 2 - Graph.EdgeCount(g)) END;
+  status := Run(task, limits, (2 * task.order + 2 * task.most + 3) * task.words, 3 * task.order + 3 * task.most + 4, Search);
+  IF (status = Ok) OR (status = Unfinished) THEN best := task.best END
+RETURN status
+END Largest;
+
+(** The same as Maximum, within limits. *)
+PROCEDURE MaximumWithin*(g: Graph.Graph; limits: Limits; VAR best: BitSet.Set): INTEGER;
+RETURN Largest(g, FALSE, limits, best)
+END MaximumWithin;
+
+(** Find a largest clique. Ok proves that no clique is larger. Unfinished gives
+    the largest one found within the limit, which always is a clique.
+    The limits are those of Defaults. *)
+PROCEDURE Maximum*(g: Graph.Graph; VAR best: BitSet.Set): INTEGER;
+VAR limits: Limits;
+BEGIN Defaults(limits)
+RETURN MaximumWithin(g, limits, best)
+END Maximum;
+
+(** The same as MaximumIndependent, within limits. *)
+PROCEDURE MaximumIndependentWithin*(g: Graph.Graph; limits: Limits; VAR best: BitSet.Set): INTEGER;
+RETURN Largest(g, TRUE, limits, best)
+END MaximumIndependentWithin;
+
+(** Find a largest set in which no two vertices are joined. Ok proves that no such set is larger. Unfinished gives the largest one
+    found within the limit, which always is such a set. The limits are those of Defaults. *)
+PROCEDURE MaximumIndependent*(g: Graph.Graph; VAR best: BitSet.Set): INTEGER;
+VAR limits: Limits;
+BEGIN Defaults(limits)
+RETURN MaximumIndependentWithin(g, limits, best)
+END MaximumIndependent;
+
+(* ---- All cliques of one size ---- *)
+
+(* Add up the cliques. Words has the rows and for each depth the vertices that
+   are joined to all of the path and were not tried yet. *)
+PROCEDURE CountAll(VAR word: ARRAY OF SET; VAR number: ARRAY OF INTEGER; VAR raw: ARRAY OF BYTE; VAR task: Arrays.Task);
+
+  PROCEDURE Do(VAR t: Task);
+  VAR words, vertices, at, members, depth, total, v, w, k: INTEGER;
+
+    PROCEDURE Enter;
+    VAR w: INTEGER;
+    BEGIN
+      vertices := (t.order + depth) * words; number[at + depth] := 0; number[members + depth] := 0;
+      FOR w := 0 TO words - 1 DO INC(number[members + depth], Words.Members(word[vertices + w])) END
+    END Enter;
+
+  BEGIN
+    words := t.words; at := 0; members := t.size + 1; total := 0; depth := 0; Edges.Load(t.g, 0, word, raw);
+    FOR v := 0 TO t.order - 1 DO INCL(word[t.order * words + v DIV 64], v MOD 64) END;
+    Enter;
+    WHILE (depth >= 0) & ~t.stopped DO
+      IF depth = t.size THEN INC(total); DEC(depth)
+      ELSIF depth = t.size - 1 THEN INC(total, number[members + depth]); DEC(depth)
+      ELSIF number[members + depth] < t.size - depth THEN DEC(depth)
+      ELSIF t.steps = 0 THEN t.stopped := TRUE
+      ELSE
+        vertices := (t.order + depth) * words; w := number[at + depth]; WHILE word[vertices + w] = {} DO INC(w) END; number[at + depth] := w;
+        DEC(t.steps); v := 64 * w + Words.Lowest(word[vertices + w]); EXCL(word[vertices + w], v MOD 64); DEC(number[members + depth]);
+        FOR k := 0 TO words - 1 DO word[vertices + words + k] := word[vertices + k] * word[v * words + k] END;
+        INC(depth); Enter
+      END
+    END;
+    t.found := total
+  END Do;
+
+BEGIN Do(task(Task))
+END CountAll;
+
+(** The same as Count, within limits. *)
+PROCEDURE CountWithin*(g: Graph.Graph; size: INTEGER; limits: Limits; VAR count: INTEGER): INTEGER;
+VAR task: Task; status: INTEGER;
+BEGIN
+  ASSERT(size >= 0); Begin(task, g, limits); task.size := size;
+  IF size > task.most THEN status := Ok; count := 0          (* there are too few edges *)
+  ELSE status := Run(task, limits, (task.order + size + 1) * task.words, 2 * size + 2, CountAll); IF (status = Ok) OR (status = Unfinished) THEN count := task.found END
+  END
+RETURN status
+END CountWithin;
+
+(** The number of cliques with exactly size vertices. Every set of size
+    vertices counts, also when it is part of a larger clique. Unfinished gives
+    the number found within the limit.
+    The limits are those of Defaults. *)
+PROCEDURE Count*(g: Graph.Graph; size: INTEGER; VAR count: INTEGER): INTEGER;
+VAR limits: Limits;
+BEGIN Defaults(limits)
+RETURN CountWithin(g, size, limits, count)
+END Count;
+
+(** The same as StartListing, within limits. *)
+PROCEDURE StartListingWithin*(g: Graph.Graph; size: INTEGER; limits: Limits; VAR all: Listing);
+BEGIN
+  ASSERT(~Graph.IsDirected(g)); ASSERT(size >= 0);
+  all.graph := g; all.size := size; all.steps := Arrays.Allowed(limits.steps); all.status := Ok; all.depth := 0; Layers.Clear(all.clique);
+  IF size > Graph.Order(g) THEN all.depth := -1 END
+END StartListingWithin;
+
+(** Start to list the cliques with exactly size vertices:
+      Clique.StartListing(g, 4, all);
+      WHILE Clique.Next(all, clique) DO ... END;
+      ASSERT(Clique.Status(all) = Clique.Ok)
+    The limit on steps is for the whole listing. It needs no memory for rows.
+    The limits are those of Defaults. *)
+PROCEDURE StartListing*(g: Graph.Graph; size: INTEGER; VAR all: Listing);
+VAR limits: Limits;
+BEGIN Defaults(limits); StartListingWithin(g, size, limits, all)
+END StartListing;
+
+(* The vertex at this depth of the clique, plus 1. 0 is before the first. *)
+PROCEDURE Chosen(all: Listing; depth: INTEGER): INTEGER;
+RETURN ORD(Layers.Get(all.clique, depth))
+END Chosen;
+
+PROCEDURE Choose(VAR all: Listing; depth, chosen: INTEGER);
+BEGIN Layers.Change(all.clique, depth, BITS(chosen), -BITS(chosen))
+END Choose;
+
+(** The next clique, in the order of the lists of their vertices. FALSE when
+    there are no more or the limit is reached. Status tells which. *)
+PROCEDURE Next*(VAR all: Listing; VAR clique: BitSet.Set): BOOLEAN;
+VAR w, i, v, first, members, order: INTEGER; found, more: BOOLEAN; word: SET; new: BitSet.Set; walk: Edges.Walk;
+BEGIN
+  found := FALSE; order := Graph.Order(all.graph);
+  IF (all.size = 0) & (all.depth = 0) THEN found := TRUE; all.depth := -1 END;     (* the empty set, once *)
+  WHILE ~found & (all.depth >= 0) & (all.status = Ok) DO
+    IF all.steps <= all.depth THEN all.status := Unfinished
+    ELSE
+      (* The vertices after the one at this depth that are joined to all before
+         it. If they are too few to fill the clique, change the vertex before. *)
+      all.steps := all.steps - all.depth - 1; v := Chosen(all, all.depth); first := v; members := order - v;
+      IF all.depth > 0 THEN
+        members := 0; Edges.StartRow(all.graph, Chosen(all, 0) - 1, v DIV 64, walk); more := v < order;
+        WHILE more DO
+          more := Edges.NextWord(all.graph, walk, w, word);
+          IF more THEN
+            IF w = v DIV 64 THEN word := word * {v MOD 64..63} END; i := 1;
+            WHILE (i < all.depth) & (word # {}) DO word := word * Edges.Word(all.graph, Chosen(all, i) - 1, w); INC(i) END;
+            IF word # {} THEN IF members = 0 THEN first := 64 * w + Words.Lowest(word) END; INC(members, Words.Members(word)) END;
+            more := members < all.size - all.depth          (* more would change nothing *)
+          END
+        END
+      END;
+      IF members < all.size - all.depth THEN DEC(all.depth)
+      ELSE
+        Choose(all, all.depth, first + 1);
+        IF all.depth = all.size - 1 THEN found := TRUE ELSE INC(all.depth); Choose(all, all.depth, first + 1) END
+      END
+    END
+  END;
+  IF found THEN FOR i := 0 TO all.size - 1 DO BitSet.Include(new, Chosen(all, i) - 1) END; clique := new END
+RETURN found
+END Next;
+
+(** Ok if every clique was listed, or can still be. Unfinished if the listing
+    stopped at its limit. *)
+PROCEDURE Status*(all: Listing): INTEGER;
+RETURN all.status
+END Status;
+END Numbers.Clique.

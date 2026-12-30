@@ -1,0 +1,129 @@
+(** Factors of polynomials with fractions as coefficients, in any number of
+    variables.
+
+      VAR p: Algebra.Polynomial; f: Factors.Factors; at: INTEGER;
+      ASSERT(Algebra.Parse("2 x^4 - 2", p, at) = Algebra.Ok);
+      ASSERT(Factors.Factor(p, f) = Factors.Ok);
+      Factors.Format(f)                                  2 (x - 1) (x + 1) (x^2 + 1)
+
+    What is found was multiplied out and compared with the polynomial before it
+    is given. That no factor can be split further is not checked: it rests on
+    this program. *)
+MODULE Numbers.Factors;
+IMPORT Algebra := Numbers.Algebra, B := BigNum, Cell := Numbers.Internal.Cell, Lists := Numbers.List, Packed := Numbers.Internal.Packed, Rational := Numbers.Rational, Numbers.Internal.Single, Numbers.Internal.Splitting, Sparse := Numbers.Internal.Terms, Text;
+
+CONST
+  (** The call did what it says. With any other status its results are unchanged, unless their description says more. *)
+  Ok* = Algebra.Ok;  (* as in Numbers.Algebra, which has Describe *)
+  (** A limit was reached first. *)
+  Unfinished* = Algebra.Unfinished;
+  (** The computer has not enough memory for this. *)
+  NoMemory* = Algebra.NoMemory;  (* as in Numbers.Algebra, which has Describe *)
+  (** A result did not pass its own check: a fault in this library. The result is not given out. Please report it. *)
+  Internal* = Algebra.Internal;  (* as in Numbers.Algebra, which has Describe *)
+
+TYPE
+  (** A product of powers: a constant and bases, each with its power. A base has whole coefficients without a common divisor, the
+      first above 0, and at least one variable. No two bases have a common divisor. A plain value: a new variable is 0. *)
+  Factors* = RECORD constant: Rational.Number; bases: Algebra.List; powers: Lists.List END;
+
+(** How many different bases there are. *)
+PROCEDURE Count*(f: Factors): INTEGER;
+RETURN Algebra.Count(f.bases)
+END Count;
+
+(** The number in front of the bases. *)
+PROCEDURE Constant*(f: Factors; VAR constant: Rational.Number);
+BEGIN constant := f.constant
+END Constant;
+
+(** A base and its power. The index goes from 0 to Count - 1. Another one stops the program. *)
+PROCEDURE Get*(f: Factors; index: INTEGER; VAR base: Algebra.Polynomial; VAR power: INTEGER);
+BEGIN Algebra.Get(f.bases, index, base); power := Lists.Get(f.powers, index)
+END Get;
+
+(* Compare term by term, the lowest degree and the smallest coefficient first. *)
+PROCEDURE Before(VAR r: Sparse.Run; a, b: Sparse.Term): BOOLEAN;
+VAR order: INTEGER;
+BEGIN
+  order := 0;
+  WHILE (order = 0) & (a # NIL) & (b # NIL) DO order := Sparse.Compare(r, a, b); IF order = 0 THEN order := Cell.Order(a.c, b.c) END; a := a.next; b := b.next END
+RETURN order < 0
+END Before;
+
+PROCEDURE Split(p: Algebra.Polynomial; whole: BOOLEAN; limits: Algebra.Limits; VAR f: Factors): INTEGER;
+VAR r: Sparse.Run; ring: Packed.Ring; a, t: Sparse.Term; content, below, one: Cell.Number; over, under: B.Integer; new: Factors; parts: Splitting.Parts; base: Algebra.Polynomial; i, j, best: INTEGER;
+BEGIN
+  ASSERT(Packed.IncludeAll(ring, p)); Packed.Start(ring, limits, r); a := Packed.Load(r, p, ring);
+  IF (r.stop = 0) & (a # NIL) THEN
+    Sparse.Content(r, a, content); IF Cell.Sign(a.c) < 0 THEN Cell.Negate(content) END; Sparse.Shrink(a, content); Packed.Below(p, below);
+    Cell.ToBig(content, over); Cell.ToBig(below, under); ASSERT(Rational.FromFraction(over, under, new.constant) = Rational.Ok);
+    IF whole THEN Splitting.Factor(r, a, parts) ELSE Splitting.SquareFree(r, a, parts) END; Cell.FromInteger(1, one);
+    FOR i := 0 TO parts.count - 1 DO                   (* in order: by power, then by first term *)
+      best := -1;
+      FOR j := 0 TO parts.count - 1 DO
+        IF Single.PowerAt(parts, j) > 0 THEN
+          IF best < 0 THEN best := j ELSIF Single.PowerAt(parts, j) < Single.PowerAt(parts, best) THEN best := j
+          ELSIF (Single.PowerAt(parts, j) = Single.PowerAt(parts, best)) & Before(r, Single.Get(parts, j), Single.Get(parts, best)) THEN best := j
+          END
+        END
+      END;
+      Lists.Add(new.powers, Single.PowerAt(parts, best)); t := Single.Get(parts, best); Single.Set(parts, best, NIL, 0); Packed.Store(r, t, one, ring, base); IF r.stop = 0 THEN Algebra.AddTo(new.bases, base) END
+    END;
+    Splitting.Clear(r, parts)
+  END;
+  Sparse.Free(r, a); IF r.stop = 0 THEN f := new END
+RETURN Packed.Status(r)
+END Split;
+
+(** The same as SquareFree, within limits. *)
+PROCEDURE SquareFreeWithin*(p: Algebra.Polynomial; limits: Algebra.Limits; VAR f: Factors): INTEGER;
+RETURN Split(p, FALSE, limits, f)
+END SquareFreeWithin;
+
+(** Write p as powers of polynomials without a square as a factor, at most one
+    for each power, the lowest power first.
+    The limits are those of Defaults. *)
+PROCEDURE SquareFree*(p: Algebra.Polynomial; VAR f: Factors): INTEGER;
+VAR limits: Algebra.Limits;
+BEGIN Algebra.Defaults(limits)
+RETURN SquareFreeWithin(p, limits, f)
+END SquareFree;
+
+(** The same as Factor, within limits. *)
+PROCEDURE FactorWithin*(p: Algebra.Polynomial; limits: Algebra.Limits; VAR f: Factors): INTEGER;
+RETURN Split(p, TRUE, limits, f)
+END FactorWithin;
+
+(** Write p as powers of polynomials that cannot be split with fractions as
+    coefficients.
+    The limits are those of Defaults. *)
+PROCEDURE Factor*(p: Algebra.Polynomial; VAR f: Factors): INTEGER;
+VAR limits: Algebra.Limits;
+BEGIN Algebra.Defaults(limits)
+RETURN FactorWithin(p, limits, f)
+END Factor;
+
+(** Multiply everything out, which gives the polynomial that was factored. *)
+PROCEDURE Product*(f: Factors; VAR p: Algebra.Polynomial): INTEGER;
+VAR all, base: Algebra.Polynomial; i, power, status: INTEGER;
+BEGIN
+  Algebra.FromNumber(f.constant, all); i := 0; status := Ok;
+  WHILE (i < Count(f)) & (status = Ok) DO Get(f, i, base, power); status := Algebra.Power(base, power, base); IF status = Ok THEN status := Algebra.Multiply(all, base, all) END; INC(i) END;
+  IF status = Ok THEN p := all END
+RETURN status
+END Product;
+
+(** As "2 (x - 1)^2 (x^2 + x + 1)", which Algebra.Parse reads as the product. *)
+PROCEDURE Format*(f: Factors): STRING;
+VAR text, bar: STRING; one, minus: Rational.Number; i, power: INTEGER; base: Algebra.Polynomial;
+BEGIN
+  text := ""; bar := ""; Rational.FromInteger(1, one); Rational.FromInteger(-1, minus);
+  IF (Count(f) > 0) & Rational.Equal(f.constant, minus) THEN text := "-" ELSIF (Count(f) = 0) OR ~Rational.Equal(f.constant, one) THEN text := Rational.Format(f.constant); bar := " " END;
+  FOR i := 0 TO Count(f) - 1 DO
+    Get(f, i, base, power); IF Algebra.Terms(base) > 1 THEN text := text + (bar + "(" + Algebra.Format(base) + ")") ELSE text := text + (bar + Algebra.Format(base)) END; bar := " ";
+    IF power > 1 THEN text := text + ("^" + Text.FromInt(power)) END
+  END
+RETURN text
+END Format;
+END Numbers.Factors.

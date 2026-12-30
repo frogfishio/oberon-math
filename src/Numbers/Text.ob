@@ -1,0 +1,39 @@
+(** The statuses of this package in words. It is a module of its own, so that Numbers also builds
+   without a heap. *)
+MODULE Numbers.Text;
+IMPORT N := Numbers;
+
+(** A sentence for any status that Numbers declares. *)
+PROCEDURE Describe*(status: INTEGER): STRING;
+VAR text: STRING;
+BEGIN
+  IF status = N.Ok THEN text := "The operation succeeded."
+  ELSIF status = N.InvalidRange THEN text := "An argument is outside the accepted range, or points are out of order."
+  ELSIF status = N.NoSpace THEN text := "The destination is too short."
+  ELSIF status = N.TooLarge THEN text := "The result is beyond the largest REAL or INTEGER, or a limit is passed. If it is the statistic of a test, p is next to 0."
+  ELSIF status = N.TooFew THEN text := "There are too few values or points."
+  ELSIF status = N.NotFinite THEN text := "A value is a NaN or an infinity."
+  ELSIF status = N.Undefined THEN text := "The result does not exist for these values."
+  ELSIF status = N.Unfinished THEN text := "A limit was reached before the result was found. Raise it in the limits of the form that ends in Within."
+  ELSIF status = N.NoMemory THEN text := "There is not enough memory."
+  ELSIF status = N.Internal THEN text := "The result did not pass its own check. This is an error in the library."
+  ELSIF status = N.Syntax THEN text := "The text is not in the form that this call reads."
+  ELSIF status = N.Truncated THEN text := "The text or record ends too early."
+  ELSIF status = N.Corrupt THEN text := "The text or record contradicts itself."
+  ELSIF status = N.DivideByZero THEN text := "Division by zero."
+  ELSIF status = N.Singular THEN text := "The matrix is singular or too close to it. Condition tells how close. For least squares with dependent columns take Spectrum.MinimumNorm."
+  ELSIF status = N.NotSymmetric THEN text := "The matrix is not symmetric."
+  ELSIF status = N.NotPositive THEN text := "The matrix is not positive definite."
+  ELSIF status = N.NotSettled THEN text := "The iteration did not settle."
+  ELSIF status = N.SameSign THEN text := "The function has the same sign at both ends."
+  ELSIF status = N.Contradiction THEN text := "The slopes do not fit the values of the function."
+  ELSIF status = N.Undetermined THEN text := "The data do not determine all the parameters."
+  ELSIF status = N.NotCounted THEN text := "Eigenvalues were found, but one may have been missed between them."
+  ELSIF status = N.RatesDiffer THEN text := "The rates differ. Bring the recording to the other rate with Resample first."
+  ELSIF status = N.Unsound THEN text := "The filter would not do what was asked for. Lower the order, or move the edges away from 0, from each other and from half the rate."
+  ELSE text := "Unknown status."
+  END
+RETURN text
+END Describe;
+
+END Numbers.Text.

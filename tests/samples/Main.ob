@@ -1,0 +1,129 @@
+MODULE Main;
+(* Numbers.Samples gives the bits of Numbers.Statistics, which tests/statistics compares with exact
+   values. A table instead of a vector stops the program: with an
+   argument it makes the mistake of that number. tests/stops.sh starts it once for each and compares
+   the outcome with stops.txt. *)
+IMPORT N := Numbers, S := Numbers.Samples, U := Numbers.Statistics, R := Numbers.Running, P := Numbers.Pairs, M := Numbers.Matrix,
+  Random, SYSTEM, Process, Text;
+
+CONST Most = 5000; Bins = 7; Kept = -12345.0;
+
+VAR errorAt: INTEGER; a, b, c: ARRAY Most OF REAL; g: Random.State;
+
+PROCEDURE Same(status, expected: INTEGER; x, y: REAL);
+BEGIN ASSERT(status = expected); ASSERT(SYSTEM.VAL(UINT64, x) = SYSTEM.VAL(UINT64, y)) END Same;
+
+(* The first n of the array, as a row or as a column *)
+PROCEDURE Vector(values: ARRAY OF REAL; n: INTEGER; row: BOOLEAN; VAR v: M.Matrix);
+VAR i: INTEGER;
+BEGIN IF row THEN M.Zero(1, n, v) ELSE M.Zero(n, 1, v) END; FOR i := 0 TO n - 1 DO M.SetItem(v, i, values[i]) END END Vector;
+
+(* Every call with one sample or two. A result that is refused stays as it was, in both. *)
+PROCEDURE Compare(n: INTEGER; row: BOOLEAN);
+VAR x, y, z: M.Matrix; r, t, p: REAL; i, k: INTEGER; l, m: P.Line; e, f: ARRAY Bins OF INTEGER; s, u: R.Summary; v, w: P.Summary;
+BEGIN
+  Vector(a, n, row, x); Vector(b, n, ~row, y);
+  r := Kept; t := Kept; i := U.Mean(a, n, t); Same(S.Mean(x, r), i, r, t);
+  r := Kept; t := Kept; i := U.SampleVariance(a, n, t); Same(S.SampleVariance(x, r), i, r, t);
+  r := Kept; t := Kept; i := U.PopulationVariance(a, n, t); Same(S.PopulationVariance(x, r), i, r, t);
+  r := Kept; t := Kept; i := U.SampleDeviation(a, n, t); Same(S.SampleDeviation(x, r), i, r, t);
+  r := Kept; t := Kept; i := U.PopulationDeviation(a, n, t); Same(S.PopulationDeviation(x, r), i, r, t);
+  r := Kept; t := Kept; i := U.SampleCovariance(a, b, n, t); Same(S.SampleCovariance(x, y, r), i, r, t);
+  r := Kept; t := Kept; i := U.PopulationCovariance(a, b, n, t); Same(S.PopulationCovariance(x, y, r), i, r, t);
+  r := Kept; t := Kept; i := U.Correlation(a, b, n, t); Same(S.Correlation(x, y, r), i, r, t);
+  l.slope := Kept; l.interceptError := Kept; m := l; i := U.FitLine(a, b, n, m); Same(S.FitLine(x, y, l), i, l.slope, m.slope);
+  Same(0, 0, l.intercept, m.intercept); Same(0, 0, l.slopeError, m.slopeError); Same(0, 0, l.interceptError, m.interceptError); Same(0, 0, l.residual, m.residual); Same(0, 0, l.fit, m.fit);
+  i := U.Summarize(a, n, u); ASSERT(S.Summarize(x, s) = i); ASSERT(R.Count(s) = n); r := Kept; t := Kept; i := R.SampleKurtosis(u, t); Same(R.SampleKurtosis(s, r), i, r, t);
+  i := U.SummarizePairs(a, b, n, w); ASSERT(S.SummarizePairs(x, y, v) = i); ASSERT(P.Count(v) = n); r := Kept; t := Kept; i := P.Correlation(w, t); Same(P.Correlation(v, r), i, r, t);
+  r := Kept; t := Kept; i := U.Median(a, n, t); Same(S.Median(x, r), i, r, t);
+  FOR k := -1 TO 9 DO
+    p := FLT(k) / 8.0; IF k = 3 THEN p := 0.1 END;
+    r := Kept; t := Kept; i := U.Quantile(a, n, p, t); Same(S.Quantile(x, p, r), i, r, t)
+  END;
+  r := Kept; Same(S.Quantile(x, N.NaN, r), N.InvalidRange, r, Kept);
+  FOR k := 0 TO Bins - 1 DO e[k] := 77; f[k] := 77 END;
+  i := U.Histogram(a, n, -1.0, 1.5, f); ASSERT(S.Histogram(x, -1.0, 1.5, e) = i); FOR k := 0 TO Bins - 1 DO ASSERT(e[k] = f[k]) END;
+  ASSERT(S.Histogram(x, 1.0, 1.0, e) = N.InvalidRange); FOR k := 0 TO Bins - 1 DO ASSERT(e[k] = f[k]) END;
+  r := Kept; t := Kept; i := U.SortedQuantile(a, n, 0.3, t); Same(S.SortedQuantile(x, 0.3, r), i, r, t);
+  (* sorted into another vector, and then into itself. If it is refused nothing changes *)
+  c := a; i := U.Sort(c, n); M.Zero(2, 2, z); ASSERT(S.Sort(x, z) = i);
+  IF i = N.Ok THEN
+    ASSERT((M.Rows(z) = M.Rows(x)) & (M.Columns(z) = M.Columns(x))); FOR k := 0 TO n - 1 DO Same(0, 0, M.Item(z, k), c[k]); Same(0, 0, M.Item(x, k), a[k]) END;
+    r := Kept; t := Kept; i := U.SortedQuantile(c, n, 0.3, t); Same(S.SortedQuantile(z, 0.3, r), i, r, t); i := N.Ok
+  ELSE ASSERT((M.Rows(z) = 2) & (M.Columns(z) = 2)); c := a
+  END;
+  ASSERT(S.Sort(x, x) = i); FOR k := 0 TO n - 1 DO Same(0, 0, M.Item(x, k), c[k]) END
+END Compare;
+
+PROCEDURE Unit(): REAL;      (* from 0 to 1 *)
+VAR k: INTEGER;
+BEGIN ASSERT(Random.Below(g, 1000000007, k)) RETURN FLT(k) / 1000000007.0 END Unit;
+
+(* kind 0: any values. 1: few different ones, with zeros of both signs. 2: all the same. 3: descending *)
+PROCEDURE Fill(kind: INTEGER);
+VAR i: INTEGER;
+BEGIN
+  FOR i := 0 TO Most - 1 DO
+    b[i] := 3.0 * Unit() - 1.0;
+    CASE kind OF
+      0: a[i] := 4.0 * Unit() - 2.0
+    | 1: a[i] := FLT(FLOOR(5.0 * Unit())) - 2.0; IF (a[i] = 0.0) & (Unit() < 0.5) THEN a[i] := -a[i] END
+    | 2: a[i] := 0.1
+    | 3: a[i] := -FLT(i) / 1000.0
+    END
+  END
+END Fill;
+
+PROCEDURE All;
+VAR kind, i, k, n: INTEGER; bad: ARRAY 3 OF REAL; empty, x, y: M.Matrix; r: REAL; l, m: P.Line; s: R.Summary;
+BEGIN
+  FOR kind := 0 TO 3 DO
+    Fill(kind); FOR n := 0 TO 5 DO Compare(n, FALSE); Compare(n, TRUE) END;
+    Compare(1024, FALSE); Compare(1025, TRUE); Compare(2049, FALSE); Compare(Most, FALSE); Compare(Most, TRUE)
+  END;
+  (* a value that is no number, in either sample, first, last and beyond the first piece *)
+  bad[0] := N.NaN; bad[1] := N.Infinity; bad[2] := -N.Infinity;
+  FOR i := 0 TO 2 DO
+    FOR k := 0 TO 2 DO
+      Fill(0); n := k * 1500; a[n] := bad[i]; Compare(3001, k = 1); ASSERT(S.Mean(empty, r) = N.TooFew);
+      Vector(a, 3001, FALSE, x); r := Kept; Same(S.Mean(x, r), N.NotFinite, r, Kept); Same(S.Median(x, r), N.NotFinite, r, Kept);
+      Fill(0); b[n] := bad[i]; Compare(3001, k = 1)
+    END
+  END;
+  (* a variable that was never set, and vectors without rows or columns, are empty samples *)
+  FOR i := 0 TO 2 DO
+    IF i = 1 THEN M.Zero(0, 1, empty) ELSIF i = 2 THEN M.Zero(1, 0, empty) END; r := Kept;
+    Same(S.Mean(empty, r), N.TooFew, r, Kept); Same(S.Correlation(empty, empty, r), N.TooFew, r, Kept); Same(S.Quantile(empty, 0.5, r), N.TooFew, r, Kept);
+    ASSERT(S.Summarize(empty, s) = N.Ok); ASSERT(R.Count(s) = 0); ASSERT(S.Sort(empty, y) = N.Ok); ASSERT((M.Rows(y) = M.Rows(empty)) & (M.Columns(y) = M.Columns(empty)))
+  END;
+  (* The example of the README: the line of y on x is not that of x on y *)
+  ASSERT(M.Parse("1; 2; 3; 4", x, errorAt) = M.Ok); ASSERT(M.Parse("2; 1; 4; 3", y, errorAt) = M.Ok); ASSERT((S.FitLine(x, y, l) = N.Ok) & (S.FitLine(y, x, m) = N.Ok));
+  ASSERT((l.slope = 0.6) & (l.intercept = 1.0) & (m.slope = 0.6)); ASSERT(M.Parse("2; 1; 4; 9", y, errorAt) = M.Ok); ASSERT((S.FitLine(x, y, l) = N.Ok) & (S.FitLine(y, x, m) = N.Ok));
+  ASSERT((l.slope = 2.4) & (l.intercept = -2.0)); ASSERT(ABS(m.slope * l.slope - m.fit) < 1.0E-15); ASSERT(ABS(1.0 / m.slope - l.slope) > 0.1)
+END All;
+
+(* ---- Mistakes ---- *)
+
+PROCEDURE Mistake(k: INTEGER);
+VAR t, x, y, z: M.Matrix; r: REAL; i: INTEGER; l: P.Line; s: R.Summary; p: P.Summary; bins: ARRAY 2 OF INTEGER;
+BEGIN
+  M.Zero(3, 2, t); M.Zero(6, 1, x); M.Zero(1, 4, y);
+  CASE k OF
+    0: i := S.Summarize(t, s) | 1: i := S.Mean(t, r) | 2: i := S.SampleVariance(t, r) | 3: i := S.PopulationVariance(t, r)
+  | 4: i := S.SampleDeviation(t, r) | 5: i := S.PopulationDeviation(t, r) | 6: i := S.Quantile(t, 0.5, r) | 7: i := S.Median(t, r)
+  | 8: i := S.Sort(t, z) | 9: i := S.SortedQuantile(t, 0.5, r) | 10: i := S.Histogram(t, 0.0, 1.0, bins)
+  | 11: i := S.SummarizePairs(x, t, p) | 12: i := S.SampleCovariance(t, x, r) | 13: i := S.PopulationCovariance(x, t, r)
+  | 14: i := S.Correlation(t, x, r) | 15: i := S.FitLine(x, t, l)
+  | 16: i := S.SummarizePairs(x, y, p) | 17: i := S.SampleCovariance(x, y, r) | 18: i := S.PopulationCovariance(x, y, r) | 19: i := S.Correlation(x, y, r) | 20: i := S.FitLine(x, y, l)
+  END
+END Mistake;
+
+PROCEDURE main(): INTEGER;
+VAR text: STRING; k, at: INTEGER;
+BEGIN
+  IF Process.ArgumentCount() = 0 THEN Random.Seed(g, 4711); All
+  ELSE ASSERT(Process.Argument(0, text) = Process.Ok); ASSERT(Text.ParseInt(text, k, at) = 0); Mistake(k)
+  END
+RETURN 0
+END main;
+END Main.

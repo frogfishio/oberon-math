@@ -1,0 +1,236 @@
+(** Statistics of the first count values of an array. The array is only read, apart
+   from Sort. Nothing is allocated.
+
+   Sample... estimates the property of the population the values were drawn from,
+   and so divides by count - 1. Population... takes the values as the whole
+   population and divides by count.
+
+   Every call returns a status and leaves the result alone unless it is Ok.
+   InvalidRange: count is outside the array, or another argument is out of range.
+   NoSpace: the array for the result is too short.
+   TooFew: the sample is empty or too small. NotFinite: the values hold a NaN or an
+   infinity. Undefined: the value does not exist, as the correlation of a constant.
+   TooLarge: the result exceeds the REALs. *)
+MODULE Numbers.Statistics;
+IMPORT Math, N := Numbers, W := Numbers.Internal.Wide, R := Numbers.Running, P := Numbers.Pairs, Order := Numbers.Internal.Order;
+
+(** Copy values[start] to values[start + count - 1] to the front of part, for the calls here that
+   read the first count values of an array. The rest of part stays as it is. part may be the
+   array values itself. InvalidRange if these values are not all in the array, NoSpace if part
+   is too short. *)
+PROCEDURE Take*(values: ARRAY OF REAL; start, count: INTEGER; VAR part: ARRAY OF REAL): INTEGER;
+VAR i, status: INTEGER;
+BEGIN
+  status := N.Ok;
+  IF (start < 0) OR (count < 0) OR (start > LEN(values)) OR (count > LEN(values) - start) THEN status := N.InvalidRange
+  ELSIF count > LEN(part) THEN status := N.NoSpace
+  ELSE FOR i := 0 TO count - 1 DO part[i] := values[start + i] END
+  END
+RETURN status
+END Take;
+
+(** All statistics of one sample in one pass: then ask Numbers.Running for each. *)
+PROCEDURE Summarize*(values: ARRAY OF REAL; count: INTEGER; VAR s: R.Summary): INTEGER;
+VAR i, status: INTEGER;
+BEGIN
+  status := N.InvalidRange;
+  IF (count >= 0) & (count <= LEN(values)) THEN
+    R.Reset(s); FOR i := 0 TO count - 1 DO R.Add(s, values[i]) END; status := N.Ok
+  END
+RETURN status
+END Summarize;
+
+(** Covariance, correlation and the best line of the pairs x[i], y[i] in one pass: then ask Numbers.Pairs. *)
+PROCEDURE SummarizePairs*(x, y: ARRAY OF REAL; count: INTEGER; VAR s: P.Summary): INTEGER;
+VAR i, status: INTEGER;
+BEGIN
+  status := N.InvalidRange;
+  IF (count >= 0) & (count <= LEN(x)) & (count <= LEN(y)) THEN
+    P.Reset(s); FOR i := 0 TO count - 1 DO P.Add(s, x[i], y[i]) END; status := N.Ok
+  END
+RETURN status
+END SummarizePairs;
+
+(** The mean, from the exact sum. *)
+PROCEDURE Mean*(values: ARRAY OF REAL; count: INTEGER; VAR mean: REAL): INTEGER;
+VAR s: R.Summary; status: INTEGER;
+BEGIN
+  status := Summarize(values, count, s); IF status = N.Ok THEN status := R.Mean(s, mean) END
+RETURN status
+END Mean;
+
+(** The sum of (x - mean)^2, over count - 1. Needs two values. *)
+PROCEDURE SampleVariance*(values: ARRAY OF REAL; count: INTEGER; VAR variance: REAL): INTEGER;
+VAR s: R.Summary; status: INTEGER;
+BEGIN
+  status := Summarize(values, count, s); IF status = N.Ok THEN status := R.SampleVariance(s, variance) END
+RETURN status
+END SampleVariance;
+
+(** The sum of (x - mean)^2, over count. *)
+PROCEDURE PopulationVariance*(values: ARRAY OF REAL; count: INTEGER; VAR variance: REAL): INTEGER;
+VAR s: R.Summary; status: INTEGER;
+BEGIN
+  status := Summarize(values, count, s); IF status = N.Ok THEN status := R.PopulationVariance(s, variance) END
+RETURN status
+END PopulationVariance;
+
+(** The square root of SampleVariance. *)
+PROCEDURE SampleDeviation*(values: ARRAY OF REAL; count: INTEGER; VAR deviation: REAL): INTEGER;
+VAR s: R.Summary; status: INTEGER;
+BEGIN
+  status := Summarize(values, count, s); IF status = N.Ok THEN status := R.SampleDeviation(s, deviation) END
+RETURN status
+END SampleDeviation;
+
+(** The square root of PopulationVariance. *)
+PROCEDURE PopulationDeviation*(values: ARRAY OF REAL; count: INTEGER; VAR deviation: REAL): INTEGER;
+VAR s: R.Summary; status: INTEGER;
+BEGIN
+  status := Summarize(values, count, s); IF status = N.Ok THEN status := R.PopulationDeviation(s, deviation) END
+RETURN status
+END PopulationDeviation;
+
+(* ---- Two variables ---- *)
+
+(** The sum of (x - mean x) (y - mean y), over count - 1. Needs two pairs. *)
+PROCEDURE SampleCovariance*(x, y: ARRAY OF REAL; count: INTEGER; VAR covariance: REAL): INTEGER;
+VAR s: P.Summary; status: INTEGER;
+BEGIN
+  status := SummarizePairs(x, y, count, s); IF status = N.Ok THEN status := P.SampleCovariance(s, covariance) END
+RETURN status
+END SampleCovariance;
+
+(** The sum of (x - mean x) (y - mean y), over count: the pairs are the whole population. *)
+PROCEDURE PopulationCovariance*(x, y: ARRAY OF REAL; count: INTEGER; VAR covariance: REAL): INTEGER;
+VAR s: P.Summary; status: INTEGER;
+BEGIN
+  status := SummarizePairs(x, y, count, s); IF status = N.Ok THEN status := P.PopulationCovariance(s, covariance) END
+RETURN status
+END PopulationCovariance;
+
+(** Pearson's r, from -1 to 1. Undefined when all x or all y are equal. *)
+PROCEDURE Correlation*(x, y: ARRAY OF REAL; count: INTEGER; VAR r: REAL): INTEGER;
+VAR s: P.Summary; status: INTEGER;
+BEGIN
+  status := SummarizePairs(x, y, count, s); IF status = N.Ok THEN status := P.Correlation(s, r) END
+RETURN status
+END Correlation;
+
+(** The line with the least sum of squared errors in y. P.At(line, x) reads a
+   value off it. Undefined when all x are equal. How small an intercept can be told
+   from 0 is said at Pairs.Fit. *)
+PROCEDURE FitLine*(x, y: ARRAY OF REAL; count: INTEGER; VAR line: P.Line): INTEGER;
+VAR s: P.Summary; status: INTEGER;
+BEGIN
+  status := SummarizePairs(x, y, count, s); IF status = N.Ok THEN status := P.Fit(s, line) END
+RETURN status
+END FitLine;
+
+(* ---- Order ---- *)
+
+PROCEDURE Check(values: ARRAY OF REAL; count: INTEGER): INTEGER;
+VAR i, status: INTEGER;
+BEGIN
+  status := N.Ok;
+  IF (count < 0) OR (count > LEN(values)) THEN status := N.InvalidRange
+  ELSIF count = 0 THEN status := N.TooFew
+  ELSE FOR i := 0 TO count - 1 DO IF ~Math.IsFinite(values[i]) THEN status := N.NotFinite END END
+  END
+RETURN status
+END Check;
+
+(** The quantile for p from 0 to 1: the value at place (count - 1) * p in ascending
+   order, counted from 0, with a straight line between neighbours. This is type 7
+   of Hyndman and Fan, the default of R, NumPy and spreadsheets. *)
+PROCEDURE Quantile*(values: ARRAY OF REAL; count: INTEGER; p: REAL; VAR quantile: REAL): INTEGER;
+VAR status, k: INTEGER; part: W.Real; s: Order.Search;
+BEGIN
+  status := Check(values, count);
+  IF ~((p >= 0.0) & (p <= 1.0)) THEN status := N.InvalidRange END;
+  IF status = N.Ok THEN
+    Order.Locate(count, p, k, part); Order.Begin(s, k); REPEAT Order.See(s, values, count) UNTIL ~Order.Again(s); quantile := Order.Blend(s.low, s.high, part)
+  END
+RETURN status
+END Quantile;
+
+(** The middle value, or the mean of the two middle ones. *)
+PROCEDURE Median*(values: ARRAY OF REAL; count: INTEGER; VAR median: REAL): INTEGER;
+BEGIN RETURN Quantile(values, count, 0.5, median) END Median;
+
+(** Sort the first count values in ascending order. NotFinite if one is a NaN;
+   infinities have their place, and -0 comes before 0. On failure nothing moves. *)
+PROCEDURE Sort*(VAR values: ARRAY OF REAL; count: INTEGER): INTEGER;
+VAR i, status: INTEGER; x: REAL;
+
+  (* Let x sink from the root i of a heap of n values. *)
+  PROCEDURE Sink(i, n: INTEGER);
+  VAR k: INTEGER; moving: BOOLEAN;
+  BEGIN
+    moving := TRUE;
+    WHILE moving & (2 * i + 1 < n) DO
+      k := 2 * i + 1;
+      IF (k + 1 < n) & Order.Before(values[k], values[k + 1]) THEN INC(k) END;
+      IF Order.Before(x, values[k]) THEN values[i] := values[k]; i := k ELSE moving := FALSE END
+    END;
+    values[i] := x
+  END Sink;
+
+BEGIN
+  status := N.Ok;
+  IF (count < 0) OR (count > LEN(values)) THEN status := N.InvalidRange
+  ELSE FOR i := 0 TO count - 1 DO IF values[i] # values[i] THEN status := N.NotFinite END END
+  END;
+  IF status = N.Ok THEN
+    FOR i := count DIV 2 - 1 TO 0 BY -1 DO x := values[i]; Sink(i, count) END;
+    FOR i := count - 1 TO 1 BY -1 DO x := values[i]; values[i] := values[0]; Sink(0, i) END
+  END
+RETURN status
+END Sort;
+
+(** Quantile for values that are already in ascending order, in constant time after
+   one check of the order. InvalidRange if they are not. *)
+PROCEDURE SortedQuantile*(values: ARRAY OF REAL; count: INTEGER; p: REAL; VAR quantile: REAL): INTEGER;
+VAR status, k, i: INTEGER; part: W.Real;
+BEGIN
+  status := Check(values, count);
+  IF ~((p >= 0.0) & (p <= 1.0)) THEN status := N.InvalidRange END;
+  IF status = N.Ok THEN
+    FOR i := 1 TO count - 1 DO IF values[i - 1] > values[i] THEN status := N.InvalidRange END END
+  END;
+  IF status = N.Ok THEN
+    Order.Locate(count, p, k, part); quantile := Order.Blend(values[k], values[Math.Min(k + 1, count - 1)], part)
+  END
+RETURN status
+END SortedQuantile;
+
+(* ---- Histogram ---- *)
+
+(** Count the values in LEN(bins) equal intervals from low to high. An interval holds
+   its lower edge, and the last one also high. Values outside low .. high are left
+   out, so the bins may add up to less than count. The edges are exact fractions. *)
+PROCEDURE Histogram*(values: ARRAY OF REAL; count: INTEGER; low, high: REAL; VAR bins: ARRAY OF INTEGER): INTEGER;
+VAR status, i, k: INTEGER;
+BEGIN
+  status := Check(values, count);
+  IF status = N.TooFew THEN status := N.Ok END;
+  IF ~Order.IsRange(low, high) THEN status := N.InvalidRange END;
+  IF status = N.Ok THEN
+    FOR i := 0 TO LEN(bins) - 1 DO bins[i] := 0 END;
+    FOR i := 0 TO count - 1 DO k := Order.Bin(values[i], low, high, LEN(bins)); IF k >= 0 THEN INC(bins[k]) END END
+  END
+RETURN status
+END Histogram;
+
+(** Where bin i of n starts, for i from 0 to n: edge n is high. NaN for other i. *)
+PROCEDURE BinEdge*(low, high: REAL; n, i: INTEGER): REAL;
+VAR part: W.Real; x: REAL;
+BEGIN
+  x := N.NaN;
+  IF (n > 0) & (i >= 0) & (i <= n) & Math.IsFinite(low) & Math.IsFinite(high) THEN
+    W.Ratio(FLT(i), FLT(n), part); x := Order.Blend(low, high, part)
+  END
+RETURN x
+END BinEdge;
+
+END Numbers.Statistics.

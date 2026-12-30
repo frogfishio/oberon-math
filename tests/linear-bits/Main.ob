@@ -1,0 +1,137 @@
+MODULE Main;
+(* Every matrix of 0 and 1 of order 1 to 4, 66066 in number, by every decomposition: SVD,
+   General, Values, QR, LU, Inverse and Determinant, and each symmetric one by Symmetric
+   and, with enough on its diagonal, by Cholesky. The rank, the determinant and the
+   inverse are compared with exact whole numbers. No kind of ordinary small matrix can
+   hide from this. *)
+IMPORT M := Numbers.Matrix, L := Numbers.Linear, S := Numbers.Spectrum, Text, IO, C := IO.Console;
+
+CONST Ok = M.Ok; Unit = 1.1102230246251565E-16;
+
+TYPE Square = ARRAY 4, 4 OF REAL; Whole = ARRAY 4, 4 OF INTEGER;
+
+VAR worst: ARRAY 6 OF REAL;                     (* over n u: General, Symmetric, QR, LU, Cholesky, SVD *)
+
+PROCEDURE Load(a: M.Matrix; n: INTEGER; VAR x: Square);
+VAR i, k: INTEGER;
+BEGIN ASSERT((M.Rows(a) = n) & (M.Columns(a) = n)); FOR i := 0 TO n - 1 DO FOR k := 0 TO n - 1 DO x[i, k] := M.Get(a, i, k) END END END Load;
+
+(* z := z + sign * x * y, where flip takes the transpose of y *)
+PROCEDURE Add(x, y: Square; n: INTEGER; sign: REAL; flip: BOOLEAN; VAR z: Square);
+VAR i, k, j: INTEGER; s: REAL;
+BEGIN
+  FOR i := 0 TO n - 1 DO FOR k := 0 TO n - 1 DO
+    s := 0.0; FOR j := 0 TO n - 1 DO IF flip THEN s := s + x[i, j] * y[k, j] ELSE s := s + x[i, j] * y[j, k] END END; z[i, k] := z[i, k] + sign * s
+  END END
+END Add;
+
+PROCEDURE Clear(VAR z: Square);
+VAR i, k: INTEGER;
+BEGIN FOR i := 0 TO 3 DO FOR k := 0 TO 3 DO z[i, k] := 0.0 END END END Clear;
+
+(* What is left has to be about 0. The products here are ordinary ones, which adds up to
+   about n u to each. *)
+PROCEDURE Note(k: INTEGER; z: Square; n: INTEGER; limit: REAL);
+VAR i, j: INTEGER; e: REAL;
+BEGIN
+  FOR i := 0 TO n - 1 DO FOR j := 0 TO n - 1 DO
+    e := ABS(z[i, j]) / Unit / FLT(n); IF ~(e <= worst[k]) THEN worst[k] := e END; ASSERT(e <= limit)
+  END END
+END Note;
+
+(* The columns of x are orthonormal *)
+PROCEDURE Straight(k: INTEGER; x: Square; n: INTEGER);
+VAR i, j: INTEGER; t, z: Square;
+BEGIN
+  Clear(z); FOR i := 0 TO n - 1 DO z[i, i] := -1.0; FOR j := 0 TO n - 1 DO t[i, j] := x[j, i] END END;
+  Add(t, x, n, 1.0, FALSE, z); Note(k, z, n, 5.0)
+END Straight;
+
+(* x with column k times d[k] *)
+PROCEDURE Stretch(x: Square; d: M.Matrix; column, n: INTEGER; VAR y: Square);
+VAR i, k: INTEGER; f: REAL;
+BEGIN FOR k := 0 TO n - 1 DO f := M.Get(d, k, column); FOR i := 0 TO n - 1 DO y[i, k] := f * x[i, k] END END END Stretch;
+
+PROCEDURE Subtract(VAR z: Square; y: Square; n: INTEGER);
+VAR i, k: INTEGER;
+BEGIN FOR i := 0 TO n - 1 DO FOR k := 0 TO n - 1 DO z[i, k] := z[i, k] - y[i, k] END END END Subtract;
+
+(* The rank after exact elimination without fractions (Bareiss), and the determinant *)
+PROCEDURE Exact(given: Whole; n: INTEGER; VAR det: INTEGER): INTEGER;
+VAR a: Whole; rank, i, j, k, sign, before, x: INTEGER; found: BOOLEAN;
+BEGIN
+  a := given; rank := 0; sign := 1; before := 1;
+  FOR k := 0 TO n - 1 DO
+    i := rank; found := FALSE; WHILE ~found & (i < n) DO IF a[i, k] # 0 THEN found := TRUE ELSE INC(i) END END;
+    IF found THEN
+      IF i # rank THEN sign := -sign; FOR j := 0 TO n - 1 DO x := a[i, j]; a[i, j] := a[rank, j]; a[rank, j] := x END END;
+      FOR i := rank + 1 TO n - 1 DO FOR j := k + 1 TO n - 1 DO a[i, j] := (a[rank, k] * a[i, j] - a[i, k] * a[rank, j]) DIV before END; a[i, k] := 0 END;
+      before := a[rank, k]; INC(rank)
+    END
+  END;
+  det := 0; IF rank = n THEN det := sign * before END
+RETURN rank
+END Exact;
+
+PROCEDURE CheckInverse(a: M.Matrix; whole: Whole; n, det: INTEGER);
+VAR x: M.Matrix; small: Whole; i, j, k, r, cofactor, status: INTEGER; want: REAL;
+BEGIN
+  status := L.Inverse(a, x);
+  IF det = 0 THEN ASSERT(status = L.Singular)
+  ELSE
+    ASSERT(status = Ok);
+    FOR i := 0 TO n - 1 DO FOR j := 0 TO n - 1 DO
+      FOR k := 0 TO n - 2 DO FOR r := 0 TO n - 2 DO small[k, r] := whole[k + ORD(k >= i), r + ORD(r >= j)] END END;
+      cofactor := 1; IF n > 1 THEN r := Exact(small, n - 1, cofactor) END; IF ODD(i + j) THEN cofactor := -cofactor END;
+      want := FLT(cofactor) / FLT(det); ASSERT(ABS(M.Get(x, j, i) - want) <= 2.0 * Unit * ABS(want) + 1.0E-28)
+    END END
+  END
+END CheckInverse;
+
+PROCEDURE Check(a: M.Matrix; whole: Whole; n: INTEGER);
+VAR w, x, y, t: M.Matrix; g, p, q, r, z, d: Square; k, i, rank, det: INTEGER; sum, all: REAL; even: BOOLEAN;
+BEGIN
+  Load(a, n, g); rank := Exact(whole, n, det);
+
+  ASSERT(S.SVD(a, x, w, y) = Ok); FOR k := 0 TO n - 1 DO ASSERT((k < rank) = (M.Item(w, k) > 1.0E-9)) END;
+  Load(x, n, p); Load(y, n, q); Straight(5, p, n); Straight(5, q, n);
+  Clear(z); Add(g, q, n, 1.0, FALSE, z); Stretch(p, w, 0, n, d); Subtract(z, d, n); Note(5, z, n, 5.0);
+
+  ASSERT(S.Values(a, w) = Ok); sum := 0.0; all := 0.0;
+  FOR k := 0 TO n - 1 DO sum := sum + M.Get(w, k, 0); all := all + g[k, k] END; ASSERT(ABS(sum - all) < 1.0E-7);
+  ASSERT(S.General(a, w, x, y) = Ok); Load(x, n, p); Load(y, n, q);
+  Clear(z); Add(g, p, n, 1.0, FALSE, z); Stretch(p, w, 0, n, d); Subtract(z, d, n); Stretch(q, w, 1, n, d); FOR i := 0 TO n - 1 DO FOR k := 0 TO n - 1 DO d[i, k] := -d[i, k] END END; Subtract(z, d, n); Note(0, z, n, 10.0);
+  Clear(z); Add(g, q, n, 1.0, FALSE, z); Stretch(q, w, 0, n, d); Subtract(z, d, n); Stretch(p, w, 1, n, d); Subtract(z, d, n); Note(0, z, n, 10.0);
+
+  ASSERT(L.QR(a, x, y) = Ok); Load(x, n, p); Load(y, n, q); Straight(2, p, n); Clear(z); Add(p, q, n, 1.0, FALSE, z); Subtract(z, g, n); Note(2, z, n, 5.0);
+
+  ASSERT(L.LU(a, x, y, t) = Ok); Load(x, n, p); Load(y, n, q); Load(t, n, r);
+  Clear(z); Add(p, q, n, 1.0, FALSE, z); Add(r, g, n, -1.0, FALSE, z); Note(3, z, n, 3.0);
+
+  ASSERT(L.Determinant(a) = FLT(det)); CheckInverse(a, whole, n, det);
+
+  even := TRUE; FOR i := 0 TO n - 1 DO FOR k := 0 TO i - 1 DO even := even & (whole[i, k] = whole[k, i]) END END; ASSERT(M.IsSymmetric(a) = even);
+  IF even THEN
+    ASSERT(S.Symmetric(a, w, x) = Ok); Load(x, n, p); Straight(1, p, n);
+    Clear(z); Add(g, p, n, 1.0, FALSE, z); Stretch(p, w, 0, n, d); Subtract(z, d, n); Note(1, z, n, 5.0);
+    t := a; FOR i := 0 TO n - 1 DO g[i, i] := g[i, i] + 5.0; M.Set(t, i, i, g[i, i]) END;
+    ASSERT(L.Cholesky(t, x) = Ok); Load(x, n, p); Clear(z); Add(p, p, n, 1.0, TRUE, z); Subtract(z, g, n); Note(4, z, n, 20.0)
+  ELSE ASSERT(S.Symmetric(a, w, x) = S.NotSymmetric)
+  END
+END Check;
+
+PROCEDURE main(): INTEGER;
+VAR n, k, i, bits: INTEGER; a: M.Matrix; whole: Whole; line: STRING;
+BEGIN
+  FOR k := 0 TO 5 DO worst[k] := 0.0 END;
+  FOR n := 1 TO 4 DO
+    FOR k := 0 TO LSL(1, n * n) - 1 DO
+      M.Zero(n, n, a); bits := k;
+      FOR i := 0 TO n * n - 1 DO whole[i DIV n, i MOD n] := bits MOD 2; IF ODD(bits) THEN M.Set(a, i DIV n, i MOD n, 1.0) END; bits := bits DIV 2 END;
+      Check(a, whole, n)
+    END
+  END;
+  line := "largest over n u, for General, Symmetric, QR, LU, Cholesky and SVD:"; FOR k := 0 TO 5 DO line := line + (" " + Text.FromReal(worst[k])) END; ASSERT(C.PrintLine(line) = IO.Ok)
+RETURN 0
+END main;
+END Main.

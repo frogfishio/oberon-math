@@ -1,0 +1,942 @@
+(** Fifteen probability distributions behind one set of calls. Set up a
+   Distribution with the procedure of its name, then ask for its Density, Lower
+   and Upper tail, their inverses, Mean, Variance, or a Sample.
+
+     status := D.Normal(100.0, 15.0, d);
+     p := D.Upper(d, 130.0)
+
+   Setting up gives Numbers.InvalidRange for parameters out of range, and leaves
+   d alone. After that nothing fails. A NaN argument, a probability outside 0 to 1
+   or a Distribution that was never set up gives a NaN.
+
+   Lower(d, x) is the chance of a value of at most x, Upper(d, x) that of a value
+   above x. Each is computed for itself, so that small ones keep all their digits.
+   The binomial, negative binomial, Poisson, geometric and hypergeometric
+   distributions have whole values: their Density is the chance of exactly x.
+
+   Sample is for simulation and tests, never for secrets. *)
+MODULE Numbers.Distributions;
+IMPORT Math, Random, N := Numbers, W := Numbers.Internal.Wide, K := Numbers.Internal.Kernel;
+
+CONST
+  (** The most trials of Binomial, 2^53. From there on a REAL does not tell every count from the next. *)
+  MaxCount* = 9007199254740992;    (* LIMITS.md#largest-count *)
+  (* Of Hypergeometric. STOPGAP: its tails are sums that grow with the square root of the
+     population, and (draws + 1) (marked + 1) must fit into an INTEGER. A continued fraction
+     for the tail and a product of 128 bits would replace it. *)
+  (** The largest population of Hypergeometric. Beyond it the status is InvalidRange. *)
+  MaxPopulation* = 1000000000;  (* LIMITS.md#largest-population *)
+  LeastDegrees = 4.450147717014403E-308;      (* 2^-1021. Half of a smaller REAL is not always a REAL. LIMITS.md#form-of-a-real *)
+
+  Unset = 0; Bell = 1; LogBell = 2; Flat = 3; Decay = 4; Gammas = 5; Betas = 6;
+  Students = 7; Ratios = 8; Trials = 9; Waits = 10; Events = 11; Draws = 12;
+  Discrete = 9;                    (* from here on. LIMITS.md#codes-of-a-status *)
+
+TYPE
+  (** One distribution with its parameters: a plain value, which may be assigned. A new one is not set up,
+     and every question to it gives a NaN. *)
+  Distribution* = RECORD
+    kind: INTEGER;
+    a, b, c: REAL;                 (* parameters, in the order of the set-up call *)
+    low, high: REAL;               (* no value lies outside *)
+    mode, peak: REAL               (* Draws only: the likeliest value and its chance *)
+  END;
+  Scaled = RECORD r: W.Real; n: INTEGER END;    (* r * 2^n *)
+
+(* ---- Arithmetic with a power of two apart ---- *)
+
+PROCEDURE Put(x: REAL; VAR v: Scaled);
+VAR n: INTEGER;
+BEGIN
+  n := 0; IF x # 0.0 THEN UNPK(x, n) END;
+  W.Set(x, 0.0, v.r); v.n := n
+END Put;
+
+(* Bring r near 1. *)
+PROCEDURE Tidy(VAR v: Scaled);
+VAR x: REAL; n: INTEGER;
+BEGIN
+  IF v.r.hi # 0.0 THEN x := v.r.hi; UNPK(x, n); W.Scale(v.r, -n); v.n := v.n + n ELSE v.n := 0 END
+END Tidy;
+
+PROCEDURE Times(VAR v: Scaled; w: Scaled);
+BEGIN W.Multiply(v.r, w.r, v.r); v.n := v.n + w.n; Tidy(v) END Times;
+
+PROCEDURE Over(VAR v: Scaled; w: Scaled);
+BEGIN W.Divide(v.r, w.r, v.r); v.n := v.n - w.n; Tidy(v) END Over;
+
+PROCEDURE TimesReal(VAR v: Scaled; x: REAL);
+VAR w: Scaled;
+BEGIN Put(x, w); Times(v, w) END TimesReal;
+
+PROCEDURE GrowBy(VAR v: Scaled; a: W.Real);
+VAR w: Scaled;
+BEGIN w.r := a; w.n := 0; Tidy(w); Times(v, w) END GrowBy;
+
+PROCEDURE OverReal(VAR v: Scaled; x: REAL);
+VAR w: Scaled;
+BEGIN Put(x, w); Over(v, w) END OverReal;
+
+(* v = a - b. *)
+PROCEDURE Difference(a, b: REAL; VAR v: Scaled);
+BEGIN
+  v.n := 0;
+  IF (ABS(a) > 1.0E+300) OR (ABS(b) > 1.0E+300) THEN PACK(a, -60); PACK(b, -60); v.n := 60 END;  (* LIMITS.md#staying-inside-the-reals *)
+  W.Sum(a, -b, v.r); Tidy(v)
+END Difference;
+
+PROCEDURE Value(v: Scaled): REAL;
+BEGIN RETURN W.Round(v.r, v.n) END Value;
+
+(* a + b * v, rounded once. *)
+PROCEDURE Shift(a, b: REAL; v: Scaled): REAL;
+VAR t: Scaled; n, k: INTEGER; x: REAL;
+BEGIN
+  t := v; TimesReal(t, b);
+  IF (a # 0.0) & (t.r.hi # 0.0) THEN
+    x := a; UNPK(x, n); k := Math.Max(n, t.n);
+    IF t.n - k < -900 THEN W.Set(0.0, 0.0, t.r) ELSE W.Scale(t.r, t.n - k) END;
+    PACK(x, Math.Max(n - k, -900)); W.AddReal(t.r, x, t.r); t.n := k; x := Value(t)
+  ELSIF a # 0.0 THEN x := a
+  ELSE x := Value(t)
+  END
+RETURN x
+END Shift;
+
+(* e = exp(l), and rest = 1 - exp(l), for l <= 0. *)
+PROCEDURE ExpParts(l: W.Real; VAR e, rest: Scaled);
+BEGIN
+  W.Exp(l, e.r, e.n); W.Expm1(l, rest.r); W.Negate(rest.r, rest.r); rest.n := 0; Tidy(rest)
+END ExpParts;
+
+PROCEDURE Halve(VAR tail, body: Scaled);    (* tail/2, and 1 - tail/2 from body = 1 - tail *)
+BEGIN
+  tail.n := tail.n - 1;
+  IF body.n < -300 THEN W.Set(0.5, 0.0, body.r)
+  ELSE W.Scale(body.r, body.n - 1); W.AddReal(body.r, 0.5, body.r)
+  END;
+  body.n := 0
+END Halve;
+
+(* ---- The three families behind most of them ---- *)
+
+(* b = 1 - a. *)
+PROCEDURE Rest(a: Scaled; VAR b: Scaled);
+VAR t: W.Real;
+BEGIN
+  b.n := 0; W.Set(1.0, 0.0, b.r);
+  IF a.n > -300 THEN t := a.r; W.Scale(t, a.n); W.Negate(t, t); W.AddReal(t, 1.0, b.r) END  (* LIMITS.md#parts-too-small-to-count *)
+END Rest;
+
+(* The two parts of 1 for the gamma function of shape a at u > 0. *)
+PROCEDURE GammaParts(a: W.Real; at: Scaled; VAR p, q: Scaled);
+VAR s, t: W.Real; u: Scaled; k: INTEGER;
+BEGIN
+  u := at; Tidy(u);
+  IF a.hi < K.Faint THEN      (* the upper part is a times a function of u *)
+    K.Lift(a, s, k); GammaParts(s, u, p, q); q.n := q.n - k; Rest(q, p)
+  ELSIF (u.n < -500) & (a.hi > K.Vast) THEN Put(0.0, p); Put(1.0, q)
+  ELSIF (u.n > 500) & (a.hi > 1.0E+150) THEN      (* so narrow that only u = a counts *)
+    s := a; W.Scale(s, -200); u.n := u.n - 200; GammaParts(s, u, p, q)
+  ELSIF u.n < -500 THEN     (* u^a / Gamma(1 + a) *)
+    W.LogScaled(u.r, u.n, s); W.Multiply(s, a, s); K.LogGamma1(a, t); W.Subtract(s, t, s);
+    ExpParts(s, p, q)
+  ELSIF u.n > 500 THEN W.Set(1.0, 0.0, p.r); p.n := 0; W.Set(0.0, 0.0, q.r); q.n := 0
+  ELSE s := u.r; W.Scale(s, u.n); K.IncompleteGamma(a, s, p.r, p.n, q.r, q.n)
+  END
+END GammaParts;
+
+(* u^a exp(-u) / Gamma(1 + a). *)
+PROCEDURE GammaFront(a: W.Real; at: Scaled; VAR f: Scaled);
+VAR s: W.Real; u, rest: Scaled;
+BEGIN
+  u := at; Tidy(u);
+  IF u.n < -500 THEN GammaParts(a, u, f, rest)
+  ELSIF (u.n > 500) & (a.hi > 1.0E+150) THEN s := a; W.Scale(s, -200); u.n := u.n - 200; GammaFront(s, u, f); f.n := f.n - 100
+  ELSIF u.n > 500 THEN W.Set(0.0, 0.0, f.r); f.n := 0
+  ELSE s := u.r; W.Scale(s, u.n); K.GammaFront(a, s, f.r, f.n)
+  END
+END GammaFront;
+
+(* x = w / (1 + w) and y = 1 / (1 + w), for w that is neither tiny nor huge. *)
+PROCEDURE Shares(w: Scaled; VAR x, y: W.Real);
+VAR s, t: W.Real;
+BEGIN
+  s := w.r; W.Scale(s, w.n); W.AddReal(s, 1.0, t); W.Divide(s, t, x);
+  W.Set(1.0, 0.0, y); W.Divide(y, t, y)
+END Shares;
+
+(* The two parts of 1 for the beta function at odds x / (1 - x). *)
+PROCEDURE BetaParts(a, b: W.Real; odds: Scaled; VAR p, q: Scaled);
+VAR s, t, x, y: W.Real; v, w: Scaled; k: INTEGER;
+BEGIN
+  w := odds; Tidy(w);
+  IF w.n >= -500 THEN
+    IF w.n > 500 THEN Put(1.0, v); Over(v, w); BetaParts(b, a, v, q, p)
+    ELSE Shares(w, x, y); K.IncompleteBeta(a, b, x, y, p.r, p.n, q.r, q.n)
+    END
+  ELSIF (a.hi < K.Point) & (b.hi < K.Point) THEN K.Share(b, a, p.r, p.n); K.Share(a, b, q.r, q.n)
+  ELSIF a.hi < K.Faint THEN K.Lift(a, s, k); BetaParts(s, b, w, p, q); q.n := q.n - k; Rest(q, p)
+  ELSIF b.hi > K.Vast THEN GrowBy(w, b); GammaParts(a, w, p, q)      (* but for (b w)^2 / b *)
+  ELSIF a.hi > K.Vast THEN Put(0.0, p); Put(1.0, q)
+  ELSE                   (* w^a Gamma(a + b) / (Gamma(b) Gamma(1 + a)) *)
+    W.LogScaled(w.r, w.n, s); W.Multiply(s, a, s);
+    K.LogRise(b, a, t); W.Add(s, t, s); K.LogGamma1(a, t); W.Subtract(s, t, s);
+    ExpParts(s, p, q)
+  END
+END BetaParts;
+
+(* x^a y^b / B(a, b) at odds x / y. *)
+PROCEDURE BetaFront(a, b: W.Real; odds: Scaled; VAR f: Scaled);
+VAR x, y: W.Real; v, w: Scaled;
+BEGIN
+  w := odds; Tidy(w);
+  IF (w.n < -500) & (b.hi > K.Vast) THEN GrowBy(w, b); GammaFront(a, w, f); GrowBy(f, a)
+  ELSIF w.n < -500 THEN BetaParts(a, b, w, f, v); GrowBy(f, a)
+  ELSIF w.n > 500 THEN Put(1.0, v); Over(v, w); BetaFront(b, a, v, f)
+  ELSE Shares(w, x, y); K.BetaFront(a, b, x, y, f.r, f.n); GrowBy(f, a)
+  END
+END BetaFront;
+
+(* The tails of the standard normal distribution at z. *)
+PROCEDURE BellParts(at: Scaled; VAR p, q: Scaled);
+VAR a: W.Real; z, u, t: Scaled; negative: BOOLEAN;
+BEGIN
+  z := at; Tidy(z); negative := z.r.hi < 0.0;
+  IF (z.r.hi = 0.0) OR (z.n < -120) THEN Put(0.5, p); q := p
+  ELSE
+    u := z; Times(u, z); DEC(u.n); W.Set(0.5, 0.0, a);
+    GammaParts(a, u, p, q); Halve(q, p);
+    IF negative THEN t := p; p := q; q := t END
+  END
+END BellParts;
+
+(* exp(-z^2 / 2) / sqrt(2 pi). *)
+PROCEDURE BellCurve(at: Scaled; VAR f: Scaled);
+VAR z, u, c: Scaled; t: W.Real;
+BEGIN
+  z := at; Tidy(z); u := z; Times(u, z);
+  IF u.n > 60 THEN W.Set(0.0, 0.0, f.r); f.n := 0
+  ELSE
+    IF u.n < -200 THEN W.Set(0.0, 0.0, t) ELSE t := u.r; W.Scale(t, u.n - 1); W.Negate(t, t) END;
+    W.Exp(t, f.r, f.n);
+    W.Set(2.0 * W.PiHi, 2.0 * W.PiLo, c.r); W.Sqrt(c.r, c.r); c.n := 0; Over(f, c)
+  END
+END BellCurve;
+
+(* z with the lower tail p and the upper tail q, both above 0. *)
+PROCEDURE BellPoint(p, q: W.Real; VAR z: Scaled);
+BEGIN K.InverseBell(p, q, z.r, z.n) END BellPoint;
+
+(* ---- Setting up ---- *)
+
+PROCEDURE Smaller(x, y: REAL): REAL;
+BEGIN IF y < x THEN x := y END RETURN x END Smaller;
+
+PROCEDURE Is(x, low, high: REAL): BOOLEAN;
+BEGIN RETURN (x >= low) & (x <= high) END Is;
+
+PROCEDURE Make(ok: BOOLEAN; kind: INTEGER; a, b, c, low, high: REAL; VAR d: Distribution): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := N.InvalidRange;
+  IF ok THEN
+    d.kind := kind; d.a := a; d.b := b; d.c := c; d.low := low; d.high := high; d.mode := 0.0; d.peak := 0.0;
+    status := N.Ok
+  END
+RETURN status
+END Make;
+
+(** The bell curve around mean. deviation is the standard deviation, above 0. *)
+PROCEDURE Normal*(mean, deviation: REAL; VAR d: Distribution): INTEGER;
+BEGIN
+RETURN Make(Math.IsFinite(mean) & Is(deviation, N.MinReal, N.MaxReal), Bell, mean, deviation, 0.0, -N.Infinity, N.Infinity, d)
+END Normal;
+
+(** Values whose natural logarithm is normal with this mean and deviation. *)
+PROCEDURE LogNormal*(logMean, logDeviation: REAL; VAR d: Distribution): INTEGER;
+BEGIN
+RETURN Make(Math.IsFinite(logMean) & Is(logDeviation, N.MinReal, N.MaxReal), LogBell, logMean, logDeviation, 0.0,
+  0.0, N.Infinity, d)
+END LogNormal;
+
+(** Every value from low to high alike, for low < high. *)
+PROCEDURE Uniform*(low, high: REAL; VAR d: Distribution): INTEGER;
+BEGIN
+RETURN Make(Math.IsFinite(low) & Math.IsFinite(high) & (low < high), Flat, low, high, 0.0, low, high, d)
+END Uniform;
+
+(** The time to the next event, when events come at random and mean apart. *)
+PROCEDURE Exponential*(mean: REAL; VAR d: Distribution): INTEGER;
+BEGIN RETURN Make(Is(mean, N.MinReal, N.MaxReal), Decay, 1.0, mean, 0.0, 0.0, N.Infinity, d) END Exponential;
+
+(** Lower is 1 - exp(-(x / scale)^shape). *)
+PROCEDURE Weibull*(shape, scale: REAL; VAR d: Distribution): INTEGER;
+BEGIN
+RETURN Make(Is(shape, N.MinReal, N.MaxReal) & Is(scale, N.MinReal, N.MaxReal), Decay, shape, scale, 0.0, 0.0, N.Infinity, d)
+END Weibull;
+
+(** The mean is shape * scale. *)
+PROCEDURE Gamma*(shape, scale: REAL; VAR d: Distribution): INTEGER;
+BEGIN
+RETURN Make(Is(shape, N.MinReal, N.MaxReal) & Is(scale, N.MinReal, N.MaxReal), Gammas, shape, scale, 0.0, 0.0, N.Infinity, d)
+END Gamma;
+
+(** The sum of the squares of this many standard normal values. degrees need not
+   be whole, here and below. They start at 1e-307. *)
+PROCEDURE ChiSquared*(degrees: REAL; VAR d: Distribution): INTEGER;
+BEGIN
+RETURN Make(Is(degrees, LeastDegrees, N.MaxReal), Gammas, 0.5 * degrees, 2.0, 0.0, 0.0, N.Infinity, d)
+END ChiSquared;
+
+(** Values from 0 to 1 with a density like x^(a - 1) (1 - x)^(b - 1). *)
+PROCEDURE Beta*(a, b: REAL; VAR d: Distribution): INTEGER;
+BEGIN RETURN Make(Is(a, N.MinReal, N.MaxReal) & Is(b, N.MinReal, N.MaxReal), Betas, a, b, 0.0, 0.0, 1.0, d) END Beta;
+
+(** Student's t. *)
+PROCEDURE Student*(degrees: REAL; VAR d: Distribution): INTEGER;
+BEGIN
+RETURN Make(Is(degrees, LeastDegrees, N.MaxReal), Students, degrees, 0.0, 0.0, -N.Infinity, N.Infinity, d)
+END Student;
+
+(** Fisher's F: the ratio of two mean squares with these degrees of freedom. *)
+PROCEDURE F*(above, below: REAL; VAR d: Distribution): INTEGER;
+BEGIN
+RETURN Make(Is(above, LeastDegrees, N.MaxReal) & Is(below, LeastDegrees, N.MaxReal), Ratios, above, below, 0.0, 0.0, N.Infinity, d)
+END F;
+
+(** How many of trials succeed, when each does with this chance. *)
+PROCEDURE Binomial*(trials: INTEGER; chance: REAL; VAR d: Distribution): INTEGER;
+VAR low, high: REAL;
+BEGIN
+  low := 0.0; high := FLT(trials);
+  IF chance = 0.0 THEN high := 0.0 ELSIF chance = 1.0 THEN low := high END
+RETURN Make((trials >= 0) & (trials <= MaxCount) & Is(chance, 0.0, 1.0), Trials, FLT(trials), chance, 0.0, low, high, d)
+END Binomial;
+
+(** How many trials fail before the given number of successes. successes need not
+   be whole. chance is above 0. *)
+PROCEDURE NegativeBinomial*(successes, chance: REAL; VAR d: Distribution): INTEGER;
+VAR high: REAL;
+BEGIN
+  high := N.Infinity; IF chance = 1.0 THEN high := 0.0 END
+RETURN Make(Is(successes, N.MinReal, N.MaxReal) & Is(chance, N.MinReal, 1.0), Waits, successes, chance, 0.0, 0.0, high, d)
+END NegativeBinomial;
+
+(** How many trials fail before the first success. *)
+PROCEDURE Geometric*(chance: REAL; VAR d: Distribution): INTEGER;
+BEGIN RETURN NegativeBinomial(1.0, chance, d) END Geometric;
+
+(** How many events happen, when they come at random and mean are expected. *)
+PROCEDURE Poisson*(mean: REAL; VAR d: Distribution): INTEGER;
+BEGIN RETURN Make(Is(mean, N.MinReal, N.MaxReal), Events, mean, 0.0, 0.0, 0.0, N.Infinity, d) END Poisson;
+
+(* ---- Hypergeometric chances ---- *)
+
+(* The chance of exactly k successes in n trials, for 0 < p < 1 and q = 1 - p. *)
+PROCEDURE Exactly(k, n: REAL; p, q: W.Real; VAR f: Scaled);
+VAR a, b: W.Real; v: Scaled;
+BEGIN
+  IF k = 0.0 THEN
+    IF p.hi < 0.4 THEN W.Negate(p, a); W.Log1p(a, a) ELSE W.Log(q, a) END;
+    W.MultiplyReal(a, n, a); W.Exp(a, f.r, f.n)
+  ELSE
+    W.Set(k, 0.0, a); W.Sum(n, -k, b); W.AddReal(b, 1.0, b);
+    K.BetaFront(a, b, p, q, f.r, f.n); v.r := q; v.n := 0; Tidy(v); Over(f, v)
+  END
+END Exactly;
+
+(* C(marked, k) C(rest, draws - k) / C(population, draws), as three binomial
+   chances with the same p = draws / population. *)
+PROCEDURE DrawChance(d: Distribution; k: REAL; VAR f: Scaled);
+VAR p, q: W.Real; g: Scaled;
+BEGIN
+  IF d.low = d.high THEN Put(1.0, f)
+  ELSE
+    W.Ratio(d.c, d.a, p); W.Ratio(d.a - d.c, d.a, q);
+    Exactly(k, d.b, p, q, f); Exactly(d.c - k, d.a - d.b, p, q, g); Times(f, g);
+    Exactly(d.c, d.a, p, q, g); Over(f, g)
+  END
+END DrawChance;
+
+(* The chance of k + step over that of k is up / down, for step 1 or -1. *)
+PROCEDURE DrawRatio(d: Distribution; k: REAL; rising: BOOLEAN; VAR up, down: W.Real);
+BEGIN
+  IF rising THEN
+    W.Product(d.b - k, d.c - k, up); W.Product(k + 1.0, d.a - d.b - d.c + k + 1.0, down)
+  ELSE W.Product(k, d.a - d.b - d.c + k, up); W.Product(d.b - k + 1.0, d.c - k + 1.0, down)
+  END
+END DrawRatio;
+
+(* The chance of k and of all values beyond it, up if rising, else down. *)
+PROCEDURE DrawTail(d: Distribution; k: REAL; rising: BOOLEAN; VAR p: Scaled);
+VAR sum, term, u, v: W.Real; end, step: REAL;
+BEGIN
+  IF rising THEN end := d.high; step := 1.0 ELSE end := d.low; step := -1.0 END;
+  DrawChance(d, k, p); W.Set(1.0, 0.0, term); sum := term;
+  WHILE (k # end) & (term.hi > 1.0E-33 * sum.hi) DO
+    DrawRatio(d, k, rising, u, v); W.Multiply(term, u, term); W.Divide(term, v, term);
+    W.Add(sum, term, sum); k := k + step
+  END;
+  W.Multiply(p.r, sum, p.r); Tidy(p)
+END DrawTail;
+
+PROCEDURE DrawParts(d: Distribution; k: REAL; VAR p, q: Scaled);
+BEGIN
+  IF k >= d.mode THEN DrawTail(d, k + 1.0, TRUE, q); Rest(q, p)
+  ELSE DrawTail(d, k, FALSE, p); Rest(p, q)
+  END
+END DrawParts;
+
+(** How many of draws are marked, when marked of a population are and none is put
+   back. The population may be up to MaxPopulation. *)
+PROCEDURE Hypergeometric*(population, marked, draws: INTEGER; VAR d: Distribution): INTEGER;
+VAR e: Distribution; f: Scaled; status: INTEGER; low, high: REAL;
+BEGIN
+  status := N.InvalidRange;
+  IF (population >= 0) & (population <= MaxPopulation) & (marked >= 0) & (marked <= population) &
+     (draws >= 0) & (draws <= population) THEN
+    low := FLT(Math.Max(0, draws + marked - population)); high := FLT(Math.Min(draws, marked));
+    status := Make(TRUE, Draws, FLT(population), FLT(marked), FLT(draws), low, high, e);
+    e.mode := FLT((draws + 1) * (marked + 1) DIV (population + 2));
+    DrawChance(e, e.mode, f); e.peak := Value(f); d := e
+  END
+RETURN status
+END Hypergeometric;
+
+(* ---- Tails and density ---- *)
+
+(* (x / scale)^shape for x > 0. *)
+PROCEDURE Power(x: REAL; d: Distribution; VAR u: Scaled);
+VAR v, w: Scaled; t: W.Real;
+BEGIN
+  Put(x, v); OverReal(v, d.b);
+  IF d.a = 1.0 THEN u := v
+  ELSE
+    IF (x > 0.7 * d.b) & (x < 1.4 * d.b) THEN Difference(x, d.b, w); OverReal(w, d.b); W.Scale(w.r, w.n); W.Log1p(w.r, t)
+    ELSE W.LogScaled(v.r, v.n, t)
+    END;
+    IF d.a < 1.0E+200 THEN W.MultiplyReal(t, d.a, t)  (* LIMITS.md#staying-inside-the-reals *)
+    ELSIF t.hi # 0.0 THEN t.lo := 0.0; IF t.hi > 0.0 THEN t.hi := 1.0E+20 ELSE t.hi := -1.0E+20 END      (* |t| is above 1e-17. LIMITS.md#staying-inside-the-reals *)
+    END;
+    W.Exp(t, u.r, u.n); Tidy(u)
+  END
+END Power;
+
+(* (x - mean) / deviation, of the logarithm of x for LogBell. *)
+PROCEDURE Standard(x: REAL; d: Distribution; VAR z: Scaled);
+BEGIN
+  IF d.kind = Bell THEN Difference(x, d.a, z)
+  ELSE W.Set(x, 0.0, z.r); W.Log(z.r, z.r); W.AddReal(z.r, -d.a, z.r); z.n := 0; Tidy(z)
+  END;
+  OverReal(z, d.b)
+END Standard;
+
+(* The square of x over the degrees of freedom, or the F ratio as odds. *)
+PROCEDURE Odds(x: REAL; d: Distribution; VAR w: Scaled);
+BEGIN
+  Put(x, w);
+  IF d.kind = Students THEN Times(w, w); OverReal(w, d.a)
+  ELSIF d.kind = Ratios THEN TimesReal(w, d.a); OverReal(w, d.b)
+  ELSE W.Sum(1.0, -x, w.r); w.n := 0; OverReal(w, x); W.Set(1.0, 0.0, w.r)
+  END
+END Odds;
+
+PROCEDURE Half(x: REAL; VAR r: W.Real);
+BEGIN W.Set(0.5 * x, 0.0, r) END Half;
+
+(* Both tails at x, which lies strictly inside the range. For whole values x is
+   whole, and may be d.low. *)
+PROCEDURE Parts(d: Distribution; x: REAL; VAR p, q: Scaled);
+VAR u, v: Scaled; a, b, y, one: W.Real;
+BEGIN
+  IF d.kind <= LogBell THEN Standard(x, d, u); BellParts(u, p, q)
+  ELSIF d.kind = Flat THEN
+    Difference(d.b, d.a, u); Difference(x, d.a, p); Over(p, u); Difference(d.b, x, q); Over(q, u)
+  ELSIF d.kind = Decay THEN
+    Power(x, d, u);
+    IF u.n < -200 THEN p := u; Put(1.0, q)
+    ELSIF u.n > 60 THEN Put(1.0, p); Put(0.0, q)
+    ELSE a := u.r; W.Scale(a, u.n); W.Negate(a, a); ExpParts(a, q, p)
+    END
+  ELSIF d.kind = Gammas THEN Put(x, u); OverReal(u, d.b); W.Set(d.a, 0.0, a); GammaParts(a, u, p, q)
+  ELSIF d.kind = Betas THEN
+    W.Set(d.a, 0.0, a); W.Set(d.b, 0.0, b); W.Set(x, 0.0, one); W.Sum(1.0, -x, y);
+    K.IncompleteBeta(a, b, one, y, p.r, p.n, q.r, q.n)
+  ELSIF d.kind = Students THEN
+    IF ABS(x) < 1.0E-35 THEN Put(0.5, p); q := p     (* to 1e-35 *)
+    ELSE
+      Odds(x, d, u); W.Set(0.5, 0.0, a); Half(d.a, b); BetaParts(a, b, u, p, q); Halve(q, p);
+      IF x < 0.0 THEN v := p; p := q; q := v END
+    END
+  ELSIF d.kind = Ratios THEN Odds(x, d, u); Half(d.a, a); Half(d.b, b); BetaParts(a, b, u, p, q)
+  ELSIF d.kind = Trials THEN
+    W.Sum(x, 1.0, a); W.Sum(d.a, -x, b); W.Set(d.b, 0.0, one); W.Sum(1.0, -d.b, y);
+    K.IncompleteBeta(a, b, one, y, q.r, q.n, p.r, p.n)
+  ELSIF d.kind = Waits THEN
+    W.Set(d.a, 0.0, a); W.Sum(x, 1.0, b); W.Set(d.b, 0.0, one); W.Sum(1.0, -d.b, y);
+    K.IncompleteBeta(a, b, one, y, p.r, p.n, q.r, q.n)
+  ELSIF d.kind = Events THEN W.Sum(x, 1.0, a); Put(d.a, u); GammaParts(a, u, q, p)
+  ELSE DrawParts(d, x, p, q)
+  END
+END Parts;
+
+(* The largest whole number up to x. *)
+PROCEDURE Floor(x: REAL): REAL;
+BEGIN IF ABS(x) < 4503599627370496.0 THEN x := FLT(FLOOR(x)) END RETURN x END Floor;  (* LIMITS.md#form-of-a-real *)
+
+PROCEDURE Tail(d: Distribution; x: REAL; upper: BOOLEAN): REAL;
+VAR p, q: Scaled; y: REAL;
+BEGIN
+  IF (d.kind >= Discrete) & (x = x) THEN x := Floor(x) END;
+  IF (d.kind = Unset) OR (x # x) THEN y := N.NaN
+  ELSIF x >= d.high THEN y := FLT(ORD(~upper))
+  ELSIF (x < d.low) OR (x = d.low) & (d.kind < Discrete) THEN y := FLT(ORD(upper))
+  ELSE Parts(d, x, p, q); IF upper THEN y := Value(q) ELSE y := Value(p) END
+  END
+RETURN y
+END Tail;
+
+(** The chance of a value of at most x. *)
+PROCEDURE Lower*(d: Distribution; x: REAL): REAL;
+BEGIN RETURN Tail(d, x, FALSE) END Lower;
+
+(** The chance of a value above x. For whole values that leaves x itself out: the
+   chance of at least x is Upper(d, x - 1.0). *)
+PROCEDURE Upper*(d: Distribution; x: REAL): REAL;
+BEGIN RETURN Tail(d, x, TRUE) END Upper;
+
+(** Whether d has a density: FALSE for whole values, and for one never set up. *)
+PROCEDURE IsSmooth*(d: Distribution): BOOLEAN;
+BEGIN RETURN (d.kind # Unset) & (d.kind < Discrete) END IsSmooth;
+
+(* What the density tends to at the lower end 0, for shape a: Infinity below 1, rate
+   at 1, and 0 above. *)
+PROCEDURE AtEnd(a, rate: REAL): REAL;
+VAR y: REAL;
+BEGIN IF a < 1.0 THEN y := N.Infinity ELSIF a = 1.0 THEN y := rate ELSE y := 0.0 END RETURN y END AtEnd;
+
+PROCEDURE DensityInside(d: Distribution; x: REAL): REAL;
+VAR f, u, v: Scaled; a, b, t: W.Real; y: REAL;
+BEGIN
+  IF d.kind <= LogBell THEN
+    Standard(x, d, u); BellCurve(u, f); OverReal(f, d.b); IF d.kind = LogBell THEN OverReal(f, x) END
+  ELSIF d.kind = Flat THEN Put(1.0, f); Difference(d.b, d.a, u); Over(f, u)
+  ELSIF d.kind = Decay THEN    (* shape / x * u exp(-u) *)
+    Power(x, d, u); v := u;
+    IF u.n > 60 THEN Put(0.0, f)
+    ELSE
+      IF u.n < -200 THEN W.Set(0.0, 0.0, t) ELSE t := u.r; W.Scale(t, u.n); W.Negate(t, t) END;
+      W.Exp(t, f.r, f.n); Times(f, v); TimesReal(f, d.a); OverReal(f, x)
+    END
+  ELSIF d.kind = Gammas THEN
+    Put(x, u); OverReal(u, d.b); W.Set(d.a, 0.0, a); GammaFront(a, u, f); TimesReal(f, d.a); OverReal(f, x)
+  ELSIF d.kind = Betas THEN
+    W.Set(d.a, 0.0, a); W.Set(d.b, 0.0, b); W.Set(x, 0.0, t); W.Sum(1.0, -x, u.r); u.n := 0;
+    K.BetaFront(a, b, t, u.r, f.r, f.n); TimesReal(f, d.a); OverReal(f, x); Tidy(u); Over(f, u)
+  ELSIF d.kind = Students THEN
+    Odds(x, d, u); W.Set(0.5, 0.0, a); Half(d.a, b);
+    IF (ABS(x) < 1.0E-20) & ((x = 0.0) OR (u.n < -120)) THEN    (* 1 / (sqrt(degrees) B(1/2, degrees/2)) *)
+      K.LogBeta(a, b, t); W.Set(d.a, 0.0, a); W.Log(a, a); W.Scale(a, -1); W.Add(t, a, t); W.Negate(t, t);
+      W.Exp(t, f.r, f.n)
+    ELSE BetaFront(a, b, u, f); OverReal(f, ABS(x))
+    END
+  ELSIF d.kind = Ratios THEN Odds(x, d, u); Half(d.a, a); Half(d.b, b); BetaFront(a, b, u, f); OverReal(f, x)
+  ELSIF d.kind = Trials THEN W.Set(d.b, 0.0, a); W.Sum(1.0, -d.b, b); Exactly(x, d.a, a, b, f)
+  ELSIF d.kind = Waits THEN
+    W.Set(d.b, 0.0, a); W.Sum(1.0, -d.b, b);
+    IF x = 0.0 THEN W.Log(a, t); W.MultiplyReal(t, Smaller(d.a, 1.0E+200), t); W.Exp(t, f.r, f.n)
+    ELSE W.Set(x, 0.0, t); u.r := b; W.Set(d.a, 0.0, b); K.BetaFront(t, b, u.r, a, f.r, f.n)
+    END
+  ELSIF d.kind = Events THEN
+    Put(d.a, u);
+    IF x = 0.0 THEN W.Set(-d.a, 0.0, t); W.Exp(t, f.r, f.n) ELSE W.Set(x, 0.0, a); GammaFront(a, u, f) END
+  ELSE DrawChance(d, x, f)
+  END;
+  y := Value(f)
+RETURN y
+END DensityInside;
+
+(** The density at x, or the chance of exactly x where values are whole. *)
+PROCEDURE Density*(d: Distribution; x: REAL): REAL;
+VAR y: REAL;
+BEGIN
+  IF (d.kind = Unset) OR (x # x) THEN y := N.NaN
+  ELSIF (x < d.low) OR (x > d.high) OR N.IsInfinite(x) THEN y := 0.0
+  ELSIF d.kind >= Discrete THEN
+    IF Floor(x) # x THEN y := 0.0 ELSIF d.low = d.high THEN y := 1.0 ELSE y := DensityInside(d, x) END
+  ELSIF (d.kind = Flat) OR (d.low # 0.0) OR (x > 0.0) & (x < d.high) THEN y := DensityInside(d, x)
+  ELSIF d.kind = LogBell THEN y := 0.0
+  ELSIF d.kind = Betas THEN IF x = 0.0 THEN y := AtEnd(d.a, d.b) ELSE y := AtEnd(d.b, d.a) END
+  ELSIF d.kind = Ratios THEN y := AtEnd(0.5 * d.a, 1.0)
+  ELSE y := AtEnd(d.a, 1.0 / d.b)
+  END
+RETURN y
+END Density;
+
+(* ---- Mean and variance ---- *)
+
+(* ln Gamma(1 + 2h) - 2 ln Gamma(1 + h) for h = 1 / shape. *)
+PROCEDURE Curvature(h: W.Real; VAR r: W.Real);
+VAR s, t, one: W.Real;
+BEGIN
+  IF h.hi > 1.0E-6 THEN
+    s := h; W.Scale(s, 1); K.LogGamma1(s, s); K.LogGamma1(h, t); W.Scale(t, 1); W.Subtract(s, t, r)
+  ELSE      (* zeta(2) h^2 - 2 zeta(3) h^3 + 7/2 zeta(4) h^4 *)
+    W.Set(1.0, 0.0, one); W.Set(3.788131567989484, 0.0, s); W.Multiply(s, h, s);
+    K.Polygamma(2, one, t); W.Add(s, t, s); W.Multiply(s, h, s);  (* LIMITS.md#counts-of-the-method *)
+    K.Polygamma(1, one, t); W.Add(s, t, s); W.Multiply(s, h, s); W.Multiply(s, h, r)
+  END
+END Curvature;
+
+(* a + b^2 * 2^n for LogBell. Where these are large only the sign counts, and 0. *)
+PROCEDURE Exponent(d: Distribution; n: INTEGER; VAR r: W.Real);
+VAR a, b: REAL; large: BOOLEAN;
+BEGIN
+  a := d.a; b := d.b; large := (b > 1.0E+100) OR (ABS(a) > 1.0E+200);  (* LIMITS.md#staying-inside-the-reals *)
+  IF large THEN PACK(a, -1100); PACK(b, -550) END;
+  IF b < 1.0E-140 THEN W.Set(0.0, 0.0, r) ELSE W.Product(b, b, r); W.Scale(r, n) END;
+  W.AddReal(r, a, r);
+  IF large & (r.hi # 0.0) THEN r.lo := 0.0; IF r.hi > 0.0 THEN r.hi := 1.0E+20 ELSE r.hi := -1.0E+20 END END  (* LIMITS.md#staying-inside-the-reals *)
+END Exponent;
+
+(** The mean. Infinity where it grows without limit, NaN where it does not exist,
+   as for Student with one degree of freedom or fewer. *)
+PROCEDURE Mean*(d: Distribution): REAL;
+VAR y: REAL; v, w: Scaled; h, t: W.Real;
+BEGIN
+  y := N.NaN;
+  IF d.kind = Bell THEN y := d.a
+  ELSIF d.kind = LogBell THEN
+    Exponent(d, -1, h); W.Exp(h, v.r, v.n); y := Value(v)
+  ELSIF d.kind = Flat THEN
+    IF ABS(d.a) + ABS(d.b) < 1.0E+300 THEN y := 0.5 * (d.a + d.b) ELSE y := 0.5 * d.a + 0.5 * d.b END
+  ELSIF d.kind = Decay THEN
+    IF d.a < 1.0E-4 THEN y := N.Infinity      (* 10000! and more, times 5e-324 or more. LIMITS.md#results-outside-the-reals *)
+    ELSE W.Ratio(1.0, Smaller(d.a, 1.0E+200), h); K.LogGamma1(h, t); W.Exp(t, v.r, v.n); TimesReal(v, d.b); y := Value(v)
+    END
+  ELSIF (d.kind = Gammas) OR (d.kind = Trials) THEN Put(d.a, v); TimesReal(v, d.b); y := Value(v)
+  ELSIF d.kind = Betas THEN Put(d.a, v); Difference(d.a, -d.b, w); Over(v, w); y := Value(v)
+  ELSIF d.kind = Students THEN IF d.a > 1.0 THEN y := 0.0 END
+  ELSIF d.kind = Ratios THEN
+    y := N.Infinity; IF d.b > 2.0 THEN Put(d.b, v); Difference(d.b, 2.0, w); Over(v, w); y := Value(v) END  (* LIMITS.md#where-a-result-exists *)
+  ELSIF d.kind = Waits THEN Difference(1.0, d.b, v); TimesReal(v, d.a); OverReal(v, d.b); y := Value(v)
+  ELSIF d.kind = Events THEN y := d.a
+  ELSIF d.kind = Draws THEN y := 0.0; IF d.a > 0.0 THEN Put(d.b, v); TimesReal(v, d.c); OverReal(v, d.a); y := Value(v) END
+  END
+RETURN y
+END Mean;
+
+(** The variance, the square of the standard deviation. Infinity and NaN as for
+   Mean. *)
+PROCEDURE Variance*(d: Distribution): REAL;  (* LIMITS.md#parts-too-small-to-count, LIMITS.md#where-a-result-exists *)
+VAR y: REAL; v, w, u: Scaled; h, t: W.Real;
+BEGIN
+  y := N.NaN;
+  IF d.kind = Bell THEN Put(d.b, v); Times(v, v); y := Value(v)
+  ELSIF d.kind = LogBell THEN    (* exp(2 (m + s^2)) (1 - exp(-s^2)) *)
+    Exponent(d, 0, t); W.Scale(t, 1); W.Exp(t, v.r, v.n); Put(d.b, w); Times(w, w);
+    IF w.n > 20 THEN Put(1.0, w)
+    ELSIF w.n > -200 THEN h := w.r; W.Scale(h, w.n); W.Negate(h, h); W.Expm1(h, w.r); W.Negate(w.r, w.r); w.n := 0; Tidy(w)
+    END;
+    Times(v, w); y := Value(v)
+  ELSIF d.kind = Flat THEN Difference(d.b, d.a, v); Times(v, v); OverReal(v, 12.0); y := Value(v)
+  ELSIF d.kind = Decay THEN      (* Gamma(1 + 2h) (1 - exp(-Curvature)) *)
+    IF d.a < 1.0E-4 THEN Put(1.0, v); v.n := 1000000
+    ELSIF d.a > 1.0E+60 THEN W.Set(1.0, 0.0, t); K.Polygamma(1, t, v.r); v.n := 0; OverReal(v, d.a); OverReal(v, d.a)      (* zeta(2) h^2 *)
+    ELSE
+    W.Ratio(1.0, d.a, h); Curvature(h, t); W.Negate(t, t); W.Expm1(t, w.r); W.Negate(w.r, w.r); w.n := 0; Tidy(w);
+    W.Scale(h, 1); K.LogGamma1(h, t); W.Exp(t, v.r, v.n); Times(v, w)
+    END;
+    TimesReal(v, d.b); TimesReal(v, d.b); y := Value(v)
+  ELSIF d.kind = Gammas THEN Put(d.a, v); TimesReal(v, d.b); TimesReal(v, d.b); y := Value(v)
+  ELSIF d.kind = Betas THEN
+    Put(d.a, v); TimesReal(v, d.b); Difference(d.a, -d.b, w); u := w;
+    IF w.n < -300 THEN Put(1.0, u) ELSIF w.n < 300 THEN W.Scale(u.r, u.n); W.AddReal(u.r, 1.0, u.r); u.n := 0; Tidy(u) END; Over(v, w); Over(v, w); Over(v, u); y := Value(v)
+  ELSIF d.kind = Students THEN
+    IF d.a > 2.0 THEN Put(d.a, v); Difference(d.a, 2.0, w); Over(v, w); y := Value(v)
+    ELSIF d.a > 1.0 THEN y := N.Infinity
+    END
+  ELSIF d.kind = Ratios THEN     (* 2 b^2 (a + b - 2) / (a (b - 2)^2 (b - 4)) *)
+    IF d.b > 4.0 THEN
+      Difference(d.a, -d.b, v); IF v.n < 300 THEN W.Scale(v.r, v.n); W.AddReal(v.r, -2.0, v.r); v.n := 0; Tidy(v) END; INC(v.n); TimesReal(v, d.b); TimesReal(v, d.b);
+      OverReal(v, d.a); Difference(d.b, 2.0, w); Over(v, w); Over(v, w); Difference(d.b, 4.0, w); Over(v, w); y := Value(v)
+    ELSIF d.b > 2.0 THEN y := N.Infinity
+    END
+  ELSIF d.kind = Trials THEN Difference(1.0, d.b, v); TimesReal(v, d.a); TimesReal(v, d.b); y := Value(v)
+  ELSIF d.kind = Waits THEN
+    Difference(1.0, d.b, v); TimesReal(v, d.a); OverReal(v, d.b); OverReal(v, d.b); y := Value(v)
+  ELSIF d.kind = Events THEN y := d.a
+  ELSIF d.kind = Draws THEN
+    y := 0.0;
+    IF d.a > 1.0 THEN
+      Put(d.b, v); TimesReal(v, d.c); TimesReal(v, d.a - d.b); TimesReal(v, d.a - d.c);
+      OverReal(v, d.a); OverReal(v, d.a); OverReal(v, d.a - 1.0); y := Value(v)
+    END
+  END
+RETURN y
+END Variance;
+
+(* ---- Inverses ---- *)
+
+(* x where the lower tail is p and the upper q, both above 0, for a smooth d. *)
+PROCEDURE Point(d: Distribution; p, q: W.Real): REAL;
+VAR a, b, t, tail, body: W.Real; z, w: Scaled; x: REAL; low: BOOLEAN;
+BEGIN
+  IF d.kind = Bell THEN BellPoint(p, q, z); x := Shift(d.a, d.b, z)
+  ELSIF d.kind = LogBell THEN
+    BellPoint(p, q, z); Tidy(z);
+    TimesReal(z, d.b);      (* z deviations. An exponent beyond 1e60 is as good as infinite *)
+    IF (z.n > 200) OR (ABS(d.a) > 1.0E+60) THEN  (* LIMITS.md#results-outside-the-reals *)
+      x := Shift(d.a, 1.0, z); IF x > 0.0 THEN x := N.Infinity ELSIF x < 0.0 THEN x := 0.0 ELSE x := 1.0 END
+    ELSE t := z.r; W.Scale(t, Math.Max(-900, z.n)); W.AddReal(t, d.a, t); W.Exp(t, z.r, z.n); x := Value(z)
+    END
+  ELSIF d.kind = Flat THEN
+    Difference(d.b, d.a, w); z.n := 0;
+    IF p.hi < 0.5 THEN z.r := p; Tidy(z); Times(z, w); x := Shift(d.a, 1.0, z)
+    ELSE z.r := q; Tidy(z); Times(z, w); x := Shift(d.b, -1.0, z)
+    END
+  ELSIF d.kind = Decay THEN      (* scale (-ln q)^(1 / shape) *)
+    IF p.hi < 0.4 THEN W.Negate(p, t); W.Log1p(t, t) ELSE W.Log(q, t) END;
+    W.Negate(t, z.r); z.n := 0; Tidy(z);
+    IF d.a > 1.0E+200 THEN Put(1.0, z)      (* but for 1e-190. LIMITS.md#parts-too-small-to-count *)
+    ELSIF d.a # 1.0 THEN
+      W.LogScaled(z.r, z.n, t); w.r := t; w.n := 0; Tidy(w); OverReal(w, d.a);
+      IF w.n > 200 THEN w.n := 200 END; t := w.r; W.Scale(t, w.n); W.Exp(t, z.r, z.n); Tidy(z)  (* LIMITS.md#results-outside-the-reals *)
+    END;
+    TimesReal(z, d.b); x := Value(z)
+  ELSIF d.kind = Gammas THEN
+    W.Set(d.a, 0.0, a); K.InverseGamma(a, p, q, t); W.Exp(t, z.r, z.n); TimesReal(z, d.b); x := Value(z)
+  ELSIF d.kind = Betas THEN
+    W.Set(d.a, 0.0, a); W.Set(d.b, 0.0, b); K.InverseBeta(a, b, p, q, t); K.Unlogit(t, z.r, z.n, w.r, w.n); x := Value(z)
+  ELSIF d.kind = Students THEN   (* the square over the degrees of freedom are odds *)
+    low := p.hi < q.hi; IF low THEN tail := p; body := q ELSE tail := q; body := p END;
+    W.Subtract(body, tail, body); x := 0.0;
+    IF body.hi > 0.0 THEN
+      W.Scale(tail, 1); W.Set(0.5, 0.0, a); Half(d.a, b); K.InverseBeta(a, b, body, tail, t);
+      W.Set(d.a, 0.0, a); W.Log(a, a); W.Add(t, a, t); W.Scale(t, -1); W.Exp(t, z.r, z.n); x := Value(z);
+      IF low THEN x := -x END
+    END
+  ELSE
+    Half(d.a, a); Half(d.b, b); K.InverseBeta(a, b, p, q, t); W.Exp(t, z.r, z.n);
+    TimesReal(z, d.b); OverReal(z, d.a); x := Value(z)
+  END
+RETURN x
+END Point;
+
+(* The least whole REAL x that is far enough up: Lower(d, x) >= p, or Upper(d, x) <= p.
+   From a guess, look out in growing steps, then halve what is left. *)
+PROCEDURE WholePoint(d: Distribution; p: REAL; upper: BOOLEAN): REAL;
+VAR below, above, x, step: REAL; z: Scaled; a, b: W.Real;
+
+  PROCEDURE Enough(x: REAL): BOOLEAN;
+  BEGIN RETURN (x >= d.high) OR upper & (Upper(d, x) <= p) OR ~upper & (Lower(d, x) >= p) END Enough;
+
+BEGIN
+  W.Set(p, 0.0, a); W.Sum(1.0, -p, b);
+  IF upper THEN BellPoint(b, a, z) ELSE BellPoint(a, b, z) END;
+  x := Mean(d); step := Math.Sqrt(Variance(d));
+  IF (x <= N.MaxReal) & (step <= N.MaxReal) THEN x := Shift(x, step, z) END;
+  IF ~(x > d.low) THEN x := d.low ELSIF x > N.MaxReal THEN x := N.MaxReal ELSE x := Floor(x) END;
+  IF x > d.high THEN x := d.high END;
+  step := 1.0;
+  IF Enough(x) THEN
+    above := x; below := x;
+    WHILE (below > d.low) & Enough(below) DO
+      above := below; below := Floor(below - step); step := 8.0 * step;
+      IF below = above THEN below := N.NextDown(above) END; IF below < d.low THEN below := d.low END
+    END;
+    IF Enough(below) THEN above := below END
+  ELSE
+    below := x; above := x;
+    REPEAT
+      below := above; above := above + step; step := 8.0 * step;
+      IF above = below THEN above := N.NextUp(below) END; IF (above > N.MaxReal) & (below < N.MaxReal) THEN above := N.MaxReal END; IF above > d.high THEN above := d.high END
+    UNTIL Enough(above)
+  END;
+  x := Floor(0.5 * below + 0.5 * above);
+  WHILE (x > below) & (x < above) DO
+    IF Enough(x) THEN above := x ELSE below := x END;
+    x := Floor(0.5 * below + 0.5 * above)
+  END
+RETURN above
+END WholePoint;
+
+PROCEDURE Inverse(d: Distribution; p: REAL; upper: BOOLEAN): REAL;
+VAR x: REAL; a, b: W.Real;
+BEGIN
+  IF (d.kind = Unset) OR ~((p >= 0.0) & (p <= 1.0)) THEN x := N.NaN
+  ELSIF p = FLT(ORD(upper)) THEN x := d.low
+  ELSIF p = FLT(ORD(~upper)) THEN x := d.high
+  ELSIF d.low = d.high THEN x := d.low
+  ELSIF d.kind >= Discrete THEN x := WholePoint(d, p, upper)
+  ELSE W.Set(p, 0.0, a); W.Sum(1.0, -p, b); IF upper THEN x := Point(d, b, a) ELSE x := Point(d, a, b) END
+  END
+RETURN x
+END Inverse;
+
+(** The x with Lower(d, x) = p. For 0 and 1 it is the end of the range. Where values
+   are whole, it is the least x for which Lower(d, x), as a REAL, reaches p. *)
+PROCEDURE InverseLower*(d: Distribution; p: REAL): REAL;
+BEGIN RETURN Inverse(d, p, FALSE) END InverseLower;
+
+(** The x with Upper(d, x) = q. Where values are whole, the least x for which
+   Upper(d, x) is at most q. Use this one for far limits: q = 1e-20 has all its
+   digits, and 1 - q has none. *)
+PROCEDURE InverseUpper*(d: Distribution; q: REAL): REAL;
+BEGIN RETURN Inverse(d, q, TRUE) END InverseUpper;
+
+(* ---- Samples ---- *)
+
+(* Only +, -, *, /, comparisons and the functions of Math and Numbers, which are
+   made of these, go into a sample. IEEE arithmetic fixes all of them, so a
+   seed gives the same values everywhere. *)
+
+(* From 2^-53 to 1 - 2^-53. *)
+PROCEDURE Chance(VAR s: Random.State): REAL;
+BEGIN RETURN (FLT(ASR(Random.Next(s), 11)) + 0.5) / 4503599627370496.0 END Chance;
+
+(* Marsaglia's polar method. *)
+PROCEDURE BellSample(VAR s: Random.State): REAL;
+VAR x, y, r: REAL;
+BEGIN
+  REPEAT x := 2.0 * Chance(s) - 1.0; y := 2.0 * Chance(s) - 1.0; r := x * x + y * y UNTIL (r < 1.0) & (r > 0.0)
+RETURN x * Math.Sqrt(-2.0 * Math.Log(r) / r)
+END BellSample;
+
+(* A gamma value g * exp(l) of the given shape, by Marsaglia and Tsang (2000). *)
+PROCEDURE GammaSample(VAR s: Random.State; shape: REAL; VAR g, l: REAL);
+VAR x, y, d, e: REAL; done: BOOLEAN;
+BEGIN
+  l := 0.0; IF shape < 1.0 THEN l := Math.Log(Chance(s)) / shape; shape := shape + 1.0 END;
+  d := shape - 1.0 / 3.0;
+  REPEAT
+    x := BellSample(s); y := x / Math.Sqrt(9.0 * d); done := y > (-1.0);
+    IF done THEN
+      (* e = x^2/2 + d (1 - v + ln v) for v = (1 + y)^3. For a small y the first terms cancel. *)
+      IF ABS(y) < 0.01 THEN e := d * y * y * y * y * (-0.75 + y * (0.6 + y * (-0.5 + y * (3.0 / 7.0 - 0.375 * y))))
+      ELSE e := 0.5 * x * x + d * (3.0 * Math.Log(1.0 + y) - y * (3.0 + y * (3.0 + y)))
+      END;
+      done := Math.Log(Chance(s)) < e
+    END
+  UNTIL done;
+  y := 1.0 + y; g := d * y * y * y
+END GammaSample;
+
+(* The ratio of two gamma values of shapes a and b. *)
+PROCEDURE RatioSample(VAR s: Random.State; a, b: REAL): REAL;
+VAR g, h, l, m: REAL;
+BEGIN
+  IF (a < 1.0E-200) & (b < 1.0E-200) THEN PACK(a, 300); PACK(b, 300) END;      (* the ratio is 0 or infinite, by the sign of l - m. LIMITS.md#staying-inside-the-reals *)
+  GammaSample(s, a, g, l); GammaSample(s, b, h, m) RETURN g / h * Math.Exp(l - m) END RatioSample;
+
+PROCEDURE BetaSample(VAR s: Random.State; a, b: REAL): REAL;
+VAR r: REAL;
+BEGIN
+  r := RatioSample(s, a, b); IF N.IsInfinite(r) THEN r := 1.0 ELSE r := r / (1.0 + r) END
+RETURN r
+END BetaSample;
+
+(* The middle one of n uniform values has a beta distribution. It tells which half
+   of the trials is still open. *)
+PROCEDURE TrialSample(VAR s: Random.State; n: INTEGER; p: REAL): INTEGER;
+VAR k, i: INTEGER; b: REAL;
+BEGIN
+  k := 0;
+  WHILE n >= 16 DO  (* LIMITS.md#two-ways-to-the-same-result *)
+    i := 1 + n DIV 2; b := BetaSample(s, FLT(i), FLT(n + 1 - i));
+    IF b <= p THEN k := k + i; n := n - i; p := (p - b) / (1.0 - b) ELSE n := i - 1; p := p / b END
+  END;
+  FOR i := 1 TO n DO IF Chance(s) < p THEN INC(k) END END
+RETURN k
+END TrialSample;
+
+(* Ahrens and Dieter (1974): the time of the n-th event has a gamma distribution. *)
+PROCEDURE EventSample(VAR s: Random.State; mean: REAL): REAL;
+VAR k, g, l, end: REAL; n: INTEGER; done: BOOLEAN;
+BEGIN
+  k := 0.0; done := FALSE;
+  IF mean > 1.0E+15 THEN    (* normal to 1e-8 of a deviation. LIMITS.md#changes-of-formula *)
+    k := mean; IF ~N.IsInfinite(mean) THEN k := Floor(mean + Math.Sqrt(mean) * BellSample(s)) END; done := TRUE
+  END;
+  WHILE ~done & (mean > 16.0) DO  (* LIMITS.md#two-ways-to-the-same-result *)
+    n := FLOOR(0.875 * mean); GammaSample(s, FLT(n), g, l);
+    IF g > mean THEN k := k + FLT(TrialSample(s, n - 1, mean / g)); done := TRUE
+    ELSE k := k + FLT(n); mean := mean - g
+    END
+  END;
+  IF ~done THEN
+    end := Math.Exp(-mean); g := Chance(s);
+    WHILE g > end DO k := k + 1.0; g := g * Chance(s) END
+  END
+RETURN k
+END EventSample;
+
+(* Take the chances of the mode and then of its neighbours, in turn up and down,
+   from a uniform value until it is used up. *)
+PROCEDURE DrawSample(VAR s: Random.State; d: Distribution): REAL;
+VAR u, up, down, f, g, k: REAL; a, b: W.Real; found: BOOLEAN;
+BEGIN
+  u := Chance(s) - d.peak; k := d.mode; found := u < 0.0; up := k; down := k; f := d.peak; g := f;
+  WHILE ~found & ((up < d.high) OR (down > d.low)) DO
+    IF up < d.high THEN
+      DrawRatio(d, up, TRUE, a, b); f := f * (a.hi / b.hi); up := up + 1.0; u := u - f;
+      IF u < 0.0 THEN k := up; found := TRUE END
+    END;
+    IF ~found & (down > d.low) THEN
+      DrawRatio(d, down, FALSE, a, b); g := g * (a.hi / b.hi); down := down - 1.0; u := u - g;
+      IF u < 0.0 THEN k := down; found := TRUE END
+    END;
+    IF f + g < 1.0E-30 THEN found := TRUE END      (* rounding left something over. LIMITS.md#parts-too-small-to-count *)
+  END
+RETURN k
+END DrawSample;
+
+(** A random value of d, drawn with the state s, which moves on. The same seed gives the same values. A value is built from draws
+   of 52 bits, so what is rarer than about 1e-15 does not turn up. *)
+PROCEDURE Sample*(VAR s: Random.State; d: Distribution): REAL;
+VAR x, g, h, l: REAL;
+BEGIN
+  IF d.kind = Unset THEN x := N.NaN
+  ELSIF d.kind = Bell THEN x := d.a + d.b * BellSample(s)
+  ELSIF d.kind = LogBell THEN x := Math.Exp(d.a + d.b * BellSample(s))
+  ELSIF d.kind = Flat THEN
+    x := Chance(s); x := d.a * (1.0 - x) + d.b * x;
+    IF x < d.a THEN x := d.a ELSIF x > d.b THEN x := d.b END
+  ELSIF d.kind = Decay THEN
+    x := -Math.Log(Chance(s)); IF d.a # 1.0 THEN x := Math.Exp(Math.Log(x) / d.a) END; x := d.b * x
+  ELSIF d.kind = Gammas THEN GammaSample(s, d.a, g, l); x := d.b * g; IF N.IsInfinite(x) THEN x := d.b * (g * Math.Exp(l)) ELSE x := x * Math.Exp(l) END
+  ELSIF d.kind = Betas THEN x := BetaSample(s, d.a, d.b)
+  ELSIF d.kind = Students THEN
+    x := BellSample(s); GammaSample(s, 0.5 * d.a, g, l); x := x * Math.Sqrt(0.5 * d.a / g) * Math.Exp(-0.5 * l)
+  ELSIF (d.kind = Ratios) & ~(Is(d.a, 1.0E-200, 1.0E+200) & Is(d.b, 1.0E-200, 1.0E+200)) THEN      (* the ratio alone may leave the REALs. LIMITS.md#staying-inside-the-reals *)
+    g := 0.5 * d.a; h := 0.5 * d.b; IF (g < 1.0E-200) & (h < 1.0E-200) THEN PACK(g, 300); PACK(h, 300) END;  (* LIMITS.md#staying-inside-the-reals *)
+    GammaSample(s, g, x, l); GammaSample(s, h, g, h); x := Math.Exp(Math.Log(x) - Math.Log(g) + Math.Log(d.b) - Math.Log(d.a) + (l - h))
+  ELSIF d.kind = Ratios THEN x := RatioSample(s, 0.5 * d.a, 0.5 * d.b) * (d.b / d.a)
+  ELSIF d.low = d.high THEN x := d.low
+  ELSIF d.kind = Trials THEN x := FLT(TrialSample(s, FLOOR(d.a), d.b))
+  ELSIF d.kind = Waits THEN
+    IF d.a = 1.0 THEN x := Floor(Math.Log(Chance(s)) / N.Log1p(-d.b))
+    ELSE GammaSample(s, d.a, g, l); g := g * Math.Exp(l);
+      IF d.b > 1.0E-300 THEN g := g * ((1.0 - d.b) / d.b) ELSE g := g / d.b END;
+      IF g > 0.0 THEN x := EventSample(s, g) ELSE x := 0.0 END
+    END
+  ELSIF d.kind = Events THEN x := EventSample(s, d.a)
+  ELSE x := DrawSample(s, d)
+  END
+RETURN x
+END Sample;
+
+(** Fill the first count elements of values, each as Sample does. InvalidRange if there are fewer, or if
+   d was never set up. *)
+PROCEDURE Fill*(VAR s: Random.State; d: Distribution; count: INTEGER; VAR values: ARRAY OF REAL): INTEGER;
+VAR i, status: INTEGER;
+BEGIN
+  status := N.InvalidRange;
+  IF (count >= 0) & (count <= LEN(values)) & (d.kind # Unset) THEN
+    FOR i := 0 TO count - 1 DO values[i] := Sample(s, d) END; status := N.Ok
+  END
+RETURN status
+END Fill;
+
+END Numbers.Distributions.

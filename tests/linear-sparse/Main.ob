@@ -1,0 +1,125 @@
+MODULE Main;
+(* Sparse matrices as values: building, reading, adding and multiplying, compared
+   with full matrices, and what odd input does. *)
+IMPORT SYSTEM, M := Numbers.Matrix, S := Numbers.Sparse, Math;
+
+CONST
+  Infinity = SYSTEM.VAL(REAL, SYSTEM.VAL(UINT64, 7FF0000000000000H)); NaN = SYSTEM.VAL(REAL, SYSTEM.VAL(UINT64, 7FF8000000000000H));
+  Huge = 1.7976931348623157E+308; Tiny = 4.9E-324;
+
+VAR errorAt: INTEGER; seed: INTEGER;
+
+PROCEDURE Random(limit: INTEGER): INTEGER;
+BEGIN seed := (seed * 1103515245 + 12345) MOD 2147483648
+RETURN seed DIV 65536 MOD limit
+END Random;
+
+(* The same random elements in a list and in a full matrix. The numbers are whole,
+   some places come twice, and some add up to 0. *)
+PROCEDURE Pattern(rows, columns, count: INTEGER; VAR a: S.Matrix; VAR full: M.Matrix);
+VAR list: S.Triplets; k, i, j: INTEGER; x: REAL;
+BEGIN
+  S.Start(rows, columns, list); M.Zero(rows, columns, full);
+  FOR k := 1 TO count DO
+    i := Random(rows); j := Random(columns); x := FLT(Random(7) - 3); S.Add(list, i, j, x); M.Set(full, i, j, M.Get(full, i, j) + x)
+  END;
+  ASSERT(S.Finish(list, a) = S.Ok)
+END Pattern;
+
+PROCEDURE Same(a: S.Matrix; full: M.Matrix): BOOLEAN;
+VAR b: M.Matrix; i, j, k, n, row, column, last: INTEGER; x: REAL; same: BOOLEAN;
+BEGIN
+  ASSERT(S.ToDense(a, b) = S.Ok); same := M.Equal(b, full) & (S.Rows(a) = M.Rows(full)) & (S.Columns(a) = M.Columns(full)); n := 0;
+  FOR i := 0 TO M.Rows(full) - 1 DO FOR j := 0 TO M.Columns(full) - 1 DO x := M.Get(full, i, j); IF x # 0.0 THEN INC(n) END; IF S.Get(a, i, j) # x THEN same := FALSE END END END;
+  IF S.Count(a) # n THEN same := FALSE END; last := -1;
+  FOR k := 0 TO S.Count(a) - 1 DO                (* every element once, in order *)
+    S.Entry(a, k, row, column, x); IF (row * S.Columns(a) + column <= last) OR (x = 0.0) OR (x # M.Get(full, row, column)) THEN same := FALSE END; last := row * S.Columns(a) + column
+  END
+RETURN same
+END Same;
+
+PROCEDURE Shapes;
+VAR a, b, c: S.Matrix; f, g, h, k: M.Matrix; turn, m, n, p: INTEGER;
+BEGIN
+  FOR turn := 1 TO 120 DO
+    m := 1 + Random(20); n := 1 + Random(20); p := 1 + Random(9);
+    Pattern(m, n, Random(3 * m * n DIV 2 + 1), a, f); ASSERT(Same(a, f)); ASSERT(S.FromDense(f, b) = S.Ok); ASSERT(Same(b, f));
+    S.Transpose(a, b); M.Transpose(f, g); ASSERT(Same(b, g)); S.Transpose(b, b); ASSERT(Same(b, f));
+    Pattern(m, n, Random(m * n), b, g); M.Scale(2.0, f, h); M.AddScaled(h, -3.0, g, h); ASSERT(S.Combine(2.0, a, -3.0, b, c) = S.Ok); ASSERT(Same(c, h));
+    ASSERT(S.Combine(1.0, a, -1.0, a, c) = S.Ok); ASSERT(S.Count(c) = 0); (* what cancels is gone *)
+    Pattern(n, p, Random(2 * n * p), b, g); M.Multiply(f, g, h); ASSERT(S.Product(a, b, c) = S.Ok); ASSERT(Same(c, h));
+    S.Multiply(a, g, k); ASSERT(M.Equal(k, h)); S.Multiply(a, g, g); ASSERT(M.Equal(g, h)); (* a result may be an operand *)
+    ASSERT(S.Product(a, b, a) = S.Ok); ASSERT(Same(a, h))
+  END
+END Shapes;
+
+PROCEDURE Symmetry;
+VAR a, b: S.Matrix; f: M.Matrix;
+BEGIN
+  Pattern(12, 12, 60, a, f); S.Transpose(a, b); ASSERT(S.Combine(1.0, a, 1.0, b, b) = S.Ok); ASSERT(S.IsSymmetric(b));
+  ASSERT(M.Parse("1 2; 2 1", f, errorAt) = M.Ok); ASSERT(S.FromDense(f, a) = S.Ok); ASSERT(S.IsSymmetric(a));
+  M.Set(f, 1, 0, 2.0000000000000004); ASSERT(S.FromDense(f, a) = S.Ok); ASSERT(~S.IsSymmetric(a)); (* the last bit *)
+  M.Set(f, 1, 0, 0.0); ASSERT(S.FromDense(f, a) = S.Ok); ASSERT(~S.IsSymmetric(a)); Pattern(2, 3, 0, a, f); ASSERT(~S.IsSymmetric(a))
+END Symmetry;
+
+(* Sums are exact where 32 digits are enough, whatever the order. *)
+PROCEDURE Sums;
+VAR list: S.Triplets; a: S.Matrix; x, y: M.Matrix; k: INTEGER;
+BEGIN
+  S.Start(1, 3, list); S.Add(list, 0, 1, 1.0E+16); S.Add(list, 0, 1, 1.0); S.Add(list, 0, 1, -1.0E+16); S.Add(list, 0, 2, 0.1); S.Add(list, 0, 2, -0.1); S.Add(list, 0, 0, 0.0);
+  ASSERT(S.Finish(list, a) = S.Ok); ASSERT((S.Get(a, 0, 1) = 1.0) & (S.Count(a) = 1)); (* 0 is not stored *)
+  S.Start(1, 3, list); S.Add(list, 0, 0, 1.0E+16); S.Add(list, 0, 1, 1.0); S.Add(list, 0, 2, -1.0E+16); ASSERT(S.Finish(list, a) = S.Ok);
+  M.Zero(3, 1, x); FOR k := 0 TO 2 DO M.SetItem(x, k, 1.0) END; S.Multiply(a, x, y); ASSERT(M.Item(y, 0) = 1.0);
+  S.Transpose(a, a); S.Start(1, 3, list); FOR k := 0 TO 2 DO S.Add(list, 0, k, 1.0) END; ASSERT(S.Finish(list, a) = S.Ok);
+  (* 0.1 * 10 - 1 is not 0, since 0.1 is a little more than a tenth *)
+  S.Start(1, 1, list); S.Add(list, 0, 0, 0.1); ASSERT(S.Finish(list, a) = S.Ok); ASSERT(S.Combine(10.0, a, 0.0, a, a) = S.Ok); ASSERT(S.Get(a, 0, 0) = 1.0);
+  S.Start(1, 2, list); S.Add(list, 0, 0, 0.1); S.Add(list, 0, 1, 1.0); ASSERT(S.Finish(list, a) = S.Ok); M.Zero(2, 1, x); M.SetItem(x, 0, 10.0); M.SetItem(x, 1, -1.0); S.Multiply(a, x, y);
+  ASSERT(M.Item(y, 0) = 5.551115123125783E-17)
+END Sums;
+
+PROCEDURE One(x: REAL; VAR a: S.Matrix);
+VAR list: S.Triplets;
+BEGIN S.Start(1, 1, list); S.Add(list, 0, 0, x); ASSERT(S.Finish(list, a) = S.Ok) END One;
+
+PROCEDURE Odd;
+VAR list: S.Triplets; a, b, c: S.Matrix; f, x, y: M.Matrix; turn: INTEGER;
+BEGIN
+  One(7.0, a);
+  FOR turn := 0 TO 2 DO                         (* a failure leaves the result as it was *)
+    S.Start(2, 2, list); IF turn = 0 THEN S.Add(list, 0, 0, NaN) ELSIF turn = 1 THEN S.Add(list, 1, 1, Infinity) ELSE S.Add(list, 1, 1, Infinity); S.Add(list, 1, 1, -Infinity) END;
+    ASSERT(S.Finish(list, a) = S.NotFinite); ASSERT((S.Rows(a) = 1) & (S.Get(a, 0, 0) = 7.0))
+  END;
+  S.Start(2, 2, list); S.Add(list, 0, 0, Huge); S.Add(list, 0, 0, Huge); ASSERT(S.Finish(list, a) = S.TooLarge); ASSERT(S.Get(a, 0, 0) = 7.0);
+  S.Add(list, 0, 0, -Huge); ASSERT(S.Finish(list, b) = S.Ok); ASSERT(S.Get(b, 0, 0) = Huge); (* on the way the sum is too large *)
+  One(Huge, a); One(2.0, b); ASSERT(S.Product(a, b, b) = S.TooLarge); ASSERT(S.Get(b, 0, 0) = 2.0); ASSERT(S.Combine(1.0, a, 1.0, a, b) = S.TooLarge); ASSERT(S.Get(b, 0, 0) = 2.0);
+  ASSERT(S.Combine(3.0, a, -2.0, a, c) = S.Ok); ASSERT(S.Get(c, 0, 0) = Huge); ASSERT(S.Combine(NaN, b, 1.0, b, c) = S.NotFinite); ASSERT(S.Combine(1.0, b, Infinity, b, c) = S.NotFinite);
+  One(Tiny, a); ASSERT(S.Combine(1.0, a, 1.0, a, c) = S.Ok); ASSERT(S.Get(c, 0, 0) = 2.0 * Tiny);
+  M.Zero(1, 1, f); M.Set(f, 0, 0, NaN); ASSERT(S.FromDense(f, c) = S.NotFinite);
+  (* nothing at all, and rows and columns without elements *)
+  S.Start(0, 0, list); ASSERT(S.Finish(list, a) = S.Ok); ASSERT((S.Rows(a) = 0) & (S.Count(a) = 0) & S.IsSymmetric(a)); M.Zero(0, 0, f); ASSERT(Same(a, f)); ASSERT(S.Product(a, a, b) = S.Ok); S.Transpose(a, a);
+  S.Start(0, 3, list); ASSERT(S.Finish(list, a) = S.Ok); S.Transpose(a, b); ASSERT((S.Rows(b) = 3) & (S.Columns(b) = 0)); ASSERT(S.Product(b, a, c) = S.Ok); ASSERT((S.Rows(c) = 3) & (S.Columns(c) = 3) & (S.Count(c) = 0));
+  M.Zero(3, 2, x); S.Multiply(a, x, y); ASSERT((M.Rows(y) = 0) & (M.Columns(y) = 2)); ASSERT(S.Product(a, b, c) = S.Ok); ASSERT(S.Rows(c) = 0);
+  S.Start(5, 4, list); S.Add(list, 3, 2, 2.5); ASSERT(S.Finish(list, a) = S.Ok); M.Zero(5, 4, f); M.Set(f, 3, 2, 2.5); ASSERT(Same(a, f));
+  (* one that was never set is empty; an element that is not stored counts for nothing *)
+  ASSERT((S.Rows(c) = 0) & (S.Count(c) = 0)); M.Zero(4, 1, x); M.SetItem(x, 0, Infinity); M.SetItem(x, 2, 2.0); S.Multiply(a, x, y); ASSERT((M.Item(y, 3) = 5.0) & (M.Item(y, 0) = 0.0));
+  M.SetItem(x, 2, Infinity); S.Multiply(a, x, y); ASSERT(M.Item(y, 3) = Infinity)
+END Odd;
+
+(* A list longer than one block, in the worst order, and a matrix too large to
+   write out. *)
+PROCEDURE Large;
+CONST N = 100000;
+VAR list: S.Triplets; a: S.Matrix; f: M.Matrix; k, row, column: INTEGER; x: REAL;
+BEGIN
+  S.Start(N, N, list); FOR k := N - 1 TO 0 BY -1 DO S.Add(list, k, N - 1 - k, FLT(k + 1)) END; ASSERT(S.Finish(list, a) = S.Ok); ASSERT(S.Count(a) = N);
+  FOR k := 0 TO N - 1 BY 997 DO S.Entry(a, k, row, column, x); ASSERT((row = k) & (column = N - 1 - k) & (x = FLT(k + 1))); ASSERT(S.Get(a, k, N - 1 - k) = x); ASSERT(S.Get(a, k, k) = 0.0) END;
+  S.Start(1000000, 1000000, list); ASSERT(S.Finish(list, a) = S.Ok); M.Zero(1, 1, f); ASSERT(S.ToDense(a, f) = S.TooLarge); ASSERT(M.Rows(f) = 1)
+END Large;
+
+PROCEDURE main*(): INTEGER;
+BEGIN
+  ASSERT(S.MaxElements = 34359738367);      (* as its comment says *)
+  seed := 4711; Shapes; Symmetry; Sums; Odd; Large
+RETURN 0
+END main;
+END Main.

@@ -1,0 +1,916 @@
+MODULE Numbers.Internal.Kernel;
+(* Private to this package; it may change in any version.
+
+   The gamma family with about 28 digits, for Numbers.Special and the modules
+   above it. Arguments are wide, so that callers may pass 1 - x or x / (1 - x)
+   without loss. A value too small or too large for a REAL comes as r * 2^n.
+   Callers check domains: here every argument is finite and in range. *)
+IMPORT Math, N := Numbers, W := Numbers.Internal.Wide;
+
+CONST
+  (* BEGIN constants *)
+  ZeroHi = 1.4616321449683622; ZeroMid = 9.549995429965697E-17; ZeroLo = 2.89392992820415E-33;
+  (* END constants *)
+  Done = 1.0E-31;        (* a series stops at terms this small *)
+  Stable = 1.0E-30;      (* a continued fraction stops at changes this small. LIMITS.md#parts-too-small-to-count *)
+  Broad* = 2000.0;       (* from here on parameters are integrated, not expanded. LIMITS.md#changes-of-formula *)
+  Narrow = 1.0E+40;      (* from here a distribution is narrower than a REAL can tell *)
+  Far = 1.0E+18;         (* from here the expansion of an inverse is right to 1e-30, see Unfold. LIMITS.md#changes-of-formula *)
+  Gone = -1000000;       (* a power of two that stands for zero. LIMITS.md#marks-that-no-value-reaches *)
+  (* Beyond these the limit forms take over: see the end of each section. *)
+  Faint* = 1.0E-100;     (* a smaller parameter only sets the size of a part. LIMITS.md#parts-too-small-to-count *)
+  Point* = 1.0E-60;       (* with both below, all chance lies at the two ends. LIMITS.md#parts-too-small-to-count *)
+  Vast* = 1.0E+100;  (* LIMITS.md#parts-too-small-to-count *)
+  Broader = 1.0E+50;     (* beside a Vast one, a beta law is a gamma law up to this, and normal above. LIMITS.md#parts-too-small-to-count *)
+
+TYPE
+  (* The search for the solution of part = goal, see Inverses *)
+  Search = RECORD
+    low, high, goal: W.Real;    (* the bounds, and the logarithm of the part wanted *)
+    falling, done: BOOLEAN;     (* whether the part falls with t *)
+    slow: INTEGER;              (* steps since the distance of the bounds was halved *)
+    stiff: REAL
+  END;
+
+VAR
+  zeta: ARRAY 56 OF W.Real;        (* (zeta(k) - 1) / k, and 1 - Euler at 1. LIMITS.md#terms-of-a-method *)
+  stirling: ARRAY 17 OF W.Real;    (* B(2k) / (2k (2k - 1)) from k = 1. LIMITS.md#terms-of-a-method *)
+  bernoulli: ARRAY 17 OF W.Real;   (* B(2k) from k = 1. LIMITS.md#terms-of-a-method *)
+  psi: ARRAY 30 OF W.Real;         (* Taylor coefficients of digamma at its zero. LIMITS.md#terms-of-a-method *)
+  node, weight: ARRAY 10 OF W.Real;  (* the 20-point Gauss-Legendre rule. LIMITS.md#terms-of-a-method *)
+
+(* a = r * 2^-k with r between 1e-100 and 1e-65, for a tiny a. Exact. *)
+PROCEDURE Lift*(a: W.Real; VAR r: W.Real; VAR k: INTEGER);
+CONST Step = 1.2676506002282294E+30;      (* 2^100 *)
+BEGIN
+  r := a; k := 0;
+  WHILE (r.hi < Faint) & (r.hi > 0.0) DO r.hi := r.hi * Step; r.lo := r.lo * Step; k := k + 100 END
+END Lift;
+
+(* ---- Gamma ---- *)
+
+(* Whether x is within the curve around a, for a > Vast. Its width is sqrt(a), and two
+   numbers of 32 digits lie further apart than that or are equal, or as good as equal. *)
+PROCEDURE IsHere(a, x: W.Real; VAR above: BOOLEAN): BOOLEAN;
+VAR s: W.Real;
+BEGIN W.Subtract(x, a, s); above := s.hi > 0.0 RETURN ABS(s.hi) < 1000.0 * Math.Sqrt(a.hi) END IsHere;  (* LIMITS.md#parts-too-small-to-count *)
+
+(* ln Gamma(2 + z) for |z| <= 0.5. *)
+PROCEDURE NearTwo(z: W.Real; VAR r: W.Real);
+VAR s, x: W.Real; k: INTEGER;
+BEGIN
+  W.Negate(z, x); s := zeta[55];
+  FOR k := 54 TO 2 BY -1 DO W.Multiply(s, x, s); W.Add(s, zeta[k], s) END;  (* LIMITS.md#terms-of-a-method *)
+  W.Multiply(s, x, s); W.Subtract(s, zeta[1], s);
+  W.Multiply(s, x, r)
+END NearTwo;
+
+(* What Stirling's formula lacks: ln Gamma(x) - (x - 1/2) ln x + x - ln(2 pi) / 2,
+   for x >= 24. *)
+PROCEDURE Stirling(x: W.Real; VAR r: W.Real);
+VAR s, y, z: W.Real; k: INTEGER;
+BEGIN
+  IF x.hi > 1.0E+40 THEN W.Set(0.0, 0.0, r)
+  ELSE
+    W.Set(1.0, 0.0, y); W.Divide(y, x, y); W.Multiply(y, y, z);
+    s := stirling[16];
+    FOR k := 15 TO 0 BY -1 DO W.Multiply(s, z, s); W.Add(s, stirling[k], s) END;
+    W.Multiply(s, y, r)
+  END
+END Stirling;
+
+(* Gamma(x) = p * exp(l) for 0 < x < 24, with l = ln Gamma(2 + z), |z| <= 0.5. *)
+PROCEDURE Reduce(x: W.Real; VAR p, l: W.Real);
+VAR y, t: W.Real;
+BEGIN
+  W.Set(1.0, 0.0, p); y := x;
+  IF x.hi < 1.5 THEN
+    p := x;
+    IF x.hi < 0.5 THEN W.AddReal(x, 1.0, t); W.Multiply(p, t, p) ELSE W.AddReal(y, -1.0, y) END;
+    W.Set(1.0, 0.0, t); W.Divide(t, p, p)
+  ELSE
+    WHILE y.hi > 2.5 DO W.AddReal(y, -1.0, y); W.Multiply(p, y, p) END;  (* LIMITS.md#changes-of-formula *)
+    W.AddReal(y, -2.0, y)
+  END;
+  NearTwo(y, l)
+END Reduce;
+
+(* ln Gamma(x) for x > 0, with full relative precision at 1 and 2 too. *)
+PROCEDURE LogGamma*(x: W.Real; VAR r: W.Real);
+VAR p, l, t, y: W.Real;
+BEGIN
+  IF x.hi >= 24.0 THEN  (* LIMITS.md#changes-of-formula *)
+    y := x; W.Log(x, l); Stirling(x, p);
+    W.AddReal(l, -1.0, t); W.Multiply(t, y, t);
+    W.Scale(l, -1); W.Subtract(t, l, t);
+    W.Set(W.HalfLn2PiHi, W.HalfLn2PiLo, l); W.Add(t, l, t); W.Add(t, p, r)
+  ELSIF (x.hi >= 0.5) & (x.hi < 1.5) THEN  (* LIMITS.md#changes-of-formula *)
+    W.AddReal(x, -1.0, y); NearTwo(y, l); W.Log1p(y, p); W.Subtract(l, p, r)
+  ELSE Reduce(x, p, l); W.Log(p, p); W.Add(l, p, r)
+  END
+END LogGamma;
+
+(* ln Gamma(1 + a) for a > 0, with full relative precision for a tiny a too. *)
+PROCEDURE LogGamma1*(a: W.Real; VAR r: W.Real);
+VAR s, t: W.Real;
+BEGIN
+  IF a.hi < 0.5 THEN NearTwo(a, s); W.Log1p(a, t); W.Subtract(s, t, r)
+  ELSE W.AddReal(a, 1.0, t); LogGamma(t, r)
+  END
+END LogGamma1;
+
+(* Gamma(x) = r * 2^n for x > 0. *)
+PROCEDURE Gamma*(x: W.Real; VAR r: W.Real; VAR n: INTEGER);
+VAR p, l: W.Real;
+BEGIN
+  IF x.hi >= 24.0 THEN LogGamma(x, l); W.Exp(l, r, n)
+  ELSE Reduce(x, p, l); W.Exp(l, l, n); W.Multiply(p, l, r)
+  END
+END Gamma;
+
+(* B(2 k) for k from 1 to 17. *)
+PROCEDURE Bernoulli*(k: INTEGER; VAR r: W.Real);
+BEGIN r := bernoulli[k - 1] END Bernoulli;
+
+(* The k-th derivative of digamma for k = 0, 1, 2 and x > 0. *)
+PROCEDURE Polygamma*(k: INTEGER; x: W.Real; VAR r: W.Real);
+VAR s, y, z, t, u, shift: W.Real; i: INTEGER;
+BEGIN
+  IF (k = 0) & (ABS(x.hi - ZeroHi) < 0.12) THEN  (* LIMITS.md#changes-of-formula *)
+    W.AddReal(x, -ZeroHi, y); W.AddReal(y, -ZeroMid, y); W.AddReal(y, -ZeroLo, y);
+    s := psi[29];
+    FOR i := 28 TO 0 BY -1 DO W.Multiply(s, y, s); W.Add(s, psi[i], s) END;
+    W.Multiply(s, y, r)
+  ELSE
+    y := x; W.Set(0.0, 0.0, shift); W.Set(1.0, 0.0, u);
+    WHILE y.hi < 24.0 DO  (* LIMITS.md#changes-of-formula *)
+      W.Divide(u, y, t); z := t;
+      FOR i := 1 TO k DO W.Multiply(t, z, t) END;
+      IF k = 2 THEN W.Scale(t, 1) END;
+      W.Add(shift, t, shift); W.AddReal(y, 1.0, y)
+    END;
+    (* The size of the asymptotic series with z = 1/y^2, all but the sign. *)
+    W.Divide(u, y, t); W.Multiply(t, t, z); W.Set(0.0, 0.0, s);
+    FOR i := 16 TO 0 BY -1 DO
+      u := bernoulli[i];
+      IF k = 0 THEN W.DivideReal(u, FLT(2 * i + 2), u)
+      ELSIF k = 2 THEN W.MultiplyReal(u, FLT(2 * i + 3), u)
+      END;
+      W.Multiply(s, z, s); W.Add(s, u, s)
+    END;
+    IF k = 0 THEN
+      W.Multiply(s, z, s); W.Scale(t, -1); W.Add(s, t, s); W.Add(s, shift, s);
+      W.Log(y, t); W.Subtract(t, s, r)
+    ELSIF k = 1 THEN
+      (* 1/y + 1/2y^2 + s/y^3 *)
+      W.Multiply(s, t, s); W.AddReal(s, 0.5, s); W.Multiply(s, t, s); W.AddReal(s, 1.0, s);
+      W.Multiply(s, t, s); W.Add(s, shift, r)
+    ELSE
+      (* 1/y^2 + 1/y^3 + s/y^4 *)
+      W.Multiply(s, t, s); W.AddReal(s, 1.0, s); W.Multiply(s, t, s); W.AddReal(s, 1.0, s);
+      W.Multiply(s, z, s); W.Add(s, shift, s); W.Negate(s, r)
+    END
+  END
+END Polygamma;
+
+(* ln Gamma(b + a) - ln Gamma(b) for a, b > 0, also where a is much the smaller. *)
+PROCEDURE LogRise*(b, a: W.Real; VAR r: W.Real);
+VAR s, t, u, x, y: W.Real;
+BEGIN
+  x := b; y := a;
+  IF (x.hi > Vast) & (y.hi <= Broader) THEN W.Log(x, t); W.Multiply(t, y, r)      (* but for a^2 / 2b *)
+  ELSIF x.hi < 0.5 THEN
+    (* Gamma(b + a) / Gamma(b) = Gamma(b + 1 + a) / Gamma(b + 1) * b / (b + a) *)
+    W.AddReal(x, 1.0, t); LogRise(t, y, s);
+    W.Divide(y, x, t); W.Log1p(t, t); W.Subtract(s, t, r)
+  ELSIF y.hi < 1.0E-8 THEN
+    Polygamma(2, x, s); W.DivideReal(s, 6.0, s); W.Multiply(s, y, s);  (* LIMITS.md#counts-of-the-method *)
+    Polygamma(1, x, t); W.Scale(t, -1); W.Add(s, t, s); W.Multiply(s, y, s);
+    Polygamma(0, x, t); W.Add(s, t, s); W.Multiply(s, y, r)
+  ELSE
+    W.Add(x, y, s);
+    IF x.hi < 24.0 THEN LogGamma(s, t); LogGamma(x, u); W.Subtract(t, u, r)
+    ELSE
+      (* (b - 1/2) ln(1 + a/b) + a (ln(a + b) - 1), and the two corrections. *)
+      W.Divide(y, x, t); W.Log1p(t, t); W.AddReal(x, -0.5, u); W.Multiply(t, u, t);
+      W.Log(s, u); W.AddReal(u, -1.0, u); W.Multiply(u, y, u); W.Add(t, u, t);
+      Stirling(s, u); W.Add(t, u, t); Stirling(x, u); W.Subtract(t, u, r)
+    END
+  END
+END LogRise;
+
+(* ln B(a, b) for a, b > 0. -Infinity below the REALs. *)
+PROCEDURE LogBeta*(a, b: W.Real; VAR r: W.Real);
+VAR x, y, s, t, u, v: W.Real; k, m: INTEGER;
+BEGIN
+  IF a.hi <= b.hi THEN x := a; y := b ELSE x := b; y := a END;
+  IF x.hi < Faint THEN      (* 1 / a + 1 / b, and less than 1000 more *)
+    Lift(x, u, k); W.LogScaled(u, -k, t); W.Negate(t, r);
+    IF y.hi < Point THEN Lift(y, v, m); W.Divide(u, v, u); IF m - k > -300 THEN W.Scale(u, m - k); W.Log1p(u, u); W.Add(r, u, r) END END  (* LIMITS.md#parts-too-small-to-count *)
+  ELSIF x.hi < 24.0 THEN LogGamma(x, t); LogRise(y, x, u); W.Subtract(t, u, r)  (* LIMITS.md#changes-of-formula *)
+  ELSIF (y.hi > Vast) & (x.hi <= Broader) THEN LogGamma(x, t); LogRise(y, x, u); W.Subtract(t, u, r)
+  ELSIF y.hi > Vast THEN      (* the rest is below 1e-40 of this. It may exceed the REALs *)
+    W.Scale(x, -100); W.Scale(y, -100); W.Add(x, y, s); W.Divide(x, s, t); W.Negate(t, u); W.Log(t, t); W.Log1p(u, u);
+    W.Scale(x, -20); W.Scale(y, -20); W.Multiply(t, x, t); W.Multiply(u, y, u); W.Add(t, u, r);
+    W.Scale(r, 120)      (* -Infinity beyond the REALs *)
+  ELSE
+    (* (x - 1/2) ln(x/s) + y ln(y/s) - ln(y)/2 + ln(2 pi)/2, and corrections. *)
+    W.Add(x, y, s); W.Divide(x, s, t); W.Negate(t, u); W.Log(t, t);
+    W.AddReal(x, -0.5, v); W.Multiply(t, v, t);
+    W.Log1p(u, u); W.Multiply(u, y, u); W.Add(t, u, t);
+    W.Log(y, u); W.Scale(u, -1); W.Subtract(t, u, t);
+    W.Set(W.HalfLn2PiHi, W.HalfLn2PiLo, u); W.Add(t, u, t);
+    Stirling(x, u); W.Add(t, u, t); Stirling(y, u); W.Add(t, u, t);
+    Stirling(s, u); W.Subtract(t, u, r)
+  END
+END LogBeta;
+
+(* ---- Incomplete gamma and beta ---- *)
+
+(* r = 1 - a * 2^n for 0 <= a * 2^n <= 1. *)
+PROCEDURE Rest(a: W.Real; n: INTEGER; VAR r: W.Real);
+VAR t: W.Real;
+BEGIN
+  IF n < -300 THEN W.Set(1.0, 0.0, r)
+  ELSE t := a; W.Scale(t, n); W.Negate(t, t); W.AddReal(t, 1.0, r)
+  END
+END Rest;
+
+(* ln(1 + u) - u, where ratio = 1 + u is known better than u may tell. *)
+PROCEDURE Sag(u, ratio: W.Real; VAR r: W.Real);
+VAR t: W.Real;
+BEGIN
+  IF ABS(u.hi) < 0.5 THEN W.Log1pMinus(u, r)
+  ELSE W.Log(ratio, t); W.Subtract(t, u, r)
+  END
+END Sag;
+
+(* The part of a unit bell beyond z, away from 0. The bell is
+     exp(a Sag(z f) + b Sag(-z g)) / ((1 + z f) (1 - z g) sqrt(2 pi)),
+   which is nearly normal. The gamma density has this shape with b = g = 0, the
+   beta density with a f = b g. The value is r * 2^n. *)
+PROCEDURE Tail(a, b, f, g, z: W.Real; VAR r: W.Real; VAR n: INTEGER);
+VAR base, sum, panel, width, mid, value, t: W.Real; w, slope, step, sign: REAL;
+    i, k, m: INTEGER;
+
+  (* The bell's exponent at x, and 1 / ((1 + x f) (1 - x g)). *)
+  PROCEDURE Bell(x: W.Real; VAR e, scale: W.Real);
+  VAR u, v, p, q, s: W.Real;
+  BEGIN
+    W.Multiply(x, f, u); W.AddReal(u, 1.0, p); Sag(u, p, s); W.Multiply(s, a, e);
+    IF b.hi > 0.0 THEN
+      W.Multiply(x, g, v); W.Negate(v, v); W.AddReal(v, 1.0, q); Sag(v, q, s);
+      W.Multiply(s, b, s); W.Add(e, s, e); W.Multiply(p, q, p)
+    END;
+    W.Set(1.0, 0.0, q); W.Divide(q, p, scale)
+  END Bell;
+
+BEGIN
+  Bell(z, base, t); W.Exp(base, value, m);
+  W.Set(0.0, 0.0, sum); mid := z;
+  IF z.hi < 0.0 THEN sign := -1.0 ELSE sign := 1.0 END;
+  IF m > Gone THEN
+    REPEAT
+      (* One panel is short beside both the bell and its local rate of decay. *)
+      slope := b.hi / (a.hi + b.hi); IF b.hi = 0.0 THEN slope := 1.0 END;
+      slope := slope / (1.0 + mid.hi * f.hi) + (1.0 - slope) / (1.0 - mid.hi * g.hi);
+      slope := ABS(mid.hi) * slope;
+      w := 1.0; IF slope > 2.0 THEN w := 2.0 / slope END;  (* LIMITS.md#changes-of-formula *)
+      step := 0.5 * w; W.Set(0.0, 0.0, panel);
+      W.AddReal(mid, sign * step, mid);
+      FOR i := 0 TO 19 DO  (* LIMITS.md#terms-of-a-method *)
+        W.MultiplyReal(node[i DIV 2], step, width);
+        IF ODD(i) THEN W.Negate(width, width) END;
+        W.Add(mid, width, t); Bell(t, value, width);
+        W.Subtract(value, base, value);
+        IF value.hi > -100.0 THEN  (* LIMITS.md#parts-too-small-to-count *)
+          W.Exp(value, value, k); W.Scale(value, k); W.Multiply(value, width, value);
+          W.Multiply(value, weight[i DIV 2], value); W.Add(panel, value, panel)
+        END
+      END;
+      W.MultiplyReal(panel, step, panel); W.Add(sum, panel, sum);
+      W.AddReal(mid, sign * step, mid)
+    UNTIL panel.hi <= sum.hi * Done
+  END;
+  W.Exp(base, value, n); W.Multiply(sum, value, r);
+  W.Set(0.5 * W.PiHi, 0.5 * W.PiLo, t); W.Sqrt(t, t); W.Scale(t, 1);
+  W.Divide(r, t, r)
+END Tail;
+
+(* x^a exp(-x) / Gamma(a + 1) = r * 2^n. *)
+PROCEDURE GammaFront*(a, x: W.Real; VAR r: W.Real; VAR n: INTEGER);
+VAR u, t, s: W.Real; k: INTEGER; above: BOOLEAN;
+BEGIN
+  IF a.hi > Vast THEN
+    n := Gone; W.Set(1.0, 0.0, r);
+    IF IsHere(a, x, above) THEN W.Sqrt(a, s); W.Divide(r, s, r); W.Set(2.0 * W.PiHi, 2.0 * W.PiLo, t); W.Sqrt(t, t); W.Divide(r, t, r); n := 0 END
+  ELSIF x.hi > 1.0E+6 * (a.hi + 1.0) THEN W.Set(1.0, 0.0, r); n := Gone  (* LIMITS.md#parts-too-small-to-count *)
+  ELSIF (a.hi >= 24.0) & (x.hi > 1.0E-200) THEN    (* below, x/a may be 0. LIMITS.md#changes-of-formula, LIMITS.md#staying-inside-the-reals *)
+    W.Subtract(x, a, u); W.Divide(u, a, u); W.Divide(x, a, t);
+    Sag(u, t, s); W.Multiply(s, a, s); Stirling(a, t); W.Subtract(s, t, s);
+    W.Set(2.0 * W.PiHi, 2.0 * W.PiLo, t); W.Multiply(t, a, t); W.Sqrt(t, t);
+    W.Exp(s, s, n); W.Divide(s, t, r)
+  ELSE
+    W.Log(x, t); W.Multiply(t, a, t); W.Subtract(t, x, t); W.Exp(t, s, n);
+    W.AddReal(a, 1.0, t); Gamma(t, t, k); W.Divide(s, t, r); n := n - k
+  END
+END GammaFront;
+
+(* The lower part p * 2^pn and the upper part q * 2^qn of the gamma function for
+   a > 0 and x > 0. The two add up to 1. *)
+PROCEDURE PartsOfGamma(a, x: W.Real; VAR p: W.Real; VAR pn: INTEGER; VAR q: W.Real; VAR qn: INTEGER);
+VAR s, t, u, v, c, d, e, one: W.Real; i: INTEGER; pow: REAL;
+BEGIN
+  W.Set(1.0, 0.0, one); pn := 0; qn := 0;
+  IF x.hi > 1.0E+6 * (a.hi + 1.0) THEN p := one; q := one; qn := Gone  (* LIMITS.md#parts-too-small-to-count *)
+  ELSIF (a.hi <= 1.0) & (x.hi <= 1.5) THEN  (* LIMITS.md#changes-of-formula *)
+    (* With s the sum of (-x)^i / (i! (a + i)) from i = 1, and
+       e = x^a / Gamma(1 + a), the lower part is e (1 + a s). *)
+    W.Set(0.0, 0.0, s); t := one; i := 0; W.Negate(x, v);
+    REPEAT
+      INC(i); W.Multiply(t, v, t); W.DivideReal(t, FLT(i), t);
+      W.AddReal(a, FLT(i), u); W.Divide(t, u, u); W.Add(s, u, s)
+    UNTIL ABS(u.hi) <= Done * ABS(s.hi);
+    W.Multiply(s, a, s);
+    W.Log(x, t); W.Multiply(t, a, t);
+    LogGamma1(a, u);
+    W.Subtract(t, u, t);
+    W.Expm1(t, c); W.Exp(t, e, pn);
+    d := e; W.Scale(d, pn); W.Multiply(d, s, d); W.Add(c, d, c); W.Negate(c, q);
+    W.AddReal(s, 1.0, s); W.Multiply(e, s, p)
+  ELSIF (a.hi >= Broad) & (x.hi < 0.0625 * a.hi) THEN
+    (* Below exp(a (ln r + 1 - r)) for r = x/a = 1/16, less than 2^-5000. *)
+    p := one; pn := Gone; q := one
+  ELSIF a.hi >= Broad THEN
+    (* z = (x - a) / sqrt(a) *)
+    W.Sqrt(a, s); W.Subtract(x, a, t); W.Divide(t, s, t); W.Divide(one, s, s);
+    W.Set(0.0, 0.0, u); Stirling(a, d); W.Negate(d, d);
+    IF t.hi < 0.0 THEN
+      Tail(a, u, s, u, t, p, pn); W.Exp(d, d, i); W.Multiply(p, d, p); pn := pn + i; Rest(p, pn, q)
+    ELSE
+      Tail(a, u, s, u, t, q, qn); W.Exp(d, d, i); W.Multiply(q, d, q); qn := qn + i; Rest(q, qn, p)
+    END
+  ELSIF x.hi < a.hi + 1.0 THEN
+    GammaFront(a, x, e, pn);
+    s := one; t := one; i := 0;
+    REPEAT
+      INC(i); W.AddReal(a, FLT(i), u); W.Divide(x, u, u); W.Multiply(t, u, t); W.Add(s, t, s)
+    UNTIL t.hi <= Done * s.hi;
+    W.Multiply(e, s, p); Rest(p, pn, q)
+  ELSE
+    (* Legendre's continued fraction by the method of Lentz. *)
+    GammaFront(a, x, e, qn); W.Multiply(e, a, e);
+    W.Subtract(x, a, v); W.AddReal(v, 1.0, v);
+    W.Divide(one, v, d); s := d; W.Set(1.0E+100, 0.0, c); i := 0;
+    REPEAT
+      INC(i); pow := FLT(i); W.AddReal(a, -pow, t); W.MultiplyReal(t, pow, t);
+      W.AddReal(v, 2.0, v);
+      W.Multiply(d, t, d); W.Add(d, v, d); W.Divide(one, d, d);
+      W.Divide(t, c, c); W.Add(c, v, c);
+      W.Multiply(c, d, u); W.Multiply(s, u, s); W.AddReal(u, -1.0, u)
+    UNTIL ABS(u.hi) <= Stable;
+    W.Multiply(e, s, q); Rest(q, qn, p)
+  END
+END PartsOfGamma;
+
+PROCEDURE IncompleteGamma*(a, x: W.Real; VAR p: W.Real; VAR pn: INTEGER; VAR q: W.Real; VAR qn: INTEGER);
+VAR s: W.Real; k: INTEGER; above: BOOLEAN;
+BEGIN
+  IF a.hi < Faint THEN      (* the upper part is a times E1(x), but for a (ln x)^2 of itself *)
+    Lift(a, s, k); PartsOfGamma(s, x, p, pn, q, qn); qn := qn - k; Rest(q, qn, p); pn := 0
+  ELSIF a.hi > Vast THEN
+    W.Set(1.0, 0.0, p); q := p; pn := 0; qn := 0;
+    IF IsHere(a, x, above) THEN pn := -1; qn := -1 ELSIF above THEN qn := Gone ELSE pn := Gone END
+  ELSE PartsOfGamma(a, x, p, pn, q, qn)
+  END
+END IncompleteGamma;
+
+(* x^a y^b / (a B(a, b)) = r * 2^n, for x + y = 1. *)
+(* For x + y = 1 the place on the scale of the gamma function that b x becomes for a Vast b:
+   -b ln(1 - x) = s * 2^n. *)
+PROCEDURE Stretch(b, x, y: W.Real; VAR s: W.Real; VAR n: INTEGER);
+VAR h: REAL; c: W.Real;
+BEGIN
+  IF x.hi < y.hi THEN W.Negate(x, s); W.Log1p(s, s) ELSE W.Log(y, s) END; W.Negate(s, s);
+  h := s.hi; UNPK(h, n); W.Scale(s, -n); c := b; W.Scale(c, -400); W.Multiply(s, c, s); n := n + 400
+END Stretch;
+
+(* The same as a REAL pair, at most 1e307, which is far beyond any a that it goes with. *)
+PROCEDURE Stretched(b, x, y: W.Real; VAR s: W.Real);
+VAR n, k: INTEGER; h: REAL;
+BEGIN Stretch(b, x, y, s, n); h := s.hi; UNPK(h, k); IF n + k > 1015 THEN W.Set(1.0E+307, 0.0, s) ELSE W.Scale(s, n) END END Stretched;
+
+(* For a, b > Broader the law is normal to 1e-20 of its tails: z = r * 2^n deviations from
+   the centre, and w = sqrt(b / (a (a + b))) * 2^50, the relative width. *)
+PROCEDURE Centre(a, b, x, y: W.Real; VAR r: W.Real; VAR n: INTEGER; VAR w: W.Real);
+VAR s, t, u, v: W.Real; k: INTEGER; h: REAL;
+BEGIN
+  u := a; v := b; W.Scale(u, -100); W.Scale(v, -100); W.Add(u, v, s); W.Divide(v, s, w); W.Divide(u, s, t);      (* the shares of b and a *)
+  W.Multiply(x, w, r); W.Multiply(y, t, t); W.Subtract(r, t, r);      (* x - a / (a + b) *)
+  W.Divide(u, s, t); W.Divide(r, t, r);      (* relative to the centre *)
+  W.Sqrt(w, w); W.Sqrt(u, t); W.Divide(w, t, w);
+  h := r.hi; n := 0; IF h # 0.0 THEN UNPK(h, n); W.Scale(r, -n) END;
+  W.Divide(r, w, r); n := n + 50;
+  h := r.hi; IF h # 0.0 THEN UNPK(h, k); W.Scale(r, -k); n := n + k END
+END Centre;
+
+PROCEDURE IsExtreme(a, b: W.Real): BOOLEAN;
+BEGIN RETURN (a.hi < Faint) OR (b.hi < Faint) OR (a.hi < Point) & (b.hi < Point) OR (a.hi > Vast) OR (b.hi > Vast) END IsExtreme;
+
+(* a / (a + b) = r * 2^n for small a and b. *)
+PROCEDURE Share*(a, b: W.Real; VAR r: W.Real; VAR n: INTEGER);
+VAR u, v, s: W.Real; k, m: INTEGER;
+BEGIN
+  IF a.hi <= b.hi THEN
+    Lift(a, u, k); Lift(b, v, m); W.Divide(u, v, r); n := m - k; s := r; W.Scale(s, Math.Max(-300, n)); W.AddReal(s, 1.0, s); W.Divide(r, s, r)
+  ELSE Share(b, a, u, k); Rest(u, k, r); n := 0
+  END
+END Share;
+
+PROCEDURE ExtremeFront(a, b, x, y: W.Real; VAR r: W.Real; VAR n: INTEGER);  (* LIMITS.md#parts-too-small-to-count *)
+VAR s, t: W.Real; k, m: INTEGER;
+BEGIN
+  IF (a.hi < Point) & (b.hi < Point) THEN Share(b, a, r, n)
+  ELSIF a.hi < Faint THEN      (* y^b *)
+    IF x.hi < y.hi THEN W.Negate(x, t); W.Log1p(t, t) ELSE W.Log(y, t) END;
+    IF b.hi > Vast THEN Stretched(b, x, y, t); W.Negate(t, t) ELSE W.Multiply(t, b, t) END; W.Exp(t, r, n)
+  ELSIF (b.hi > Vast) & (a.hi <= Broader) THEN Stretched(b, x, y, s); GammaFront(a, s, r, n)
+  ELSIF (b.hi < Faint) OR (a.hi > Vast) & (b.hi <= Broader) THEN      (* from the other end, times b / a *)
+    ExtremeFront(b, a, y, x, r, n); Lift(b, s, k); W.Multiply(r, s, r); n := n - k; Lift(a, s, k); W.Scale(r, 60); n := n - 60;
+    IF s.hi > Vast THEN W.Scale(s, -400); n := n - 400 END; W.Divide(r, s, r); n := n + k
+  ELSE
+    Centre(a, b, x, y, s, m, r); n := -50;
+    W.Set(2.0 * W.PiHi, 2.0 * W.PiLo, t); W.Sqrt(t, t); W.Divide(r, t, r);
+    IF m > 60 THEN n := Gone ELSE W.Scale(s, Math.Max(-300, m)); W.Multiply(s, s, s); W.Scale(s, -1); W.Negate(s, s); W.Exp(s, t, k); W.Multiply(r, t, r); n := n + k END
+  END
+END ExtremeFront;
+
+PROCEDURE BetaFront*(a, b, x, y: W.Real; VAR r: W.Real; VAR n: INTEGER);
+VAR u, v, s, t, p, q: W.Real; k: INTEGER;
+BEGIN
+  IF IsExtreme(a, b) THEN ExtremeFront(a, b, x, y, r, n)
+  ELSIF (a.hi >= 24.0) & (b.hi >= 24.0) THEN
+    W.Add(a, b, s);
+    (* u = (x - x0) / x0 at the centre x0 = a / (a + b), and v = (y - y0) / y0. *)
+    W.Multiply(x, b, p); W.Multiply(y, a, q); W.Subtract(p, q, p);
+    W.Divide(p, a, u); W.Divide(p, b, v); W.Negate(v, v);
+    W.Multiply(x, s, p); W.Divide(p, a, p); Sag(u, p, t); W.Multiply(t, a, t);
+    W.Multiply(y, s, p); W.Divide(p, b, p); Sag(v, p, q); W.Multiply(q, b, q);
+    W.Add(t, q, t);
+    Stirling(s, p); W.Add(t, p, t); Stirling(a, p); W.Subtract(t, p, t);
+    Stirling(b, p); W.Subtract(t, p, t);
+    W.Divide(b, a, p); W.Divide(p, s, p); W.Set(2.0 * W.PiHi, 2.0 * W.PiLo, q);
+    W.Divide(p, q, p); W.Sqrt(p, p); W.Exp(t, t, n); W.Multiply(t, p, r)
+  ELSE
+    IF x.hi < y.hi THEN W.Log(x, p); W.Negate(x, q); W.Log1p(q, q)
+    ELSE W.Negate(y, p); W.Log1p(p, p); W.Log(y, q)
+    END;
+    W.Multiply(p, a, p); W.Multiply(q, b, q); W.Add(p, q, t);
+    IF a.hi <= b.hi THEN
+      (* Gamma(a + b) / (Gamma(b) Gamma(1 + a)) *)
+      LogRise(b, a, p); W.Add(t, p, t); W.AddReal(a, 1.0, p); Gamma(p, p, k);
+      W.Exp(t, t, n); W.Divide(t, p, r)
+    ELSE
+      LogRise(a, b, p); W.Add(t, p, t); W.AddReal(b, 1.0, p); Gamma(p, p, k);
+      W.Exp(t, t, n); W.Divide(t, p, t); W.Multiply(t, b, t); W.Divide(t, a, r)
+    END;
+    n := n - k
+  END
+END BetaFront;
+
+(* IncompleteBeta for x at most a little above the centre a / (a + b). *)
+PROCEDURE LowerBeta(a, b, x, y: W.Real; VAR p: W.Real; VAR pn: INTEGER;
+                    VAR q: W.Real; VAR qn: INTEGER);
+VAR r, s, t, u, v, w, c, d, e, f, g, one: W.Real; i: INTEGER;
+
+BEGIN
+  W.Set(1.0, 0.0, one); pn := 0; qn := 0;
+  W.Add(a, b, s);
+  IF (a.hi >= Broad) & (b.hi >= Broad) & (x.hi * s.hi < 0.0625 * a.hi) THEN
+    p := one; pn := Gone; q := one     (* by the same bound as for the gamma function *)
+  ELSIF (a.hi >= Broad) & (b.hi >= Broad) THEN
+    W.Divide(b, a, f); W.Divide(f, s, f); W.Sqrt(f, f);
+    W.Divide(a, b, g); W.Divide(g, s, g); W.Sqrt(g, g);
+    W.Multiply(x, b, t); W.Multiply(y, a, u); W.Subtract(t, u, t);
+    W.Divide(t, a, t); W.Divide(t, f, t);
+    Stirling(s, d); Stirling(a, u); W.Subtract(d, u, d); Stirling(b, u); W.Subtract(d, u, d);
+    W.Exp(d, d, i);
+    IF t.hi < 0.0 THEN Tail(a, b, f, g, t, p, pn); W.Multiply(p, d, p); pn := pn + i; Rest(p, pn, q)
+    ELSE Tail(a, b, f, g, t, q, qn); W.Multiply(q, d, q); qn := qn + i; Rest(q, qn, p)
+    END
+  ELSIF a.hi <= 1.0 THEN
+    (* With s the sum of (1 - b)...(i - b) x^i / (i! (a + i)) from i = 1, and
+       e = x^a Gamma(a + b) / (Gamma(b) Gamma(1 + a)), the lower part is e (1 + a s). *)
+    W.Set(0.0, 0.0, s); t := one; i := 0;
+    REPEAT
+      INC(i); W.Negate(b, u); W.AddReal(u, FLT(i), u); W.Multiply(t, u, t);
+      W.Multiply(t, x, t); W.DivideReal(t, FLT(i), t);
+      W.AddReal(a, FLT(i), u); W.Divide(t, u, u); W.Add(s, u, s)
+    UNTIL (ABS(u.hi) <= Done * ABS(s.hi)) & (FLT(i) > b.hi * x.hi);
+    W.Multiply(s, a, s);
+    IF x.hi < y.hi THEN W.Log(x, t) ELSE W.Negate(y, t); W.Log1p(t, t) END;
+    W.Multiply(t, a, t); LogRise(b, a, u); W.Add(t, u, t);
+    LogGamma1(a, u);
+    W.Subtract(t, u, t);
+    W.Expm1(t, c); W.Exp(t, e, pn);
+    d := e; W.Scale(d, pn); W.Multiply(d, s, d); W.Add(c, d, c); W.Negate(c, q);
+    W.AddReal(s, 1.0, s); W.Multiply(e, s, p)
+  ELSE
+    BetaFront(a, b, x, y, e, pn);
+    (* The continued fraction of Didonato and Morris (1992), by Lentz. It takes the
+       distance from the centre as a y - b x, so y may be tiny. With d = a + 2i - 1,
+       u = (b - i) x / d and v = (a + b + i - 1) x / d the numerators are
+         i (a + i - 1) u v
+       and the denominators
+         i + i u + (a + i) (a y - b x + 1 + i (1 + y)) / (d + 2). *)
+    W.Multiply(a, y, f); W.Multiply(b, x, t); W.Subtract(f, t, f); W.AddReal(f, 1.0, f);
+    W.AddReal(y, 1.0, g);
+    W.AddReal(a, 1.0, u); W.Divide(a, u, c); W.Multiply(c, f, c);
+    r := c; W.Set(0.0, 0.0, d); i := 0;
+    REPEAT
+      INC(i); W.AddReal(a, FLT(2 * i - 1), w);
+      W.AddReal(b, -FLT(i), u); W.Multiply(u, x, u); W.Divide(u, w, u);
+      W.AddReal(s, FLT(i - 1), v); W.Multiply(v, x, v); W.Divide(v, w, v);
+      W.Multiply(u, v, v); W.MultiplyReal(v, FLT(i), v);
+      W.AddReal(a, FLT(i - 1), t); W.Multiply(v, t, v);
+      W.AddReal(u, 1.0, u); W.MultiplyReal(u, FLT(i), u);
+      W.MultiplyReal(g, FLT(i), t); W.Add(f, t, t); W.AddReal(w, 2.0, w); W.Divide(t, w, t);
+      W.AddReal(a, FLT(i), w); W.Multiply(t, w, t); W.Add(u, t, u);
+      W.Multiply(d, v, d); W.Add(d, u, d); W.Divide(one, d, d);
+      W.Divide(v, c, c); W.Add(c, u, c);
+      W.Multiply(c, d, u); W.Multiply(r, u, r); W.AddReal(u, -1.0, u)
+    UNTIL ABS(u.hi) <= Stable;
+    W.Multiply(e, a, e); W.Divide(e, r, p); Rest(p, pn, q)
+  END
+END LowerBeta;
+
+(* The lower part p * 2^pn and the upper part q * 2^qn of the beta function for
+   a, b > 0 and x, y > 0 with x + y = 1. The two add up to 1. *)
+PROCEDURE IncompleteBeta*(a, b, x, y: W.Real; VAR p: W.Real; VAR pn: INTEGER;
+                          VAR q: W.Real; VAR qn: INTEGER);
+VAR above: BOOLEAN; s, t, half: W.Real; k: INTEGER;
+BEGIN
+  IF IsExtreme(a, b) THEN
+    IF (a.hi < Point) & (b.hi < Point) THEN Share(b, a, p, pn); Share(a, b, q, qn)      (* but for 1000 a, 1000 b of itself *)
+    ELSIF a.hi < Faint THEN Lift(a, s, k); IncompleteBeta(s, b, x, y, p, pn, q, qn); qn := qn - k; Rest(q, qn, p); pn := 0
+    ELSIF (b.hi > Vast) & (a.hi <= Broader) THEN Stretched(b, x, y, s); IncompleteGamma(a, s, p, pn, q, qn)      (* but for a^2 / b *)
+    ELSIF (b.hi < Faint) OR (a.hi > Vast) & (b.hi <= Broader) THEN IncompleteBeta(b, a, y, x, q, qn, p, pn)
+    ELSE
+      Centre(a, b, x, y, s, k, t); above := s.hi > 0.0; W.Set(1.0, 0.0, p); q := p; pn := -1; qn := -1; W.Set(0.5, 0.0, half);
+      IF k > 60 THEN IF above THEN pn := 0; qn := Gone ELSE pn := Gone; qn := 0 END  (* LIMITS.md#parts-too-small-to-count *)
+      ELSIF (k > -300) & (s.hi # 0.0) THEN  (* LIMITS.md#parts-too-small-to-count *)
+        W.Scale(s, k); W.Multiply(s, s, s); W.Scale(s, -1); PartsOfGamma(half, s, t, k, q, qn); qn := qn - 1; Rest(q, qn, p); pn := 0;
+        IF ~above THEN t := p; p := q; q := t; pn := qn; qn := 0 END
+      END
+    END
+  ELSE
+  (* Whether x > (a + 1) / (a + b + 2), told by the smaller of x and y. *)
+  IF x.hi < y.hi THEN above := x.hi * (a.hi + b.hi + 2.0) > a.hi + 1.0  (* LIMITS.md#changes-of-formula *)
+  ELSE above := y.hi * (a.hi + b.hi + 2.0) < b.hi + 1.0  (* LIMITS.md#changes-of-formula *)
+  END;
+  IF above THEN LowerBeta(b, a, y, x, q, qn, p, pn)
+  ELSE LowerBeta(a, b, x, y, p, pn, q, qn)
+  END
+  END
+END IncompleteBeta;
+
+(* ---- Inverses ---- *)
+
+(* Both inverses solve for t = ln x or t = ln(x / (1 - x)). On that scale each
+   density is log-concave, and so are its two parts. Newton's method on the
+   logarithm of a part then runs monotonically to the solution, from the
+   second step on, wherever it starts. That can take any number of steps, so the
+   solution is also kept between two bounds, and every tenth poor step halves
+   their distance instead. The bounds start less than 700 apart, so there are at
+   most about 1100 steps. Most searches take fewer than 10, and the longest seen took 148. *)
+(* ln p + ln c, over a: the place where the leading term c^-1 exp(a t) equals p. *)
+PROCEDURE Leading(p, a, c: W.Real; VAR t: W.Real);
+BEGIN W.Log(p, t); W.Add(t, c, t); W.Divide(t, a, t) END Leading;
+
+PROCEDURE Less(a, b: W.Real): BOOLEAN;
+RETURN (a.hi < b.hi) OR (a.hi = b.hi) & (a.lo < b.lo)
+END Less;
+
+PROCEDURE Middle(f: Search; VAR t: W.Real);
+BEGIN W.Subtract(f.high, f.low, t); W.Scale(t, -1); W.Add(f.low, t, t) END Middle;
+
+(* Begin at t, if that is between the bounds. *)
+PROCEDURE Begin(VAR f: Search; low, high, part: W.Real; falling: BOOLEAN; size: REAL; VAR t: W.Real);
+BEGIN
+  f.low := low; f.high := high; W.Log(part, f.goal); f.falling := falling; f.done := FALSE; f.slow := 0;
+  f.stiff := 40.0 + Math.Sqrt(size) * 40.0;
+  IF ~Less(low, t) OR ~Less(t, high) THEN Middle(f, t) END
+END Begin;
+
+(* One step from t. There the part is part * 2^n and its derivative front * 2^m. *)
+PROCEDURE Next(VAR f: Search; part: W.Real; n: INTEGER; front: W.Real; m: INTEGER; VAR t: W.Real);
+VAR g, s, old: W.Real; width, step, far: REAL; above: BOOLEAN;
+BEGIN
+  old := t; above := f.falling;
+  IF part.hi > 0.0 THEN
+    W.LogScaled(part, n, g); W.Subtract(g, f.goal, g); far := ABS(g.hi); above := (g.hi > 0.0) # f.falling;
+    IF front.hi > 0.0 THEN
+      W.Divide(part, front, s); W.Multiply(g, s, g); W.Scale(g, Math.Max(-900, Math.Min(900, n - m)));
+      IF ~f.falling THEN W.Negate(g, g) END;
+      W.Add(t, g, t); step := ABS(g.hi);
+      (* So small that the next one would change nothing. Very far out steps are small too. *)
+      f.done := (far < 0.5) & ((step * step * f.stiff < 1.0E-22) OR (step <= 1.0E-28 * (1.0 + ABS(t.hi))))  (* LIMITS.md#parts-too-small-to-count *)
+    END
+  END;
+  IF ~f.done THEN
+    W.Subtract(f.high, f.low, s); width := s.hi; IF above THEN f.high := old ELSE f.low := old END;
+    W.Subtract(f.high, f.low, s); IF 2.0 * s.hi > width THEN INC(f.slow) ELSE f.slow := 0 END;
+    IF ~Less(f.low, t) OR ~Less(t, f.high) OR (f.slow = 10) THEN Middle(f, t); f.slow := 0 END;
+    f.done := s.hi <= 1.0E-29 * (1.0 + ABS(t.hi))  (* LIMITS.md#parts-too-small-to-count *)
+  END
+END Next;
+
+(* The same as InverseGamma below, from the start t if known, else from a rough one. *)
+PROCEDURE SearchGamma(a, p, q: W.Real; known: BOOLEAN; VAR t: W.Real);
+VAR c, x, r, s, d, low, high, middle, start: W.Real; n, m, k, e: INTEGER; z, edge: REAL; f: Search;
+BEGIN
+  start := t; LogGamma1(a, c); Leading(p, a, c, t);
+  (* P <= x^a / Gamma(a + 1), and the two agree where x is tiny. *)
+  IF t.hi >= -80.0 THEN  (* LIMITS.md#parts-too-small-to-count *)
+    low := t; W.Log(a, middle); W.Log(q, s); z := -s.hi;
+    (* Q(a, a + 2 sqrt(a z) + 2 z) < exp(-z) *)
+    edge := Math.Log(a.hi + 2.0 * Math.Sqrt(a.hi * z) + 2.0 * z + 1.0);
+    W.Set(edge + 1.0, 0.0, high);      (* far more room than the rounding of edge needs for a < Far *)
+    IF p.hi <= q.hi THEN
+      W.Log(p, s); W.AddReal(middle, -Math.Sqrt(ABS(2.0 * (s.hi + 0.69))) / Math.Sqrt(a.hi), t);
+      IF ~Less(low, t) THEN t := low; low.hi := low.hi - 1.0E-10 * (1.0 + ABS(low.hi)) END;
+      IF known THEN t := start END;
+      Begin(f, low, high, p, FALSE, a.hi, t)
+    ELSE
+      IF a.hi > 1.0 THEN W.AddReal(middle, N.Log1p((Math.Sqrt(2.0 * a.hi * z) + z) / a.hi), t) ELSE W.Set(edge, 0.0, t) END;
+      IF known THEN t := start END;
+      Begin(f, low, high, q, TRUE, a.hi, t)
+    END;
+    REPEAT
+      W.Exp(t, x, e); W.Scale(x, e); IncompleteGamma(a, x, r, n, s, m); GammaFront(a, x, d, k); W.Multiply(d, a, d);
+      IF f.falling THEN Next(f, s, m, d, k, t) ELSE Next(f, r, n, d, k, t) END
+    UNTIL f.done
+  END
+END SearchGamma;
+
+(* The place z * 2^n on the unit bell with the lower tail p and the upper tail q, both
+   above 0. *)
+PROCEDURE InverseBell*(p, q: W.Real; VAR z: W.Real; VAR n: INTEGER);
+VAR half, t, tail, body: W.Real; low: BOOLEAN;
+BEGIN
+  low := p.hi < q.hi; IF low THEN tail := p; body := q ELSE tail := q; body := p END;
+  W.Subtract(body, tail, body); n := 0; W.Set(0.0, 0.0, z);
+  IF body.hi > 0.0 THEN
+    W.Scale(tail, 1); W.Set(0.5, 0.0, half); SearchGamma(half, body, tail, FALSE, t);      (* ln(z^2 / 2) *)
+    W.Set(W.Ln2Hi, W.Ln2Lo, half); W.Add(t, half, t); W.Scale(t, -1);
+    W.Exp(t, z, n); IF low THEN W.Negate(z, z) END
+  END
+END InverseBell;
+
+(* ln x for the gamma function by the expansion of Cornish and Fisher, for z as above and
+   |z| < 42:
+     x / a = 1 + e z + e^2 (z^2 - 1) / 3 + e^3 (z^3 - 7 z) / 36
+             - e^4 (3 z^4 + 7 z^2 - 16) / 810 + e^5 (9 z^5 + 256 z^3 - 433 z) / 38880,  e = 1 / sqrt(a).
+   For a >= Far the first four terms are right to 1e-30. Proof: put g(z) for a times them, and
+   compare the derivative of the lower part P(a, g(z)) with the bell. The logarithm of their
+   ratio has no terms in e^0, e and e^2, and the rest is below 6e5 e^3 < 1e-21 for |z| <= 42.
+   So P(a, g(z)) is the tail at z but for 1e-21 of itself and for what lies beyond 42, which
+   is below exp(-880), far less than any REAL. A change of the tail by 1e-21 of itself moves z
+   by less than 2e-21, and x / a by less than 2e-30. The first
+   term left out, with e^4, is 7.7e-33 at most: z = 38 is the largest for a REAL, and a = Far. *)
+PROCEDURE Unfold(a, z: W.Real; VAR t: W.Real);
+VAR e, s, u, v: W.Real; y: REAL;
+BEGIN
+  W.Set(1.0, 0.0, e); W.Sqrt(a, s); W.Divide(e, s, e); W.Multiply(z, z, v); y := z.hi;
+  W.MultiplyReal(e, (9.0 * y * y * y * y * y + 256.0 * y * y * y - 433.0 * y) / 38880.0, s);
+  W.AddReal(s, -(3.0 * y * y * y * y + 7.0 * y * y - 16.0) / 810.0, s); W.Multiply(s, e, s);
+  W.AddReal(v, -7.0, u); W.Multiply(u, z, u); W.DivideReal(u, 36.0, u); W.Add(s, u, s); W.Multiply(s, e, s);
+  W.AddReal(v, -1.0, u); W.DivideReal(u, 3.0, u); W.Add(s, u, s); W.Multiply(s, e, s);
+  W.Add(s, z, s); W.Multiply(s, e, s); W.Log1p(s, s); W.Log(a, t); W.Add(t, s, t)
+END Unfold;
+
+(* t = ln x where the lower part of the gamma function is p and the upper q, for
+   p + q = 1 and both above 0. *)
+PROCEDURE InverseGamma*(a, p, q: W.Real; VAR t: W.Real);
+VAR s, u, z: W.Real; n: INTEGER;
+BEGIN
+  IF a.hi < Faint THEN      (* the upper part is a E1(x): the same x for both times 2^k *)
+    Lift(a, z, n); W.LogScaled(z, -n, t); W.Log(q, s); W.Subtract(s, t, s);
+    IF s.hi > 14.0 THEN W.Set(-1.0E+6, 0.0, t)      (* E1(x) > 1e6, so x is far below the REALs. LIMITS.md#parts-too-small-to-count *)
+    ELSE u := q; W.Scale(u, n); W.Negate(u, s); W.AddReal(s, 1.0, s); SearchGamma(z, s, u, FALSE, t)
+    END
+  ELSE
+    IF a.hi >= Broad THEN InverseBell(p, q, z, n); W.Scale(z, Math.Max(-300, n)); Unfold(a, z, t) END;
+    IF a.hi < Far THEN SearchGamma(a, p, q, a.hi >= Broad, t) END
+  END
+END InverseGamma;
+
+(* x = exp(t) / (1 + exp(t)) as r * 2^n, and y = 1 - x as s * 2^m. *)
+PROCEDURE Unlogit*(t: W.Real; VAR r: W.Real; VAR n: INTEGER; VAR s: W.Real; VAR m: INTEGER);
+VAR e, d, u: W.Real; k: INTEGER;
+BEGIN
+  IF t.hi > 0.0 THEN W.Negate(t, u); Unlogit(u, s, m, r, n)
+  ELSE
+    W.Exp(t, e, k); W.Set(1.0, 0.0, u);
+    IF k < -300 THEN d := u ELSE d := e; W.Scale(d, k); W.AddReal(d, 1.0, d) END;
+    W.Divide(e, d, r); n := k; W.Divide(u, d, s); m := 0
+  END
+END Unlogit;
+
+PROCEDURE SearchBeta(a, b, p, q: W.Real; VAR t: W.Real);
+VAR c, d, x, y, r, s, low, high: W.Real; n, m, k: INTEGER; edge, z, h, u, v: REAL; f: Search;
+BEGIN
+  (* P <= exp(a t) / (a B) and Q <= exp(-b t) / (b B) for all t, so these are bounds. *)
+  edge := 80.0 + Math.Log(1.0 + a.hi + b.hi);
+  LogGamma1(a, c); LogRise(b, a, d); W.Subtract(c, d, d); Leading(p, a, d, low);
+  LogGamma1(b, c); LogRise(a, b, d); W.Subtract(c, d, d); Leading(q, b, d, high); W.Negate(high, high);
+  W.Divide(a, b, d); W.Log(d, d);
+  IF low.hi < -edge THEN t := low            (* P is x^a / (a B) there *)
+  ELSIF high.hi > edge THEN t := high
+  ELSIF p.hi > q.hi THEN SearchBeta(b, a, q, p, t); W.Negate(t, t)
+  ELSE
+    W.Log(p, s); W.AddReal(d, -Math.Sqrt(ABS(2.0 * (s.hi + 0.69))) * Math.Sqrt(1.0 / a.hi + 1.0 / b.hi), t);
+    IF (a.hi >= Broad) & (b.hi >= Broad) THEN      (* closer, see Abramowitz and Stegun 26.5.22 *)
+      InverseBell(p, q, x, n); W.Scale(x, Math.Max(-300, n)); z := x.hi; u := 1.0 / (2.0 * a.hi - 1.0); v := 1.0 / (2.0 * b.hi - 1.0); h := 2.0 / (u + v); edge := (z * z - 3.0) / 6.0;
+      W.AddReal(d, 2.0 * (z * Math.Sqrt(h + edge) / h + (v - u) * (edge + 5.0 / 6.0 - 2.0 / (3.0 * h))), t)
+    END;
+    IF ~Less(low, t) THEN t := low; low.hi := low.hi - 1.0E-10 * (1.0 + ABS(low.hi)) END;
+    Begin(f, low, high, p, FALSE, a.hi + b.hi, t);
+    REPEAT
+      Unlogit(t, x, n, y, m); W.Scale(x, n); W.Scale(y, m);
+      IncompleteBeta(a, b, x, y, r, n, s, m); BetaFront(a, b, x, y, d, k); W.Multiply(d, a, d);
+      Next(f, r, n, d, k, t)
+    UNTIL f.done
+  END
+END SearchBeta;
+
+(* t = ln(x / (1 - x)) where the lower part of the beta function is p and the upper
+   q, for p + q = 1 and both above 0. Beyond +-1e6 the size of t means nothing. *)
+PROCEDURE InverseBeta*(a, b, p, q: W.Real; VAR t: W.Real);
+VAR r, s, u, v: W.Real; n, k: INTEGER;
+BEGIN
+  IF (a.hi < Point) & (b.hi < Point) THEN
+    (* The lower part is (1 + a t) b / (a + b) while a t is small, so t = p / b - q / a. *)
+    Lift(a, u, k); Lift(b, v, n); W.Multiply(p, u, r); W.Multiply(q, v, s);      (* p a - q b, over a b *)
+    IF k > n THEN W.Scale(r, Math.Max(-900, n - k)); k := n ELSE W.Scale(s, Math.Max(-900, k - n)); n := k END;
+    W.Subtract(r, s, r);
+    IF r.hi = 0.0 THEN W.Set(0.0, 0.0, t) ELSE W.Set(1.0E+7, 0.0, t); IF r.hi < 0.0 THEN W.Negate(t, t) END END
+  ELSIF a.hi < Faint THEN      (* the upper part is a times a function of x *)
+    Lift(a, u, k); W.LogScaled(u, -k, s); W.Log(q, t); W.Subtract(t, s, t);
+    IF t.hi > 160.0 THEN W.Set(-1.0E+7, 0.0, t)      (* the function is below 1000 + 1 / b where x is a REAL *)
+    ELSE v := q; W.Scale(v, k); W.Negate(v, s); W.AddReal(s, 1.0, s); InverseBeta(u, b, s, v, t)
+    END
+  ELSIF (b.hi > Vast) & (a.hi <= Broader) THEN InverseGamma(a, p, q, t); W.Log(b, s); W.Subtract(t, s, t)
+  ELSIF (b.hi < Faint) OR (a.hi > Vast) & (b.hi <= Broader) THEN InverseBeta(b, a, q, p, t); W.Negate(t, t)
+  ELSIF (a.hi >= Narrow) & (b.hi >= Narrow) THEN      (* normal, but for 1 / a and 1 / b *)
+    InverseBell(p, q, s, n); W.Scale(s, Math.Max(-300, n)); u := a; v := b; W.Scale(u, -100); W.Scale(v, -100);
+    W.Set(1.0, 0.0, r); W.Divide(r, u, u); W.Set(1.0, 0.0, r); W.Divide(r, v, v); W.Add(u, v, u); W.Sqrt(u, u); W.Multiply(s, u, s); W.Scale(s, -50);
+    W.Log(a, t); W.Log(b, r); W.Subtract(t, r, t); W.Add(t, s, t)
+  ELSE SearchBeta(a, b, p, q, t)
+  END
+END InverseBeta;
+
+BEGIN
+  (* BEGIN tables *)
+  W.Set(0.0, 0.0, zeta[0]);
+  W.Set(0.42278433509846713, 4.942915152430645E-18, zeta[1]);
+  W.Set(0.3224670334241132, 1.520336175199238E-17, zeta[2]);
+  W.Set(0.0673523010531981, -6.87667631175899E-18, zeta[3]);
+  W.Set(0.020580808427784546, 1.4629392512775695E-18, zeta[4]);
+  W.Set(0.007385551028673986, -4.1051370891788617E-19, zeta[5]);
+  W.Set(0.0028905103307415234, -7.357950161901912E-20, zeta[6]);
+  W.Set(0.001192753911703261, -4.1747852352514E-20, zeta[7]);
+  W.Set(0.0005096695247430425, -2.780354175057013E-20, zeta[8]);
+  W.Set(0.00022315475845357939, -6.032078299350848E-21, zeta[9]);
+  W.Set(9.945751278180853E-05, 2.734261130690314E-21, zeta[10]);
+  W.Set(4.492623673813314E-05, -3.4577848248512954E-22, zeta[11]);
+  W.Set(2.050721277567069E-05, 4.864174577619616E-22, zeta[12]);
+  W.Set(9.439488275268397E-06, -8.111985879973243E-22, zeta[13]);
+  W.Set(4.374866789907488E-06, -3.7021851137962053E-22, zeta[14]);
+  W.Set(2.039215753801366E-06, 4.70891370095011E-23, zeta[15]);
+  W.Set(9.55141213040742E-07, 4.798512617588967E-23, zeta[16]);
+  W.Set(4.492469198764566E-07, -1.4219340578032317E-23, zeta[17]);
+  W.Set(2.1207184805554665E-07, 1.2243193613787666E-23, zeta[18]);
+  W.Set(1.0043224823968099E-07, 5.246728062732248E-24, zeta[19]);
+  W.Set(4.7698101693639804E-08, 1.6747349659198183E-24, zeta[20]);
+  W.Set(2.2711094608943164E-08, 1.406065812811299E-24, zeta[21]);
+  W.Set(1.0838659214896955E-08, -5.018242148804151E-25, zeta[22]);
+  W.Set(5.183475041970047E-09, 1.0891302535635231E-26, zeta[23]);
+  W.Set(2.4836745438024785E-09, -1.5805048837932932E-25, zeta[24]);
+  W.Set(1.1921401405860912E-09, 5.269861418993634E-26, zeta[25]);
+  W.Set(5.731367241678862E-10, -2.3810866578223724E-26, zeta[26]);
+  W.Set(2.7595228851242334E-10, -2.107257883073299E-26, zeta[27]);
+  W.Set(1.330476437424449E-10, 6.614614775208236E-27, zeta[28]);
+  W.Set(6.4229645638381E-11, 4.232176684861536E-27, zeta[29]);
+  W.Set(3.1044247747322276E-11, -2.8715350933450543E-27, zeta[30]);
+  W.Set(1.5021384080754142E-11, 5.063470614908766E-28, zeta[31]);
+  W.Set(7.275974480239079E-12, 4.879514445370743E-28, zeta[32]);
+  W.Set(3.527742476575915E-12, 1.8425514965961343E-29, zeta[33]);
+  W.Set(1.711991790559618E-12, -6.994387860952799E-29, zeta[34]);
+  W.Set(8.315385841420285E-13, -1.5951572809733943E-29, zeta[35]);
+  W.Set(4.04220052528944E-13, -1.2672480151835454E-29, zeta[36]);
+  W.Set(1.9664756310966165E-13, -4.0719036606056276E-30, zeta[37]);
+  W.Set(9.573630387838556E-14, 1.9773509309959252E-30, zeta[38]);
+  W.Set(4.6640760264283744E-14, -2.186282283713084E-30, zeta[39]);
+  W.Set(2.2737369600659724E-14, -9.672147869269828E-31, zeta[40]);
+  W.Set(1.1091399470834522E-14, -1.5933072002908932E-31, zeta[41]);
+  W.Set(5.413659156725363E-15, -1.5927035621801034E-31, zeta[42]);
+  W.Set(2.643880017860995E-15, 1.4241594083885883E-31, zeta[43]);
+  W.Set(1.2918959062789966E-15, 7.958358891271392E-32, zeta[44]);
+  W.Set(6.315935504198448E-16, 4.148627969335702E-32, zeta[45]);
+  W.Set(3.089316266963393E-16, -2.3015827891156758E-32, zeta[46]);
+  W.Set(1.5117930628108198E-16, -9.801548779944268E-33, zeta[47]);
+  W.Set(7.40148685695232E-17, 2.7887551301987538E-33, zeta[48]);
+  W.Set(3.625218048120654E-17, -8.9292739029864E-34, zeta[49]);
+  W.Set(1.7763568421861633E-17, -1.4422619123578226E-33, zeta[50]);
+  W.Set(8.70763157479179E-18, 3.644715586331977E-34, zeta[51]);
+  W.Set(4.270088559227004E-18, 3.0259314536119503E-35, zeta[52]);
+  W.Set(2.0947604247944643E-18, 1.0921968389106116E-34, zeta[53]);
+  W.Set(1.0279842823787928E-18, 2.6221378142312554E-35, zeta[54]);
+  W.Set(5.046468294792953E-19, -2.8769870355097727E-35, zeta[55]);
+  W.Set(0.08333333333333333, 4.625929269271485E-18, stirling[0]);
+  W.Set(-0.002777777777777778, 1.0601087908747154E-19, stirling[1]);
+  W.Set(0.0007936507936507937, 6.883823317368282E-22, stirling[2]);
+  W.Set(-0.0005952380952380953, 5.36938218754726E-20, stirling[3]);
+  W.Set(0.0008417508417508417, 3.6870174889237694E-20, stirling[4]);
+  W.Set(-0.0019175269175269176, 1.0675702776872475E-19, stirling[5]);
+  W.Set(0.00641025641025641, 2.2240044563805217E-19, stirling[6]);
+  W.Set(-0.029550653594771242, 4.861760957508855E-19, stirling[7]);
+  W.Set(0.17964437236883057, -6.401600482710946E-19, stirling[8]);
+  W.Set(-1.3924322169059011, 1.5837056989230303E-17, stirling[9]);
+  W.Set(13.402864044168393, -6.154114101993966E-16, stirling[10]);
+  W.Set(-156.84828462600203, 9.391823141715389E-15, stirling[11]);
+  W.Set(2193.1033333333335, -1.3339255626002948E-13, stirling[12]);
+  W.Set(-36108.77125372499, 5.897583353514365E-13, stirling[13]);
+  W.Set(691472.268851313, 2.5585296305158E-11, stirling[14]);
+  W.Set(-15238221.539407415, -8.76774522490625E-10, stirling[15]);
+  W.Set(382900751.39141417, -2.4082684757733585E-08, stirling[16]);
+  W.Set(0.16666666666666666, 9.25185853854297E-18, bernoulli[0]);
+  W.Set(-0.03333333333333333, -4.625929269271486E-19, bernoulli[1]);
+  W.Set(0.023809523809523808, 1.32169407693471E-18, bernoulli[2]);
+  W.Set(-0.03333333333333333, -4.625929269271486E-19, bernoulli[3]);
+  W.Set(0.07575757575757576, -2.10269512239613E-18, bernoulli[4]);
+  W.Set(-0.2531135531135531, -1.1061562736192037E-17, bernoulli[5]);
+  W.Set(1.1666666666666667, -7.401486830834377E-17, bernoulli[6]);
+  W.Set(-7.092156862745098, -3.274069468698501E-16, bernoulli[7]);
+  W.Set(54.971177944862156, -1.9588897477095493E-16, bernoulli[8]);
+  W.Set(-529.1242424242424, 6.890111377067638E-16, bernoulli[9]);
+  W.Set(6192.123188405797, 9.226757844073186E-14, bernoulli[10]);
+  W.Set(-86580.25311355312, 3.5926706461242705E-12, bernoulli[11]);
+  W.Set(1425517.1666666667, -7.761021455128987E-11, bernoulli[12]);
+  W.Set(-27298231.067816094, 1.610010519795034E-09, bernoulli[13]);
+  W.Set(601580873.9006424, -2.6635227381825164E-08, bernoulli[14]);
+  W.Set(-15116315767.092157, 5.011465035232843E-07, bernoulli[15]);
+  W.Set(429614643061.1667, -2.0345052083333332E-05, bernoulli[16]);
+  W.Set(0.9676722454476212, -3.387874303038943E-17, psi[0]);
+  W.Set(-0.4427631689835921, -2.4685968258808798E-17, psi[1]);
+  W.Set(0.258499760955651, -1.50046082237735E-17, psi[2]);
+  W.Set(-0.16394270544240652, -5.2948981225636345E-18, psi[3]);
+  W.Set(0.10782405069126237, -5.647016933496416E-18, psi[4]);
+  W.Set(-0.07219956125645471, 3.0827459843108324E-18, psi[5]);
+  W.Set(0.04880428816414311, -2.82635913171961E-18, psi[6]);
+  W.Set(-0.03316112647484736, 2.6301239066061398E-18, psi[7]);
+  W.Set(0.022597648232218104, 8.453631579784668E-19, psi[8]);
+  W.Set(-0.01542476590494896, 3.829693633952811E-19, psi[9]);
+  W.Set(0.010538791616612175, 3.958838580981545E-19, psi[10]);
+  W.Set(-0.007204534386356869, 4.1723725613433093E-19, psi[11]);
+  W.Set(0.004926781395729853, 1.773599192985584E-19, psi[12]);
+  W.Set(-0.003369801655439328, 1.2291719110197274E-19, psi[13]);
+  W.Set(0.002305126326734928, -1.285676920285588E-19, psi[14]);
+  W.Set(-0.0015769367714301972, -5.747220641492262E-20, psi[15]);
+  W.Set(0.0010788252019162967, -8.904606463074194E-20, psi[16]);
+  W.Set(-0.0007380709389960052, 2.049210765272406E-20, psi[17]);
+  W.Set(0.000504953265834602, 4.859935299227974E-20, psi[18]);
+  W.Set(-0.0003454680251063077, -7.978722251087957E-21, psi[19]);
+  W.Set(0.00023635601564027053, -2.4968148294691513E-21, psi[20]);
+  W.Set(-0.00016170622091974803, -4.0288282204474754E-21, psi[21]);
+  W.Set(0.0001106337276874741, 5.830590222631232E-21, psi[22]);
+  W.Set(-7.569179582195066E-05, 1.5287883734721303E-21, psi[23]);
+  W.Set(5.178575795222081E-05, -6.435246407384318E-22, psi[24]);
+  W.Set(-3.5430070947659604E-05, -2.7170939673400757E-21, psi[25]);
+  W.Set(2.424006611860132E-05, -7.022365521705812E-22, psi[26]);
+  W.Set(-1.6584242271854135E-05, 1.1945502903533363E-21, psi[27]);
+  W.Set(1.134638458466385E-05, 1.2939627549434778E-22, psi[28]);
+  W.Set(-7.762817668462094E-06, -9.138981753765681E-23, psi[29]);
+  W.Set(0.9931285991850949, 4.0125692717995897E-17, node[0]);
+  W.Set(0.9639719272779138, -1.8016704796146567E-17, node[1]);
+  W.Set(0.912234428251326, -4.0267600310095046E-17, node[2]);
+  W.Set(0.8391169718222188, 4.1065867315850824E-17, node[3]);
+  W.Set(0.7463319064601508, -3.109202074074545E-18, node[4]);
+  W.Set(0.636053680726515, 4.73785846574601E-19, node[5]);
+  W.Set(0.5108670019508271, -2.84952683625147E-17, node[6]);
+  W.Set(0.37370608871541955, 1.191005070671823E-17, node[7]);
+  W.Set(0.22778585114164507, 9.884156488012629E-18, node[8]);
+  W.Set(0.07652652113349734, -4.557072655796525E-18, node[9]);
+  W.Set(0.017614007139152118, 4.3067520806280603E-19, weight[0]);
+  W.Set(0.04060142980038694, 2.6688577065676327E-18, weight[1]);
+  W.Set(0.06267204833410907, -4.2658003813625565E-18, weight[2]);
+  W.Set(0.08327674157670475, -6.018929287851294E-18, weight[3]);
+  W.Set(0.10193011981724044, -6.5341878677436505E-18, weight[4]);
+  W.Set(0.11819453196151841, 5.301374412410806E-18, weight[5]);
+  W.Set(0.13168863844917664, -1.0181179424087636E-17, weight[6]);
+  W.Set(0.14209610931838204, 1.0153688127497397E-17, weight[7]);
+  W.Set(0.14917298647260374, 5.450889017016148E-18, weight[8]);
+  W.Set(0.15275338713072584, 1.340295334535119E-17, weight[9]);
+  (* END tables *)
+END Numbers.Internal.Kernel.

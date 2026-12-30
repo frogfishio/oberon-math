@@ -1,0 +1,635 @@
+(** Where a function is least: of one variable between two ends, or of several
+   variables near a start, with or without slopes and with simple bounds.
+
+   Every answer is a local one. The function is seen only at the points where it
+   is asked, and may be lower elsewhere. The answer says why the search ended,
+   and only the reasons Bracketed, AtEnd and Curved speak for a minimum.
+
+   Where `oberon doc` shows MaxSize = R.MaxSize, R is a private module
+   of this package. Use the name on the left. *)
+MODULE Numbers.Minimum;
+IMPORT Math, Text, Grid := Numbers.Internal.Grid, Words := Numbers.Text, M := Numbers.Matrix, F := Numbers.Functions, Spectrum := Numbers.Spectrum, R := Numbers.Internal.Region, Store := Numbers.Internal.Store, Mistake := Numbers.Internal.Mistake;
+
+CONST
+  (** A minimum as far as the digits tell. The reason in the result says how much speaks for it. *)
+  Ok* = M.Ok;
+  (** The two ends are equal, or a lower bound is above the upper one. *)
+  InvalidRange* = M.InvalidRange;
+  (** More than MaxSize variables. *)
+  TooLarge* = M.TooLarge;
+  (** A start without a variable. *)
+  TooFew* = M.TooFew;
+  (** The function is not finite at the start, or an end or the start is not. *)
+  NotFinite* = M.NotFinite;
+  (** The limit of calls was reached first. The result holds the best point so far. *)
+  Unfinished* = M.Unfinished;
+  (** The search ended without a minimum: see Stuck and Endless. The result holds the best point so far. *)
+  NotSettled* = M.NotSettled;
+  (** The slopes do not fit the values at the start: one of the derivatives is wrong. *)
+  Contradiction* = M.Contradiction;
+
+  (** The most variables: 64. *)
+  MaxSize* = R.MaxSize;
+  UsualCalls = 1000000;  (* LIMITS.md#calls-of-a-function *)
+  (* Without a limit a search that creeps would not come back. This many take a second or
+     less if the function is a plain formula. When it is reached the status is Unfinished,
+     with the best point so far, and the caller can allow more. *)
+
+  (* Why a search ended *)
+  (** Reason, one variable: the function is higher on both sides. *)
+  Bracketed* = 83;
+  (** Reason, one variable: lowest at an end, and higher beside it. *)
+  AtEnd* = 84;
+  (** Reason: the slope is 0 as far as the digits tell, and the function curves up in every free direction. *)
+  Curved* = 85;
+  (** Reason: the slope is about 0, but the curvature does not decide. It may be no minimum. For one variable: on one side at least the
+      function is no higher as far as the end. It may be flat, or was asked only where it is. *)
+  Level* = 82;
+  (** Reason: no point was found that is lower by more than rounding, though the slope is not 0. There may be a kink, a jump, an edge
+      where the function ends, or too much rounding. *)
+  Stuck* = 81;
+  (** Reason: the limit of calls was reached. *)
+  Limited* = 80;
+  (** Reason: the function goes down without end. *)
+  Endless* = 86;
+
+  Unit = 1.1102230246251565E-16;        (* 2^-53 *)
+  Idle = 20;                            (* the radius grows threefold with each good step, so 20 of them span nine powers of 10. LIMITS.md#steps-that-gain-nothing *)
+  Golden = 0.3819660112501051;          (* (3 - sqrt 5) / 2 *)
+  MaxTurns = 1000;                      (* LIMITS.md#turns-of-a-search-in-a-range: of Between, and never reached: each fourth turn cuts off a fifth of the range
+                                           or more, so 800 leave less than 1E-18 of it, where the search ends *)
+
+TYPE
+  (** The result for one variable: the function has the value at the place at, and its least value lies within error of there. calls counts the
+      calls, and reason is one of the constants above. *)
+  Low* = RECORD at*, value*, error*: REAL; calls*, reason*: INTEGER END;
+
+  (** A function of several variables. The array has MaxSize elements, and those behind the variables do not matter. *)
+  Surface* = PROCEDURE(x: ARRAY OF REAL): REAL;
+  (** The same with a context. Numbers.Functions shows how one is made. *)
+  SurfaceWith* = PROCEDURE(x: ARRAY OF REAL; VAR c: F.Context): REAL;
+  (** A function that also sets slope[i], its derivative by x[i], for each variable. An element that is not set gives NotFinite. *)
+  Sloped* = PROCEDURE(x: ARRAY OF REAL; VAR slope: ARRAY OF REAL): REAL;
+  (** The same with a context. *)
+  SlopedWith* = PROCEDURE(x: ARRAY OF REAL; VAR slope: ARRAY OF REAL; VAR c: F.Context): REAL;
+
+  (** May be set before a call: lower and upper, vectors of bounds that may hold
+     infinities. One without elements means no bounds.
+
+     Afterwards at is the best point found and value the function there. slope is
+     the largest derivative by a variable that is not held at a bound, held the
+     number of those that are, and reason one of the constants above. errors
+     estimates how far each variable is from the minimum nearby, and is infinite
+     if the reason is not Curved. slope is infinite if the reason is Limited. Text.FromReal stops the program on an infinity:
+     print a point with Report, or a number with Matrix.Number. A call counts as
+     one, with slopes or without. *)
+  Point* = RECORD
+    lower*, upper*: M.Matrix;
+    at*, errors*: M.Matrix; value*, slope*: REAL; held*, calls*, reason*: INTEGER
+  END;
+
+  (** calls: how often the function may be called. 0 or less allows nothing. *)
+  Limits* = RECORD calls*: INTEGER END;
+
+  PlainSurface = RECORD (F.Context) f: Surface END;
+  PlainSloped = RECORD (F.Context) f: Sloped END;
+  Square = ARRAY MaxSize OF R.List;
+
+(** The reason in words. *)
+PROCEDURE Why*(reason: INTEGER): STRING;
+VAR text: STRING;
+BEGIN
+  IF reason = Bracketed THEN text := "The function is higher on both sides."
+  ELSIF reason = AtEnd THEN text := "The function is lowest at an end of the range."
+  ELSIF reason = Curved THEN text := "The slope is 0 as far as the digits tell, and the function curves up all round."
+  ELSIF reason = Level THEN text := "The slope is about 0, but the curvature does not show a minimum."
+  ELSIF reason = Stuck THEN text := "No point was found that is lower by more than rounding, but the slope is not 0."
+  ELSIF reason = Limited THEN text := "The limit of calls was reached. Raise limits.calls and call the form that ends in Within."
+  ELSIF reason = Endless THEN text := "The function goes down without end."
+  ELSE text := "Unknown reason."
+  END
+RETURN text
+END Why;
+
+(** The limits that the other calls use: a million calls. *)
+PROCEDURE Defaults*(VAR limits: Limits);
+BEGIN limits.calls := UsualCalls END Defaults;
+
+(** A sentence for a status of this module. *)
+PROCEDURE Describe*(status: INTEGER): STRING;
+VAR text: STRING;
+BEGIN IF status = Unfinished THEN text := Why(Limited) ELSE text := Words.Describe(status) END
+RETURN text
+END Describe;
+
+(** A local minimum of f with the context c between a and b, in any order. It uses
+   no slopes, and f need not have any. The two ends are asked for too.
+
+   Only about half of the digits of at can be found, since f changes too little
+   close to a minimum. error covers that: it reaches to where f is clearly
+   higher, on both sides. For a continuous function without much rounding a local
+   minimum lies within it. If f has several minima, this is any one of them.
+
+   Ok with the reason Bracketed or AtEnd: f was higher on both sides, or beside the end. Ok with
+   the reason Level: on one side at least f was no higher at any place that was asked, up to the end, and
+   error reaches there. So nothing speaks for a minimum. f may be flat, with a pit between the places.
+
+   InvalidRange if a = b, NotFinite if f returns a NaN, if the least value found is infinite, or if an end is not finite. *)
+PROCEDURE BetweenWith*(f: F.FunctionWith; VAR c: F.Context; a, b: REAL; VAR low: Low): INTEGER;
+VAR
+  r: Low; status, turn: INTEGER; found: BOOLEAN;
+  x, fx, fa, fb, u, fu, w, fw, v, fv, p, q, d, e, m, tolerance, first, last, limit: REAL;
+
+  PROCEDURE At(x: REAL): REAL;
+  VAR y: REAL;
+  BEGIN y := f(x, c); INC(r.calls); IF y # y THEN status := NotFinite END
+  RETURN y
+  END At;
+
+  (* How far towards end f is not clearly higher than at x, from the distance d on *)
+  PROCEDURE Reach(end, d: REAL): REAL;
+  VAR y: REAL; more: BOOLEAN;
+  BEGIN
+    more := x # end; d := R.Larger(d, 4.0 * Unit * ABS(x)); IF ~more THEN d := 0.0 END;
+    WHILE more & (status = Ok) DO
+      IF end > x THEN y := x + d ELSE y := x - d END;
+      IF d >= ABS(end - x) THEN y := end; d := ABS(end - x) END;
+      more := ~(At(y) > limit); IF more & (y = end) THEN more := FALSE; r.reason := Level END; IF more THEN d := 2.0 * d END
+    END
+  RETURN d
+  END Reach;
+
+BEGIN
+  status := Ok; r.calls := 0; IF a > b THEN x := a; a := b; b := x END;
+  IF ~Math.IsFinite(a) OR ~Math.IsFinite(b) OR ~Math.IsFinite(b - a) THEN status := NotFinite
+  ELSIF a = b THEN status := InvalidRange
+  ELSE
+    first := a; last := b; fa := At(a); fb := At(b); x := a + Golden * (b - a); fx := At(x); r.reason := Bracketed; found := FALSE;
+    (* Towards the lower end until the point between is no higher than both *)
+    WHILE ~found & (status = Ok) & ((fx > fa) OR (fx > fb)) DO
+      IF fa <= fb THEN b := x; fb := fx; e := a ELSE a := x; fa := fx; e := b END;
+      IF (b - a <= 1.0E-12 * (last - first)) OR (b - a <= 8.0 * Unit * ABS(e)) THEN
+        found := TRUE; x := e; IF e = b THEN fx := fb ELSE fx := fa END; r.reason := AtEnd; r.error := b - a
+      ELSE
+        IF e = a THEN x := a + Golden * (b - a) ELSE x := b - Golden * (b - a) END; fx := At(x)
+      END
+    END;
+    IF r.reason = Bracketed THEN
+      w := x; fw := fx; v := x; fv := fx; d := b - a; e := d; turn := 0;
+      WHILE ~found & (status = Ok) DO
+        INC(turn); m := 0.5 * a + 0.5 * b; tolerance := 1.0E-8 * ABS(x) + 1.0E-18 * (last - first);
+        IF (ABS(x - m) <= 2.0 * tolerance - 0.5 * (b - a)) OR (fa - fx <= 4.0 * Unit * ABS(fx)) & (fb - fx <= 4.0 * Unit * ABS(fx)) THEN found := TRUE
+        ELSIF turn > MaxTurns THEN status := NotSettled
+        ELSE
+          p := 0.0; q := 0.0; u := e; e := d;
+          IF (ABS(u) > tolerance) & (turn MOD 4 # 0) THEN               (* the parabola through three points *)
+            m := (x - w) * (fx - fv); q := (x - v) * (fx - fw); p := (x - v) * q - (x - w) * m; q := 2.0 * (q - m); IF q > 0.0 THEN p := -p END; q := ABS(q)
+          END;
+          IF (q > 0.0) & (ABS(p) < ABS(0.5 * q * u)) & (p > q * (a - x)) & (p < q * (b - x)) THEN
+            d := p / q; u := x + d; IF u - a < tolerance THEN d := tolerance ELSIF b - u < tolerance THEN d := -tolerance END
+          ELSE
+            IF x < 0.5 * a + 0.5 * b THEN e := b - x ELSE e := a - x END; d := Golden * e
+          END;
+          IF ABS(d) < tolerance THEN IF d < 0.0 THEN d := -tolerance ELSE d := tolerance END END;
+          u := x + d; IF u <= a THEN u := 0.5 * x + 0.5 * a ELSIF u >= b THEN u := 0.5 * x + 0.5 * b END; fu := At(u);
+          IF fu <= fx THEN
+            IF u >= x THEN a := x; fa := fx ELSE b := x; fb := fx END; v := w; fv := fw; w := x; fw := fx; x := u; fx := fu
+          ELSE
+            IF u < x THEN a := u; fa := fu ELSE b := u; fb := fu END;
+            IF (fu <= fw) OR (w = x) THEN v := w; fv := fw; w := u; fw := fu ELSIF (fu <= fv) OR (v = x) OR (v = w) THEN v := u; fv := fu END
+          END
+        END
+      END;
+      IF status = Ok THEN limit := fx + 8.0 * Unit * ABS(fx); r.error := R.Larger(Reach(first, x - a), Reach(last, b - x)) END
+    END;
+    IF (status = Ok) & ~Math.IsFinite(fx) THEN status := NotFinite END;                        (* every comparison with an infinity can go wrong *)
+    IF status = Ok THEN r.at := x; r.value := fx; low := r END
+  END
+RETURN status
+END BetweenWith;
+
+(** A local minimum of a plain function f between a and b. f is asked at some dozen places and may be lower elsewhere: a second
+   valley, or a pit in a flat piece, goes unnoticed. low.reason says what speaks for a minimum: Bracketed and AtEnd do, and Level does
+   not. `BetweenWith` says the rest. *)
+PROCEDURE Between*(f: F.Function; a, b: REAL; VAR low: Low): INTEGER;
+VAR c: F.Plain;
+BEGIN c.f := f
+RETURN BetweenWith(F.Call, c, a, b, low)
+END Between;
+
+(* ---- Several variables ---- *)
+
+(* Steps in a region of trust, with all second derivatives from differences.
+   Where the function curves down the step goes that way, so a saddle does not
+   hold the search. *)
+PROCEDURE Search(sloped: BOOLEAN; f: SurfaceWith; g: SlopedWith; VAR c: F.Context; start: M.Matrix; limits: Limits; VAR point: Point): INTEGER;  (* LIMITS.md#slope-from-five-values *)
+VAR
+  n, i, j, free, status, calls, idle: INTEGER;            (* idle: so many steps in a row gained no more than rounding *)
+  x, y, low, high, slope, other, noise, scale, curve, along, q, step, errors, keepX, keepSlope, keepNoise: R.List;
+  h, rough, v: Square;                  (* second derivatives, what they may be off, and the directions of the free variables *)
+  which: ARRAY MaxSize OF INTEGER;      (* the free variables *)
+  r: Point; value, first, next, radius, gain, full, before, floor, size, wanted, least, quiet, t: REAL;
+  moved, done, sharp, same, refused: BOOLEAN;
+
+  PROCEDURE Value(x: R.List; VAR slope: R.List): REAL;
+  VAR y: REAL; i: INTEGER;
+  BEGIN
+    y := R.Infinity; IF sloped THEN FOR i := 0 TO n - 1 DO slope[i] := R.Infinity END END;
+    IF calls >= limits.calls THEN refused := TRUE ELSE INC(calls); IF sloped THEN y := g(x, slope, c) ELSE y := f(x, c) END;
+      IF sloped & Math.IsFinite(y) THEN FOR i := 0 TO n - 1 DO IF ~Math.IsFinite(slope[i]) THEN y := R.Infinity - R.Infinity END END END      (* no place to go on from *)
+    END
+  RETURN y
+  END Value;
+
+  (* The first derivative by variable i, or with twice the second, from values at
+     five places within the bounds. The distance is made smaller until the
+     results agree best, and off is how well they do. At still smaller distances
+     only rounding is left, which shows how much of that is in the best one. *)
+  PROCEDURE Differ(i: INTEGER; twice: BOOLEAN; VAR d, off, best: REAL);
+  VAR k, j, worse, from: INTEGER; h, u, now, old, est, most, least, grain: REAL; z, unused: R.List; a: ARRAY 5 OF REAL;
+  BEGIN
+    z := x; h := 0.1 * R.Larger(ABS(x[i]), 1.0); old := R.Infinity; least := R.Infinity; off := R.Infinity; grain := 0.0; d := 0.0; best := 0.0; k := 0; worse := 0;
+    WHILE (k < 20) & (worse < 3) DO  (* LIMITS.md#distances-for-a-slope *)
+      u := x[i] + h; h := u - x[i]; from := -2; now := R.Infinity;
+      IF x[i] - 2.0 * h < low[i] THEN from := 0 ELSIF x[i] + 2.0 * h > high[i] THEN from := -4 END;
+      IF (h > 0.0) & (x[i] + FLT(from) * h >= low[i]) & (x[i] + FLT(from + 4) * h <= high[i]) THEN
+        most := 0.0;
+        FOR j := 0 TO 4 DO z[i] := x[i] + FLT(from + j) * h; a[j] := Value(z, unused); IF Math.IsFinite(a[j]) THEN most := R.Larger(most, ABS(a[j])) ELSE most := R.Infinity END END;
+        IF Math.IsFinite(most) THEN
+          IF twice THEN now := (16.0 * ((a[1] - a[2]) + (a[3] - a[2])) - ((a[0] - a[2]) + (a[4] - a[2]))) / (12.0 * h) / h; est := (32.0 * Unit * most + 4.0 * quiet) / h / h
+          ELSE
+            est := (8.0 * Unit * most + 2.0 * quiet) / h;
+            IF from = -2 THEN now := (8.0 * (a[3] - a[1]) - (a[4] - a[0])) / (12.0 * h)
+            ELSIF from = 0 THEN now := (48.0 * (a[1] - a[0]) - 36.0 * (a[2] - a[0]) + 16.0 * (a[3] - a[0]) - 3.0 * (a[4] - a[0])) / (12.0 * h)
+            ELSE now := -(48.0 * (a[3] - a[4]) - 36.0 * (a[2] - a[4]) + 16.0 * (a[1] - a[4]) - 3.0 * (a[0] - a[4])) / (12.0 * h)
+            END
+          END;
+          est := est + ABS(now - old);
+          IF est < least THEN least := est; d := now; best := h; worse := 0; grain := 0.0
+          ELSIF least < R.Infinity THEN INC(worse); est := ABS(now - old) * h; IF twice THEN est := est * h END; IF est < R.Infinity THEN grain := R.Larger(grain, est) END
+          END
+        END
+      END;
+      old := now; h := 0.2 * h; INC(k)
+    END;
+    IF best > 0.0 THEN grain := grain / best; IF twice THEN grain := grain / best END; off := R.Larger(2.0 * least, 8.0 * grain) END
+  END Differ;
+
+  PROCEDURE Slopes;                             (* at x, unless they came with the value *)
+  VAR i: INTEGER; t: REAL;
+  BEGIN FOR i := 0 TO n - 1 DO IF sloped THEN noise[i] := 0.0 ELSE Differ(i, FALSE, slope[i], noise[i], t) END END END Slopes;
+
+  (* The middle of a difference, moved so that both sides lie within the bounds *)
+  PROCEDURE Middle(i: INTEGER; h: REAL): REAL;
+  VAR m: REAL;
+  BEGIN m := x[i]; IF m - h < low[i] THEN m := low[i] + h ELSIF m + h > high[i] THEN m := high[i] - h END
+  RETURN m
+  END Middle;
+
+  (* Column j of h from the slopes on both sides. Very close by, their rounding
+     shows, which goes to noise. *)
+  PROCEDURE Column(j: INTEGER);
+  VAR k, i, worse: INTEGER; d, m, est, best, most, t: REAL; z, a, b, now, old, grain: R.List; good: BOOLEAN;
+  BEGIN
+    z := x; d := 0.01 * R.Larger(ABS(x[j]), 1.0); best := R.Infinity; k := 0; worse := 0;
+    FOR i := 0 TO n - 1 DO old[i] := R.Infinity; grain[i] := 0.0; h[j][i] := 0.0; rough[j][i] := R.Infinity END;
+    WHILE (k < 14) & (worse < 3) DO  (* LIMITS.md#distances-for-a-slope *)
+      m := Middle(j, d); good := (m - d >= low[j]) & (m + d <= high[j]) & (m + d > m - d);
+      IF good THEN
+        z[j] := m + d; t := Value(z, a); z[j] := m - d; t := Value(z, b); est := 0.0; most := 0.0; m := (m + d) - (m - d);
+        FOR i := 0 TO n - 1 DO
+          now[i] := (a[i] - b[i]) / m; IF ~Math.IsFinite(now[i]) THEN good := FALSE END; most := R.Larger(most, R.Larger(ABS(a[i]), ABS(b[i])) * R.Larger(ABS(x[i]), 1.0))
+        END;
+        IF good THEN
+          FOR i := 0 TO n - 1 DO est := R.Larger(est, ABS(now[i] - old[i]) * R.Larger(ABS(x[i]), 1.0)) END; est := est + 4.0 * Unit * most / d;
+          IF est < best THEN
+            best := est; worse := 0; FOR i := 0 TO n - 1 DO grain[i] := 0.0 END;
+            FOR i := 0 TO n - 1 DO h[j][i] := now[i]; rough[j][i] := ABS(now[i] - old[i]) + 4.0 * Unit * R.Larger(ABS(a[i]), ABS(b[i])) / d END
+          ELSIF best < R.Infinity THEN INC(worse); FOR i := 0 TO n - 1 DO grain[i] := R.Larger(grain[i], ABS(now[i] - old[i]) * d) END
+          END;
+          old := now
+        END
+      END;
+      d := 0.1 * d; INC(k)
+    END;
+    FOR i := 0 TO n - 1 DO noise[i] := R.Larger(noise[i], 4.0 * grain[i]) END
+  END Column;
+
+  PROCEDURE Curvature;
+  VAR i, j: INTEGER; t, wide, a, b: REAL; z, unused, best: R.List;
+
+    PROCEDURE Corner(si, sj: REAL): REAL;
+    BEGIN z[i] := a + si * best[i]; z[j] := b + sj * best[j]
+    RETURN Value(z, unused)
+    END Corner;
+
+  BEGIN
+    IF sloped THEN
+      FOR j := 0 TO n - 1 DO Column(j) END;
+      FOR i := 0 TO n - 1 DO FOR j := 0 TO i - 1 DO
+        rough[i][j] := R.Larger(R.Larger(rough[i][j], rough[j][i]), 0.5 * ABS(h[i][j] - h[j][i])); rough[j][i] := rough[i][j];
+        h[i][j] := 0.5 * h[i][j] + 0.5 * h[j][i]; h[j][i] := h[i][j]
+      END END
+    ELSE
+      FOR i := 0 TO n - 1 DO Differ(i, TRUE, h[i][i], rough[i][i], best[i]) END; z := x;
+      FOR i := 0 TO n - 1 DO FOR j := 0 TO i - 1 DO
+        a := Middle(i, 2.0 * best[i]); b := Middle(j, 2.0 * best[j]);
+        t := ((Corner(1.0, 1.0) - Corner(1.0, -1.0)) - (Corner(-1.0, 1.0) - Corner(-1.0, -1.0))) / (4.0 * best[i]) / best[j];
+        wide := ((Corner(2.0, 2.0) - Corner(2.0, -2.0)) - (Corner(-2.0, 2.0) - Corner(-2.0, -2.0))) / (16.0 * best[i]) / best[j]; h[i][j] := t + (t - wide) / 3.0; z[i] := x[i]; z[j] := x[j];
+        IF ~Math.IsFinite(h[i][j]) THEN h[i][j] := 0.0 END; h[j][i] := h[i][j];
+        rough[i][j] := Math.Sqrt(rough[i][i]) * Math.Sqrt(rough[j][j]); rough[j][i] := rough[i][j]
+      END END
+    END
+  END Curvature;
+
+  (* The free variables, scaled so that the second derivative by each is 1, and
+     the directions in which the function curves on its own. least is the
+     smallest curvature found, and floor what it may be off. *)
+  PROCEDURE Directions;
+  VAR i, j, k: INTEGER; t: REAL; m: Grid.Grid; a, values, vectors: M.Matrix;
+  BEGIN
+    free := 0; r.held := 0; floor := 0.0;
+    FOR i := 0 TO n - 1 DO
+      IF (x[i] <= low[i]) & (slope[i] > 0.0) OR (x[i] >= high[i]) & (slope[i] < 0.0) OR (low[i] = high[i]) THEN INC(r.held) ELSE which[free] := i; INC(free) END
+    END;
+    FOR k := 0 TO free - 1 DO
+      i := which[k]; t := ABS(h[i][i]); IF t <= 4.0 * rough[i][i] THEN FOR j := 0 TO free - 1 DO t := R.Larger(t, ABS(h[i][which[j]])) END END;  (* LIMITS.md#noise-of-a-function *)
+      IF (t > 0.0) & Math.IsFinite(t) THEN scale[k] := 1.0 / Math.Sqrt(t) ELSE scale[k] := R.Larger(ABS(x[i]), 1.0) END
+    END;
+    IF free > 0 THEN
+      Grid.Open(m, free, free);
+      FOR i := 0 TO free - 1 DO FOR j := 0 TO i DO
+        t := h[which[i]][which[j]] * scale[i] * scale[j]; IF ~Math.IsFinite(t) THEN t := 0.0 END; Grid.Put(m, i, j, t); Grid.Put(m, j, i, t);
+        floor := R.Larger(floor, rough[which[i]][which[j]] * scale[i] * scale[j])
+      END END;
+      floor := floor * FLT(free) + 1.0E-14; IF ~(floor < 0.1) THEN floor := 0.1 END;  (* LIMITS.md#noise-of-a-function *)
+      Store.Save(m, FALSE, a); Grid.Close(m);
+      IF Spectrum.Symmetric(a, values, vectors) # Ok THEN status := NotSettled
+      ELSE
+        least := M.Item(values, 0);
+        FOR k := 0 TO free - 1 DO
+          curve[k] := M.Item(values, k); IF ABS(curve[k]) < floor THEN curve[k] := floor END; along[k] := 0.0;
+          FOR i := 0 TO free - 1 DO v[k][i] := M.Get(vectors, i, k); along[k] := along[k] + v[k][i] * scale[i] * slope[which[i]] END
+        END
+      END
+    END
+  END Directions;
+
+  (* From q to a step, and to the point y, cut off at the bounds. FALSE if it was cut. *)
+  PROCEDURE Move(): BOOLEAN;
+  VAR i, k: INTEGER; t: REAL; whole: BOOLEAN;
+  BEGIN
+    whole := TRUE; y := x; FOR i := 0 TO n - 1 DO step[i] := 0.0 END;
+    FOR i := 0 TO free - 1 DO
+      t := 0.0; FOR k := 0 TO free - 1 DO t := t + v[k][i] * q[k] END; k := which[i]; t := x[k] + scale[i] * t;
+      IF t < low[k] THEN t := low[k]; whole := FALSE ELSIF t > high[k] THEN t := high[k]; whole := FALSE END; y[k] := t; step[k] := t - x[k]
+    END
+  RETURN whole
+  END Move;
+
+  PROCEDURE Promise(): REAL;                    (* what the step should gain by the derivatives *)
+  VAR i, j: INTEGER; t, sum: REAL;
+  BEGIN
+    sum := 0.0; FOR i := 0 TO n - 1 DO t := 0.0; FOR j := 0 TO n - 1 DO t := t + h[i][j] * step[j] END; sum := sum - step[i] * (slope[i] + 0.5 * t) END
+  RETURN sum
+  END Promise;
+
+  (* What rounding does to the value: how much it changes in the last digits of x *)
+  PROCEDURE Grain(): REAL;
+  VAR i, k: INTEGER; most, t: REAL; z, unused: R.List;
+  BEGIN
+    most := 16.0 * Unit * ABS(value);
+    FOR k := 1 TO 8 DO  (* LIMITS.md#noise-of-a-function *)
+      z := x; FOR i := 0 TO n - 1 DO z[i] := x[i] * (1.0 + 2.0 * Unit * FLT((k * 5 + i * 3) MOD 9 - 4)); IF (z[i] < low[i]) OR (z[i] > high[i]) THEN z[i] := x[i] END END;
+      t := ABS(Value(z, unused) - value); IF Math.IsFinite(t) THEN most := R.Larger(most, t) END
+    END
+  RETURN most
+  END Grain;
+
+  (* The largest slope by a free variable, in the scale of the curvature *)
+  PROCEDURE Steepest(): REAL;
+  VAR i: INTEGER; t: REAL;
+  BEGIN t := 0.0; FOR i := 0 TO free - 1 DO t := R.Larger(t, ABS(slope[which[i]]) * scale[i]) END
+  RETURN t
+  END Steepest;
+
+  (* No slope is larger than what rounding makes of 0. At a kink the differences
+     disagree by much more than that, which does not count. *)
+  PROCEDURE Hidden(): BOOLEAN;
+  VAR i: INTEGER; all: BOOLEAN;
+  BEGIN all := TRUE; FOR i := 0 TO free - 1 DO IF ~(ABS(slope[which[i]]) <= 4.0 * noise[which[i]]) OR ~(noise[which[i]] * R.Larger(ABS(x[which[i]]), 1.0) <= 1.0E-8 * (ABS(value) + ABS(first))) THEN all := FALSE END END  (* LIMITS.md#noise-of-a-function *)
+  RETURN all
+  END Hidden;
+
+  PROCEDURE Shape(a: M.Matrix; name: STRING);
+  BEGIN
+    IF (M.Rows(a) # 0) & ((M.Rows(a) # n) OR (M.Columns(a) # 1)) THEN Mistake.Stop("Minimum.Near", name + " has the size " + M.Shape(a) + ", and the start " + M.Shape(start)) END
+  END Shape;
+
+  PROCEDURE Vector(a: R.List; VAR to: M.Matrix);
+  VAR m: Grid.Grid; i: INTEGER;
+  BEGIN Grid.Open(m, 1, n); FOR i := 0 TO n - 1 DO Grid.Put(m, 0, i, a[i]) END; Store.Save(m, TRUE, to); Grid.Close(m) END Vector;
+
+  (* How far the minimum may be: the step still to go, and what the rounding of
+     the slopes moves it *)
+  PROCEDURE Doubts;
+  VAR i, j, k: INTEGER; t, d: REAL; grain: R.List;
+  BEGIN
+    FOR i := 0 TO n - 1 DO
+      grain[i] := noise[i] + 4.0 * Unit * ABS(slope[i]); errors[i] := 0.0;
+      IF sloped THEN FOR j := 0 TO n - 1 DO grain[i] := grain[i] + 4.0 * Unit * ABS(h[i][j]) * ABS(x[j]) END END
+    END;
+    t := R.Step(free, curve, along, R.Infinity, q); same := Move();
+    FOR i := 0 TO free - 1 DO
+      d := 0.0;
+      FOR j := 0 TO free - 1 DO t := 0.0; FOR k := 0 TO free - 1 DO t := t + v[k][i] * v[k][j] / curve[k] END; d := d + ABS(t) * scale[j] * grain[which[j]] END;
+      errors[which[i]] := 2.0 * (ABS(step[which[i]]) + scale[i] * d) + 2.0 * Unit * ABS(x[which[i]])
+    END
+  END Doubts;
+
+  (* One step the value cannot judge any more. The slopes can, while they fall. *)
+  PROCEDURE Settle;
+  VAR old, held: REAL;
+  BEGIN
+    done := TRUE; r.reason := Level;
+    IF ABS(next - value) <= 4.0 * quiet THEN
+      old := Steepest(); held := value; keepX := x; keepSlope := slope; keepNoise := noise; x := y; value := next; IF sloped THEN slope := other END; Slopes;
+      IF Steepest() < 0.5 * old THEN moved := TRUE; done := FALSE ELSE x := keepX; value := held; slope := keepSlope; noise := keepNoise END
+    END
+  END Settle;
+
+  (* Try steps from x, smaller each time, until one goes down as it should *)
+  PROCEDURE Descend;
+  VAR i: INTEGER;
+  BEGIN
+    WHILE ~done & ~moved DO
+      gain := R.Step(free, curve, along, radius, q); IF ~Move() THEN gain := Promise() END; size := R.Length(q, free);
+      same := TRUE; FOR i := 0 TO n - 1 DO IF y[i] # x[i] THEN same := FALSE END END; next := Value(y, other);
+      IF same THEN done := TRUE; IF (full <= 10.0 * quiet) OR Hidden() THEN r.reason := Level ELSE r.reason := Stuck END
+      ELSIF (next < -1.0E+300) OR (R.Length(y, n) > 1.0E+60) THEN  (* LIMITS.md#end-of-a-search *)
+        done := TRUE; r.reason := Endless; IF Math.IsFinite(next) THEN x := y; value := next; IF sloped THEN slope := other END END
+      ELSIF (full <= quiet) & (gain >= 0.5 * full) THEN Settle
+      ELSE
+        wanted := (value - next) / gain; IF ~(gain > 0.0) OR ~Math.IsFinite(next) THEN wanted := -1.0 END;
+        IF wanted >= 1.0E-4 THEN  (* LIMITS.md#radius-of-a-search *)
+          IF value - next > quiet THEN idle := 0 ELSE INC(idle) END; moved := TRUE; x := y; value := next; IF sloped THEN slope := other END; Slopes;
+          IF idle >= Idle THEN done := TRUE; r.reason := Stuck END                      (* it creeps along where f ends, a digit at a time *)
+        END;
+        IF ~(wanted >= 0.25) THEN radius := 0.25 * size ELSIF (wanted > 0.75) & (size >= 0.9 * radius) THEN radius := 3.0 * size END;  (* LIMITS.md#radius-of-a-search *)
+        IF ~moved & refused THEN done := TRUE END
+      END
+    END
+  END Descend;
+
+  (* At first no variable moves more than ten times its size *)
+  PROCEDURE FirstRadius;
+  VAR i: INTEGER; t: REAL;
+  BEGIN
+    IF curve[0] > 0.0 THEN radius := R.Length(q, free) ELSE radius := R.Larger(R.Length(along, free), 1.0); t := R.Step(free, curve, along, radius, q); same := Move() END;
+    t := 1.0; FOR i := 0 TO n - 1 DO t := R.Larger(t, ABS(step[i]) / (10.0 * R.Larger(ABS(x[i]), 1.0))) END; radius := radius / t; IF radius = 0.0 THEN radius := 1.0 END
+  END FirstRadius;
+
+BEGIN
+  n := M.Rows(start); IF (M.Columns(start) # 1) & (n > 0) THEN Mistake.Stop("Minimum.Near", "a start has 1 column, not the size " + M.Shape(start)) END;
+  idle := 0; status := Ok; r := point; Shape(r.lower, "lower"); Shape(r.upper, "upper"); calls := 0; refused := FALSE; free := 0; r.held := 0; r.reason := 0;
+  IF n = 0 THEN status := TooFew ELSIF n > MaxSize THEN status := TooLarge ELSIF ~M.IsFinite(start) THEN status := NotFinite END;
+  FOR i := 0 TO MaxSize - 1 DO x[i] := 0.0; low[i] := -R.Infinity; high[i] := R.Infinity; slope[i] := 0.0; noise[i] := 0.0 END;
+  IF status = Ok THEN
+    FOR i := 0 TO n - 1 DO
+      IF M.Rows(r.lower) > 0 THEN low[i] := M.Item(r.lower, i) END; IF M.Rows(r.upper) > 0 THEN high[i] := M.Item(r.upper, i) END; IF ~(low[i] <= high[i]) THEN status := InvalidRange END;
+      x[i] := M.Item(start, i); IF x[i] < low[i] THEN x[i] := low[i] ELSIF x[i] > high[i] THEN x[i] := high[i] END; IF ~Math.IsFinite(x[i]) THEN status := InvalidRange END
+    END
+  END;
+  IF status = Ok THEN
+    value := Value(x, slope); IF ~Math.IsFinite(value) & ~refused THEN status := NotFinite END;
+    IF sloped THEN FOR i := 0 TO n - 1 DO IF ~Math.IsFinite(slope[i]) & ~refused THEN status := NotFinite END END END
+  END;
+  quiet := 0.0;
+  IF (status = Ok) & sloped THEN                (* slopes that the values contradict are the most common mistake *)
+    FOR i := 0 TO n - 1 DO
+      Differ(i, FALSE, t, size, next); wanted := R.Larger(ABS(t), ABS(slope[i])); IF (size < 0.01 * wanted) & (ABS(slope[i] - t) > 100.0 * size + 1.0E-3 * wanted) THEN status := Contradiction END  (* LIMITS.md#end-of-a-search *)
+    END
+  END;
+  IF status = Ok THEN
+    first := value; radius := R.Infinity; before := R.Infinity; sharp := FALSE; done := FALSE; quiet := Grain(); Slopes;
+    WHILE ~done & (status = Ok) DO
+      Curvature; moved := FALSE; full := R.Infinity; IF refused THEN done := TRUE ELSE Directions END;
+      IF done THEN
+      ELSIF free = 0 THEN done := TRUE; r.reason := Curved
+      ELSIF status = Ok THEN
+        IF curve[0] > 0.0 THEN full := R.Step(free, curve, along, R.Infinity, q); same := Move() END;
+        (* The gain falls by large factors where the curvature is right. Beside x^3
+           at 0 it falls by 8 each time, beside x^4 by 5. *)
+        quiet := Grain(); IF full <= 0.05 * before THEN sharp := TRUE ELSIF full > quiet THEN sharp := FALSE END; before := full;
+        IF radius = R.Infinity THEN FirstRadius END;
+        IF (full = 0.0) OR (full <= 1.0E-30 * ABS(first - value)) THEN done := TRUE; r.reason := Level
+        END;
+        Descend
+      END
+    END
+  END;
+  IF status = Ok THEN
+    IF refused THEN r.reason := Limited END; FOR i := 0 TO n - 1 DO errors[i] := R.Infinity END;
+    IF refused THEN r.slope := R.Infinity
+    ELSIF free = 0 THEN FOR i := 0 TO n - 1 DO errors[i] := 0.0 END
+    ELSIF r.reason = Level THEN
+      Doubts; same := TRUE; size := R.Length(x, n); FOR i := 0 TO n - 1 DO IF ABS(step[i]) > 1.0E-6 * ABS(x[i]) + 1.0E-10 * size THEN same := FALSE END END;  (* LIMITS.md#end-of-a-search *)
+      IF (least > floor) & (sharp OR same) THEN r.reason := Curved ELSE FOR i := 0 TO n - 1 DO errors[i] := R.Infinity END END
+    END;
+    IF ~refused THEN r.slope := 0.0 END; FOR i := 0 TO free - 1 DO r.slope := R.Larger(r.slope, ABS(slope[which[i]])) END;
+    r.value := value; r.calls := calls; Vector(x, r.at); Vector(errors, r.errors); point := r; IF refused THEN status := Unfinished ELSIF (r.reason = Stuck) OR (r.reason = Endless) THEN status := NotSettled END
+  END
+RETURN status
+END Search;
+
+PROCEDURE NoSurface(x: ARRAY OF REAL; VAR c: F.Context): REAL;
+RETURN 0.0
+END NoSurface;
+
+PROCEDURE NoSloped(x: ARRAY OF REAL; VAR slope: ARRAY OF REAL; VAR c: F.Context): REAL;
+RETURN 0.0
+END NoSloped;
+
+(** A local minimum of f with the context c, within limits, by steps down from the start. f
+   should be smooth. Its slopes come from differences, which takes more calls and
+   leaves fewer digits than SlopedNearWith. f is never asked outside the bounds,
+   and a NaN or an infinity only turns the search away from there.
+
+   Ok with the reason Curved: the slope is 0 as far as the digits tell, and the
+   function curves up all round. That speaks for a local minimum, and errors says
+   how far it may be. Ok with the reason Level: the slope is about 0, and more is
+   not known. It may be a minimum with a flat floor, or none.
+
+   Unfinished: limits.calls was reached first, and the reason is Limited. NotSettled: the
+   reason is Stuck or Endless. In both cases point holds the best that was reached. A search that was
+   not allowed a single call gives the start, with an infinite value. With any other status point stays as it was.
+   InvalidRange if a lower bound is above the upper one, NotFinite if f is not
+   finite at the start. Bounds of another size than the start stop the program. *)
+PROCEDURE NearWithin*(f: SurfaceWith; VAR c: F.Context; start: M.Matrix; limits: Limits; VAR point: Point): INTEGER;
+RETURN Search(FALSE, f, NoSloped, c, start, limits, point)
+END NearWithin;
+
+(** NearWithin with the limits of Defaults. *)
+PROCEDURE NearWith*(f: SurfaceWith; VAR c: F.Context; start: M.Matrix; VAR point: Point): INTEGER;
+VAR limits: Limits;
+BEGIN Defaults(limits)
+RETURN NearWithin(f, c, start, limits, point)
+END NearWith;
+
+(** The same for a function that sets its slopes too. Contradiction if they do not
+   fit the values at the start: then one of the derivatives is wrong. A slope that
+   is not set gives NotFinite. *)
+PROCEDURE SlopedNearWithin*(f: SlopedWith; VAR c: F.Context; start: M.Matrix; limits: Limits; VAR point: Point): INTEGER;
+RETURN Search(TRUE, NoSurface, f, c, start, limits, point)
+END SlopedNearWithin;
+
+(** SlopedNearWithin with the limits of Defaults. *)
+PROCEDURE SlopedNearWith*(f: SlopedWith; VAR c: F.Context; start: M.Matrix; VAR point: Point): INTEGER;
+VAR limits: Limits;
+BEGIN Defaults(limits)
+RETURN SlopedNearWithin(f, c, start, limits, point)
+END SlopedNearWith;
+
+PROCEDURE CallSurface(x: ARRAY OF REAL; VAR c: F.Context): REAL;
+VAR y: REAL;
+BEGIN y := c(PlainSurface).f(x)
+RETURN y
+END CallSurface;
+
+PROCEDURE CallSloped(x: ARRAY OF REAL; VAR slope: ARRAY OF REAL; VAR c: F.Context): REAL;
+VAR y: REAL;
+BEGIN y := c(PlainSloped).f(x, slope)
+RETURN y
+END CallSloped;
+
+(** A local minimum of a plain function f near the start. Ok alone is not enough: point.reason says what speaks for a minimum. Curved does.
+   With Level f may only be flat where it was asked: -exp(-(x - 100)^2) from x = 1 ends there. Other valleys are not looked for, so
+   try several starts if that matters. `NearWithin` says the rest. *)
+PROCEDURE Near*(f: Surface; start: M.Matrix; VAR point: Point): INTEGER;
+VAR c: PlainSurface;
+BEGIN c.f := f
+RETURN NearWith(CallSurface, c, start, point)
+END Near;
+
+(** The same for a plain function that sets its slopes too. point.reason says what speaks for a minimum, as for `Near`. The slopes are
+   compared with the values at the start only. *)
+PROCEDURE SlopedNear*(f: Sloped; start: M.Matrix; VAR point: Point): INTEGER;
+VAR c: PlainSloped;
+BEGIN c.f := f
+RETURN SlopedNearWith(CallSloped, c, start, point)
+END SlopedNear;
+
+(** What a search found, as text of several lines: why it ended, the value, and
+   each variable with its error. It also takes errors that are not known. *)
+PROCEDURE Report*(point: Point): STRING;
+VAR text: STRING; i: INTEGER;
+BEGIN
+  IF point.reason = 0 THEN text := "Nothing was searched for yet."
+  ELSE
+    text := Why(point.reason) + ("\nvalue = " + M.Number(point.value)) + (", largest slope " + M.Number(point.slope)) + (", " + Text.FromInt(point.calls) + " calls");
+    FOR i := 0 TO M.Rows(point.at) - 1 DO text := text + ("\n" + R.Line("x" + Text.FromInt(i), M.Item(point.at, i), M.Item(point.errors, i), "error")) END
+  END
+RETURN text
+END Report;
+
+END Numbers.Minimum.

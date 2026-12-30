@@ -1,0 +1,227 @@
+(* Formulas solved in cases: the answer against trying all values, one proof
+   for the whole, and records that were stopped, cut, damaged or forged. *)
+MODULE Main;
+IMPORT Cases := Numbers.Cases, F := Numbers.Formula, SAT := Numbers.SAT, Proof := Numbers.Proof, Bits := Numbers.BitSet, List := Numbers.List, Text;
+
+VAR seed: INTEGER;
+
+PROCEDURE Random(below: INTEGER): INTEGER;
+BEGIN seed := (seed * 16807) MOD 2147483647
+RETURN seed MOD below
+END Random;
+
+(* The clauses once more, with bit v of values for variable v. *)
+PROCEDURE Holds(f: F.Formula; values: INTEGER): BOOLEAN;
+VAR i, x: INTEGER; clause, all: BOOLEAN;
+BEGIN
+  i := 0; all := TRUE; clause := FALSE;
+  WHILE all & (i < F.Length(f)) DO
+    x := F.Literal(f, i); INC(i);
+    IF x = 0 THEN all := clause; clause := FALSE ELSIF ODD(ASR(values, ABS(x))) = (x > 0) THEN clause := TRUE END
+  END
+RETURN all
+END Holds;
+
+PROCEDURE HasModel(f: F.Formula): BOOLEAN;
+VAR values, end: INTEGER;
+BEGIN end := LSL(2, F.Variables(f)); values := 0; WHILE (values < end) & ~Holds(f, values) DO INC(values, 2) END
+RETURN values < end
+END HasModel;
+
+(* The answer of a run that is at its end. *)
+PROCEDURE CheckEnd(run: Cases.Run; f: F.Formula; status: INTEGER; satisfiable: BOOLEAN);
+VAR model: Bits.Set; v, values, at: INTEGER;
+BEGIN
+  ASSERT(Cases.Open(run) = 0);
+  IF satisfiable THEN
+    ASSERT(status = Cases.Satisfiable); Cases.Model(run, model); values := 0;
+    FOR v := 1 TO F.Variables(f) DO IF Bits.Contains(model, v) THEN values := values + LSL(1, v) END END; ASSERT(Holds(f, values))
+  ELSE ASSERT(status = Cases.Unsatisfiable); ASSERT(Proof.Check(f, Cases.FullProof(run), at) = Proof.Ok)
+  END
+END CheckEnd;
+
+PROCEDURE Finish(VAR run: Cases.Run): INTEGER;
+VAR status: INTEGER;
+BEGIN REPEAT status := Cases.Next(run) UNTIL status # Cases.Ok
+RETURN status
+END Finish;
+
+PROCEDURE RandomFormula(VAR f: F.Formula; variables, clauses: INTEGER);
+VAR new: F.Formula; clause, none: List.List; i, k: INTEGER;
+BEGIN
+  F.Declare(new, variables);
+  FOR i := 1 TO clauses DO
+    clause := none; FOR k := 0 TO Random(3) DO List.Add(clause, (1 + Random(variables)) * (1 - 2 * Random(2))) END; F.Clause(new, clause)
+  END;
+  f := new
+END RandomFormula;
+
+PROCEDURE Small;
+VAR f: F.Formula; run, again: Cases.Run; split, path: List.List; record: STRING; round, count, status, v, i, at, yes, no: INTEGER; want: BOOLEAN;
+BEGIN
+  FOR round := 1 TO 400 DO
+    RandomFormula(f, 3 + Random(7), 4 + Random(22)); want := HasModel(f); IF want THEN INC(yes) ELSE INC(no) END;
+    Cases.Busiest(f, Random(4), split); Cases.Start(f, split, run); count := LSL(1, List.Count(split));
+    ASSERT((Cases.Open(run) = count) & (Cases.Finished(run) = 0)); record := Cases.Record(run); ASSERT(Cases.Unsaved(run) = "");
+    REPEAT
+      IF (Cases.Open(run) > 0) & (Random(3) = 0) THEN          (* divide at will, by a variable without a value *)
+        Cases.Current(run, path); v := 1; i := 0;
+        WHILE i < List.Count(path) DO IF ABS(List.Get(path, i)) = v THEN INC(v); i := 0 ELSE INC(i) END END;
+        IF v <= F.Variables(f) THEN Cases.Divide(run, v); INC(count); ASSERT(Cases.Open(run) + Cases.Finished(run) = count) END
+      END;
+      status := Cases.Next(run); record := record + Cases.Unsaved(run); ASSERT(record = Cases.Record(run));
+      IF Random(2) = 0 THEN                                    (* stop here, and go on from the record *)
+        Cases.Start(f, split, again); ASSERT(Cases.Resume(again, record, at) = Cases.Ok); ASSERT(at = -1);
+        ASSERT((Cases.Finished(again) = Cases.Finished(run)) & (Cases.Open(again) = Cases.Open(run)) & (Cases.Record(again) = record)); run := again
+      END;
+      IF status = Cases.Ok THEN ASSERT(Cases.Open(run) + Cases.Finished(run) = count) END
+    UNTIL status # Cases.Ok;
+    CheckEnd(run, f, status, want); ASSERT(Cases.Next(run) = status);
+    IF ~want THEN ASSERT(Cases.Finished(run) = count) END
+  END;
+  ASSERT((yes > 80) & (no > 80))
+END Small;
+
+(* One pigeon more than there are holes. *)
+PROCEDURE Pigeons(holes: INTEGER; VAR f: F.Formula);
+VAR i, j: INTEGER; group, none: List.List; new: F.Formula;
+BEGIN
+  FOR i := 0 TO holes DO group := none; FOR j := 1 TO holes DO List.Add(group, i * holes + j) END; F.Clause(new, group) END;
+  FOR j := 1 TO holes DO group := none; FOR i := 0 TO holes DO List.Add(group, i * holes + j) END; F.AtMostOne(new, group) END;
+  f := new
+END Pigeons;
+
+(* A case that is too hard is divided, by the next variable each time. *)
+PROCEDURE Hard;
+VAR f: F.Formula; run: Cases.Run; split, path: List.List; limits: SAT.Limits; status, divided, before: INTEGER;
+BEGIN
+  Pigeons(7, f); List.Add(split, 1); List.Add(split, 9); Cases.Start(f, split, run); SAT.Defaults(limits); limits.conflicts := 150; limits.proof := FALSE;
+  REPEAT
+    before := LEN(Cases.Record(run)); status := Cases.NextWithin(run, limits);
+    IF status = Cases.Unfinished THEN
+      ASSERT(before = LEN(Cases.Record(run))); Cases.Current(run, path); Cases.Divide(run, 17 + 8 * (List.Count(path) - 2)); INC(divided); status := Cases.Ok
+    END
+  UNTIL status # Cases.Ok;
+  ASSERT(divided > 3); ASSERT(Cases.Finished(run) = 4 + divided); CheckEnd(run, f, status, FALSE)
+END Hard;
+
+(* A loop with NextWithin and Divide, with limits so low that the last question, that the cases are enough, runs into them too.
+   No case is open then that could be divided. *)
+PROCEDURE Printed(conflicts: INTEGER);
+VAR f: F.Formula; run: Cases.Run; variables, path: List.List; limits: SAT.Limits; status, v, raised, divided, i: INTEGER; record: STRING; fresh: BOOLEAN;
+BEGIN
+  Pigeons(6, f); SAT.Defaults(limits); limits.conflicts := conflicts; raised := 0; divided := 0;
+  Cases.Busiest(f, 6, variables); Cases.Start(f, variables, run); record := Cases.Record(run);
+  REPEAT
+    status := Cases.NextWithin(run, limits);
+    IF status = Cases.Unfinished THEN
+      ASSERT(Cases.Open(run) > 0); Cases.Current(run, path);
+      v := 0; REPEAT INC(v); fresh := TRUE; FOR i := 0 TO List.Count(path) - 1 DO IF ABS(List.Get(path, i)) = v THEN fresh := FALSE END END UNTIL fresh;
+      Cases.Divide(run, v); INC(divided); status := Cases.Ok
+    ELSIF status = Cases.LastUnfinished THEN
+      ASSERT(Cases.Open(run) = 0); limits.conflicts := 2 * limits.conflicts; limits.proofLength := 2 * limits.proofLength; INC(raised); status := Cases.Ok
+    END;
+    record := record + Cases.Unsaved(run)
+  UNTIL status # Cases.Ok;
+  ASSERT((raised > 0) & (divided > 100)); ASSERT(Cases.Describe(Cases.LastUnfinished) # Cases.Describe(Cases.Unfinished)); ASSERT(Cases.Finished(run) = 64 + divided); ASSERT(record = Cases.Record(run)); CheckEnd(run, f, status, FALSE)
+END Printed;
+
+PROCEDURE Piece(text: STRING; from, end: INTEGER): STRING;
+VAR part: STRING; i: INTEGER;
+BEGIN part := ""; FOR i := from TO end - 1 DO part := part + STR(text[i]) END
+RETURN part
+END Piece;
+
+PROCEDURE Refuse(f: F.Formula; record: STRING; want: INTEGER);
+VAR run: Cases.Run; split: List.List; before: STRING; at: INTEGER;
+BEGIN
+  List.Add(split, 2); Cases.Start(f, split, run); Cases.Divide(run, 1); before := Cases.Record(run);
+  ASSERT(Cases.Resume(run, record, at) = want); ASSERT((at >= 0) & (at <= LEN(record)));
+  ASSERT(Cases.Record(run) = before); ASSERT((Cases.Finished(run) = 0) & (Cases.Open(run) = 3))
+END Refuse;
+
+(* Refused, and a run at its start is as it was. *)
+PROCEDURE Forged(f: F.Formula; record: STRING);
+VAR run: Cases.Run; none: List.List; before: STRING; at: INTEGER;
+BEGIN
+  Cases.Start(f, none, run); before := Cases.Record(run); ASSERT(Cases.Resume(run, record, at) = Cases.Corrupt);
+  ASSERT((Cases.Record(run) = before) & (Cases.Finished(run) = 0) & (Cases.Open(run) = 1)); ASSERT((at >= LEN(before)) & (at < LEN(record)))
+END Forged;
+
+PROCEDURE CheckModel(VAR run: Cases.Run; want: Bits.Set);
+VAR model: Bits.Set;
+BEGIN ASSERT(Cases.Next(run) = Cases.Satisfiable); Cases.Model(run, model); ASSERT(Bits.Equal(model, want))
+END CheckModel;
+
+PROCEDURE Records;
+VAR f, g, h: F.Formula; run, part: Cases.Run; split: List.List; model: Bits.Set; full, head, bad, change: STRING; status, cut, at, i, took: INTEGER; divided: BOOLEAN;
+BEGIN
+  Pigeons(3, f); Cases.Busiest(f, 2, split); Cases.Start(f, split, run); head := Cases.Record(run);
+  ASSERT(Cases.Next(run) = Cases.Ok); Cases.Divide(run, 12); ASSERT(Finish(run) = Cases.Unsatisfiable); full := Cases.Record(run);
+  (* Cut anywhere: what is complete counts, and the rest is solved again. *)
+  FOR cut := 0 TO LEN(full) DO
+    bad := Piece(full, 0, cut); Cases.Start(f, split, part); status := Cases.Resume(part, bad, at);
+    IF status = Cases.Ok THEN ASSERT(at = -1); ASSERT((cut >= LEN(head)) & (Cases.Record(part) = bad)); INC(took)
+    ELSE
+      ASSERT(status = Cases.Truncated); ASSERT(at <= cut);
+      IF cut >= LEN(head) THEN ASSERT(Cases.Record(part) = Piece(full, 0, at)) ELSE ASSERT(Cases.Record(part) = head) END
+    END;
+    ASSERT(Cases.Finished(part) = Text.Count(bad, "\nend\n") - ORD(cut = LEN(full)));   (* the last one ends no case *)
+    IF cut MOD 7 = 0 THEN
+      divided := Text.Contains(Cases.Record(part), "divide"); CheckEnd(part, f, Finish(part), FALSE); ASSERT((Cases.Record(part) = full) = divided)
+    END
+  END;
+  ASSERT(took = Cases.Finished(run) + 3);                      (* after the start, each case, the division and the end *)
+  (* Change any character: it is refused, or what it says is still true. *)
+  FOR i := 0 TO LEN(full) - 1 DO
+    change := STR("0123 -d\nexm"[Random(11)]); bad := Piece(full, 0, i) + change + Piece(full, i + 1, LEN(full));
+    Cases.Start(f, split, part); status := Cases.Resume(part, bad, at);
+    IF bad = full THEN ASSERT(status = Cases.Ok)
+    ELSIF i < LEN(head) - LEN("split 1 2 0\n") THEN ASSERT(status = Cases.Foreign)
+    ELSIF (status = Cases.Ok) OR (status = Cases.Truncated) THEN CheckEnd(part, f, Finish(part), FALSE)
+    ELSE ASSERT(status = Cases.Corrupt); ASSERT(Cases.Record(part) = head)
+    END
+  END;
+  (* Another formula, even one that differs in a single sign. *)
+  List.Clear(split);
+  FOR i := 0 TO F.Length(f) - 1 DO
+    took := F.Literal(f, i); IF took = 0 THEN F.Clause(g, split); List.Clear(split) ELSE List.Add(split, took * (1 - 2 * ORD(i = 40))) END
+  END;
+  Refuse(f, head + "x\n", Cases.Corrupt);
+  Refuse(g, full, Cases.Foreign); Refuse(f, "hello\n", Cases.Foreign);
+  (* A formula with a model, with entries that claim there is none. *)
+  List.Clear(split); F.Either(h, 1, 2); Cases.Start(h, split, part); head := Cases.Record(part);
+  Forged(h, head + "case 0\n0\nend\n"); Forged(h, head + "case 0\nend\n"); Forged(h, head + "enough\n0\nend\n");
+  Forged(h, head + "case 0\n-1 0\n-2 0\n0\nend\n"); Forged(h, head + "model 0\n"); Forged(h, head + "model 99999 0\n");
+  Forged(h, head + "model 1 " + STR(0E9X) + " 0\n"); Forged(h, head + "divide 1 0\ndivide 1 0\n"); Forged(h, head + "divide 0\n");
+  Forged(h, head + "divide 99999999999999999999 0\n"); Forged(h, head + "divide -1 0\n"); Forged(h, head + "\n");
+  Forged(h, head + "split 1 0\n"); Forged(h, head + "divide  1 0\n");
+  FOR i := 1 TO F.Variables(h) DO Bits.Include(model, i) END;
+  bad := head + "model"; FOR i := 1 TO F.Variables(h) DO bad := bad + " " + Text.FromInt(i) END;
+  Cases.Start(h, split, part); ASSERT(Cases.Resume(part, bad + " 0\n", at) = Cases.Ok); CheckModel(part, model);
+  Forged(h, bad + " 0\n" + "case 0\n");
+  (* A proof that is right but has text after its end that no checker reads. *)
+  F.Require(f, 1); F.Require(f, -1); Cases.Start(f, split, part); head := Cases.Record(part);
+  Forged(f, head + "case 0\n0\nzzz\nend\n"); Forged(f, head + "case 0\n0\n1073741823 0\nend\n"); Forged(f, head + "case 0\n0\n18446744073709551617 0\nend\n"); Forged(f, head + "case 0\n0\n1\nend\n");
+  Forged(f, head + "case 0\n0\nd\nend\n"); Forged(f, head + "case 0\n0\n1  0\nend\n"); Forged(f, head + "case 0\n0\n1 -0\nend\n"); Forged(f, head + "case 0\n0\n1 0 \nend\n");
+  Cases.Start(f, split, part); ASSERT(Cases.Resume(part, head + "case 0\nend\n", at) = Cases.Ok); CheckEnd(part, f, Finish(part), FALSE)
+END Records;
+
+(* The largest variable that a formula can have stands in a record. The checker has no
+   table of that size and says so, before it asks for memory. *)
+PROCEDURE Largest;
+VAR f: F.Formula; run: Cases.Run; none: List.List; head: STRING; at: INTEGER;
+BEGIN
+  F.Declare(f, F.MaxVariables); F.Require(f, 1); F.Require(f, -1); Cases.Start(f, none, run); head := Cases.Record(run);
+  ASSERT(Cases.Resume(run, head + "case 0\n1073741822 -100000000 0\n0\nend\n", at) = Cases.TooLarge); ASSERT((at = LEN(head)) & (Cases.Record(run) = head));
+  Forged(f, head + "case 0\n1073741823 0\n0\nend\n"); Forged(f, head + "case 0\n-1073741823 0\n0\nend\n")
+END Largest;
+
+PROCEDURE main(): INTEGER;
+VAR f: F.Formula; run: Cases.Run; none: List.List;
+BEGIN
+  seed := 4711; Records; Largest; Small; Hard; Printed(5); Printed(20);
+  Cases.Start(f, none, run); ASSERT(Cases.Next(run) = Cases.Satisfiable)          (* nothing asked *)
+RETURN 0
+END main;
+END Main.

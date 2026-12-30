@@ -1,0 +1,616 @@
+(** Matrices of REAL of any size, as plain values. A matrix can be declared,
+   assigned, passed, kept in a record and forgotten, like a number. Nothing is
+   closed. A new variable is the matrix without rows and columns. A vector is a
+   matrix with one column. Rows and columns count from 0.
+
+   Results come last, and a result variable may also be an operand. An index
+   outside the matrix, or operands whose sizes do not fit, are mistakes in the
+   program: a line on stderr says which call and which sizes, and the program
+   stops as for a false ASSERT. Text and numbers from outside give a status.
+
+   Where `oberon doc` shows Matrix = Store.Matrix, Store and Grid are private modules
+   of this package. Use the name on the left. *)
+MODULE Numbers.Matrix;
+IMPORT Math, Text, Numeral := Text.Parse, Reals := Text.Real,
+  Fmt := Text.Fmt, N := Numbers, Functions := Numbers.Functions, Grid := Numbers.Internal.Grid, Store := Numbers.Internal.Store, Mistake := Numbers.Internal.Mistake, Lines := Numbers.Internal.Lines;
+
+CONST
+  (* As Numbers declares them *)
+  (** The call did what it says. All statuses here are those of Numbers, and Numbers.Text describes each in words. *)
+  Ok* = N.Ok;
+  (** An argument is outside of what the call takes, such as points out of order or a tolerance that is negative. *)
+  InvalidRange* = N.InvalidRange;
+  (** A number passes the largest REAL, or there would be more elements than MaxElements. *)
+  TooLarge* = N.TooLarge;
+  (** Finish: the last row is not full. Elsewhere: too few points or data. *)
+  TooFew* = N.TooFew;
+  (** An operand holds a NaN or an infinity. *)
+  NotFinite* = N.NotFinite;
+  (** There is no answer, as for a division by the polynomial 0. *)
+  Undefined* = N.Undefined;
+  (** The text is not a matrix. *)
+  Syntax* = N.Syntax;
+  (** The matrix is singular, or too close to it for a reliable answer. *)
+  Singular* = N.Singular;
+  (** The matrix is not symmetric to the last bit. *)
+  NotSymmetric* = N.NotSymmetric;
+  (** The matrix is not positive definite. *)
+  NotPositive* = N.NotPositive;
+  (** An iteration does not lead to a result. *)
+  NotSettled* = N.NotSettled;
+  (** The function has the same sign at both ends. *)
+  SameSign* = N.SameSign;
+  (** The system refuses the memory that the work would take. Nothing was changed. On macOS this cannot always be told before. *)
+  NoMemory* = N.NoMemory;
+  (** A limit was reached first, one that the caller set or that of `Defaults`. *)
+  Unfinished* = N.Unfinished;
+  (** The slopes given do not fit the values of the function. *)
+  Contradiction* = N.Contradiction;
+  (** The data do not tell all the parameters of a fit apart. *)
+  Undetermined* = N.Undetermined;
+  (** Eigenvalues were found, but one of those asked for may be missing. *)
+  NotCounted* = N.NotCounted;
+
+  (** The most elements a matrix can have: 34359738368, which take 256 GB. *)
+  MaxElements* = Grid.MaxCells;
+
+
+TYPE
+  (** A matrix of REAL of any size: a plain value that can be assigned, passed and kept in a record. A vector is one with one column. *)
+  Matrix* = Store.Matrix;
+
+  (** What `Map` does to each element. *)
+  Function* = PROCEDURE(x: REAL): REAL;
+
+  (** Gives `Fill` the element at a place. Rows and columns count from 0. *)
+  Cell* = PROCEDURE(row, column: INTEGER): REAL;
+  (** The same with numbers of your own in the context c, for `FillWith`. Numbers.Functions shows how a context is made. *)
+  CellWith* = PROCEDURE(row, column: INTEGER; VAR c: Functions.Context): REAL;
+  PlainCell = RECORD (Functions.Context) cell: Cell END;
+
+(* ---- Size ---- *)
+
+(** The number of rows. For a vector, that is the number of its elements. *)
+PROCEDURE Rows*(a: Matrix): INTEGER;
+RETURN Store.Rows(a)
+END Rows;
+
+(** The number of columns, 1 for a vector. *)
+PROCEDURE Columns*(a: Matrix): INTEGER;
+RETURN Store.Columns(a)
+END Columns;
+
+(* ---- Mistakes in the calling program ---- *)
+
+(** The size in words, such as "3 by 4". Numbers come from `Rows` and `Columns`. *)
+PROCEDURE Shape*(a: Matrix): STRING;
+RETURN Mistake.Shape(a)
+END Shape;
+
+PROCEDURE CheckRow(call: STRING; a: Matrix; row: INTEGER);
+BEGIN
+  IF (row < 0) OR (row >= Rows(a)) THEN
+    Mistake.Stop(call, "there is no row " + Text.FromInt(row) + ", the matrix is " + Shape(a))
+  END
+END CheckRow;
+
+PROCEDURE CheckColumn(call: STRING; a: Matrix; column: INTEGER);
+BEGIN
+  IF (column < 0) OR (column >= Columns(a)) THEN
+    Mistake.Stop(call, "there is no column " + Text.FromInt(column) + ", the matrix is " + Shape(a))
+  END
+END CheckColumn;
+
+(* ---- Making ---- *)
+
+PROCEDURE Fits(rows, columns: INTEGER): BOOLEAN;
+RETURN (columns = 0) OR (rows <= MaxElements DIV columns)
+END Fits;
+
+(** A matrix of this size that is 0 everywhere. A negative size, or more than MaxElements elements, stops the program. *)
+PROCEDURE Zero*(rows, columns: INTEGER; VAR result: Matrix);
+BEGIN
+  IF (rows < 0) OR (columns < 0) THEN Mistake.Stop("Matrix.Zero", "a size is negative")
+  ELSIF ~Fits(rows, columns) THEN
+    Mistake.Stop("Matrix.Zero", Text.FromInt(rows) + " by " + Text.FromInt(columns) + " is more than MaxElements")
+  END;
+  Store.Make(rows, columns, result)
+END Zero;
+
+(** The square matrix with n rows that has ones on its diagonal and zeros elsewhere. *)
+PROCEDURE Identity*(n: INTEGER; VAR result: Matrix);
+VAR g: Grid.Grid; i: INTEGER; a: Matrix;
+BEGIN
+  Zero(n, n, a); Grid.Open(g, n, n); DEFER Grid.Close(g);
+  FOR i := 0 TO n - 1 DO Grid.Put(g, i, i, 1.0) END;
+  Store.Save(g, FALSE, result)
+END Identity;
+
+(** A vector that holds a copy of the whole array. *)
+PROCEDURE FromArray*(values: ARRAY OF REAL; VAR result: Matrix);
+VAR g: Grid.Grid; i: INTEGER;
+BEGIN
+  Zero(LEN(values), 1, result); Grid.Open(g, LEN(values), 1); DEFER Grid.Close(g);
+  FOR i := 0 TO LEN(values) - 1 DO Grid.Put(g, i, 0, values[i]) END;
+  Store.Save(g, FALSE, result)
+END FromArray;
+
+(** A copy of the whole two-dimensional array. *)
+PROCEDURE FromRows*(values: ARRAY OF ARRAY OF REAL; VAR result: Matrix);
+VAR g: Grid.Grid; i, j: INTEGER;
+BEGIN
+  Zero(LEN(values), LEN(values[0]), result);
+  Grid.Open(g, LEN(values), LEN(values[0])); DEFER Grid.Close(g);
+  FOR i := 0 TO g.lines - 1 DO
+    FOR j := 0 TO g.size - 1 DO Grid.Put(g, i, j, values[i, j]) END
+  END;
+  Store.Save(g, FALSE, result)
+END FromRows;
+
+(* ---- Large ones ---- *)
+
+(** Every element is cell(row, column), asked for once, row by row. An element may
+   be a NaN or an infinity, as in the other calls that make a matrix: those with a
+   status then answer NotFinite, and IsFinite tells. *)
+PROCEDURE FillWith*(rows, columns: INTEGER; cell: CellWith; VAR c: Functions.Context; VAR result: Matrix);
+VAR g: Grid.Grid; i, j: INTEGER; empty: Matrix;
+BEGIN
+  Zero(rows, columns, empty); Grid.Open(g, rows, columns); DEFER Grid.Close(g);
+  FOR i := 0 TO rows - 1 DO FOR j := 0 TO columns - 1 DO Grid.Put(g, i, j, cell(i, j, c)) END END;
+  Store.Save(g, FALSE, result)
+END FillWith;
+
+PROCEDURE Pass(row, column: INTEGER; VAR c: Functions.Context): REAL;
+VAR x: REAL;
+BEGIN x := c(PlainCell).cell(row, column)
+RETURN x
+END Pass;
+
+(** The same for elements that need no context. *)
+PROCEDURE Fill*(rows, columns: INTEGER; cell: Cell; VAR result: Matrix);
+VAR c: PlainCell;
+BEGIN c.cell := cell; FillWith(rows, columns, Pass, c, result) END Fill;
+
+(* ---- Elements ---- *)
+
+(* These are called for every element. A text constant that is handed over is made
+   anew each time, which takes longer than the rest: so only when a check fails. *)
+PROCEDURE CheckPlace(call: INTEGER; a: Matrix; row, column: INTEGER);
+VAR name: STRING;
+BEGIN IF call = 0 THEN name := "Matrix.Get" ELSE name := "Matrix.Set" END; CheckRow(name, a, row); CheckColumn(name, a, column) END CheckPlace;
+
+(** The element at this place, counted from 0. A place outside the matrix stops the program. *)
+PROCEDURE Get*(a: Matrix; row, column: INTEGER): REAL;
+BEGIN IF (row < 0) OR (row >= Rows(a)) OR (column < 0) OR (column >= Columns(a)) THEN CheckPlace(0, a, row, column) END
+RETURN Store.At(a, row * Columns(a) + column)
+END Get;
+
+(** Change one element. To fill or change many, in any order, open a Numbers.Draft: Put
+   there costs the same for every size, and Set copies the piece of the matrix that
+   the element lies in, a 4th to a 64th of a large one, for each call. *)
+PROCEDURE Set*(VAR a: Matrix; row, column: INTEGER; value: REAL);
+BEGIN
+  IF (row < 0) OR (row >= Rows(a)) OR (column < 0) OR (column >= Columns(a)) THEN CheckPlace(1, a, row, column) END;
+  Store.Change(a, row * Columns(a) + column, value)
+END Set;
+
+PROCEDURE CheckItem(call: INTEGER; v: Matrix; i: INTEGER);
+VAR name: STRING;
+BEGIN
+  IF call = 0 THEN name := "Matrix.Item" ELSE name := "Matrix.SetItem" END;
+  IF (Columns(v) # 1) & (Rows(v) # 1) THEN Mistake.Stop(name, "a " + Shape(v) + " matrix is not a vector")
+  ELSE Mistake.Stop(name, "there is no element " + Text.FromInt(i) + ", the vector is " + Shape(v))
+  END
+END CheckItem;
+
+(** Element i of a matrix with one column or one row. *)
+PROCEDURE Item*(v: Matrix; i: INTEGER): REAL;
+BEGIN IF (Columns(v) # 1) & (Rows(v) # 1) OR (i < 0) OR (i >= Rows(v) * Columns(v)) THEN CheckItem(0, v, i) END
+RETURN Store.At(v, i)
+END Item;
+
+(** Change element i of a vector. To fill or change many, open a Numbers.Draft, or use
+   FromArray: like Set, every call copies a piece. That is 8 KB at most up to 65536
+   elements, 64 KB up to 524288 and 1 MB or more beyond. So 50000 calls on as many
+   elements take 0.3 s, and 100000 calls on 100000 elements 3 s. *)
+PROCEDURE SetItem*(VAR v: Matrix; i: INTEGER; value: REAL);
+BEGIN IF (Columns(v) # 1) & (Rows(v) # 1) OR (i < 0) OR (i >= Rows(v) * Columns(v)) THEN CheckItem(1, v, i) END; Store.Change(v, i, value) END SetItem;
+
+(* ---- Whole-matrix operations ---- *)
+
+(** Rows become columns. *)
+PROCEDURE Transpose*(a: Matrix; VAR result: Matrix);
+VAR g: Grid.Grid;
+BEGIN Store.Load(a, TRUE, g); DEFER Grid.Close(g); Store.Save(g, FALSE, result) END Transpose;
+
+PROCEDURE SameSize(call: STRING; a, b: Matrix);
+BEGIN IF (Rows(a) # Rows(b)) OR (Columns(a) # Columns(b)) THEN Mistake.Mismatch(call, a, b) END END SameSize;
+
+PROCEDURE Combine(a: Matrix; factor: REAL; b: Matrix; VAR result: Matrix);
+VAR g, h: Grid.Grid; i: INTEGER;
+BEGIN
+  Store.Load(a, FALSE, g); DEFER Grid.Close(g); Store.Load(b, FALSE, h); DEFER Grid.Close(h);
+  FOR i := 0 TO g.lines - 1 DO Grid.AddScaled(g, i, factor, h, i, 0) END;
+  Store.Save(g, FALSE, result)
+END Combine;
+
+(** a + b, element by element. Different sizes stop the program. *)
+PROCEDURE Add*(a, b: Matrix; VAR result: Matrix);
+BEGIN SameSize("Matrix.Add", a, b); Combine(a, 1.0, b, result) END Add;
+
+(** a - b, element by element. Different sizes stop the program. *)
+PROCEDURE Subtract*(a, b: Matrix; VAR result: Matrix);
+BEGIN SameSize("Matrix.Subtract", a, b); Combine(a, -1.0, b, result) END Subtract;
+
+(** a + factor * b, where each element is rounded twice. Different sizes stop the program. *)
+PROCEDURE AddScaled*(a: Matrix; factor: REAL; b: Matrix; VAR result: Matrix);
+BEGIN SameSize("Matrix.AddScaled", a, b); Combine(a, factor, b, result) END AddScaled;
+
+(** Every element times factor. *)
+PROCEDURE Scale*(factor: REAL; a: Matrix; VAR result: Matrix);
+VAR g: Grid.Grid; i: INTEGER;
+BEGIN
+  Store.Load(a, FALSE, g); DEFER Grid.Close(g);
+  FOR i := 0 TO g.lines - 1 DO Grid.Scale(g, i, factor, 0) END;
+  Store.Save(g, FALSE, result)
+END Scale;
+
+(** Every element x becomes f(x). *)
+PROCEDURE Map*(a: Matrix; f: Function; VAR result: Matrix);
+VAR g: Grid.Grid; i, j: INTEGER;
+BEGIN
+  Store.Load(a, FALSE, g); DEFER Grid.Close(g);
+  FOR i := 0 TO g.lines - 1 DO
+    FOR j := 0 TO g.size - 1 DO Grid.Put(g, i, j, f(Grid.Get(g, i, j))) END
+  END;
+  Store.Save(g, FALSE, result)
+END Map;
+
+(** The error of an element is at most n * 2^-53 times the sum of |a| * |b| that
+   makes it, for n columns of a. The product of a matrix and its transpose is
+   symmetric to the last bit. *)
+PROCEDURE Multiply*(a, b: Matrix; VAR result: Matrix);
+VAR g, h, r: Grid.Grid; i, k: INTEGER;
+BEGIN
+  IF Columns(a) # Rows(b) THEN Mistake.Mismatch("Matrix.Multiply", a, b) END;
+  Store.Load(a, FALSE, g); DEFER Grid.Close(g); Store.Load(b, FALSE, h); DEFER Grid.Close(h);
+  IF ~Fits(Rows(a), Columns(b)) THEN Mistake.Stop("Matrix.Multiply", "the product has more than MaxElements") END;
+  Grid.Open(r, Rows(a), Columns(b)); DEFER Grid.Close(r);
+  FOR i := 0 TO Rows(a) - 1 DO
+    FOR k := 0 TO Columns(a) - 1 DO Grid.AddScaled(r, i, Grid.Get(g, i, k), h, k, 0) END
+  END;
+  Store.Save(r, FALSE, result)
+END Multiply;
+
+(** The sum of the products of matching elements, added with about 32 digits
+   and rounded once at the end. Products outside 1.0E-290 to 1.0E+290 are added
+   in the ordinary way. *)
+PROCEDURE Dot*(a, b: Matrix): REAL;
+VAR g, h: Grid.Grid; i: INTEGER; hi, lo, plain, x: REAL;
+BEGIN
+  SameSize("Matrix.Dot", a, b);
+  Store.Load(a, FALSE, g); DEFER Grid.Close(g); Store.Load(b, FALSE, h); DEFER Grid.Close(h);
+  hi := 0.0; lo := 0.0; plain := 0.0;
+  FOR i := 0 TO g.lines - 1 DO
+    Grid.WideDot(g, i, h, i, hi, lo); plain := plain + Grid.Dot(g, i, h, i, 0, g.size)
+  END;
+  x := hi + lo; IF ~Math.IsFinite(x) THEN x := plain END
+RETURN x
+END Dot;
+
+(* ---- Parts ---- *)
+
+(** One row, as a matrix with one row. The index counts from 0, and one outside the matrix stops the program. *)
+PROCEDURE Row*(a: Matrix; row: INTEGER; VAR result: Matrix);
+VAR g, h: Grid.Grid;
+BEGIN
+  CheckRow("Matrix.Row", a, row); Store.Load(a, FALSE, g); DEFER Grid.Close(g);
+  Grid.Open(h, 1, Columns(a)); DEFER Grid.Close(h); Grid.Copy(h, 0, g, row, 0); Store.Save(h, FALSE, result)
+END Row;
+
+(** One column, as a vector. The index counts from 0, and one outside the matrix stops the program. *)
+PROCEDURE Column*(a: Matrix; column: INTEGER; VAR result: Matrix);
+VAR g, h: Grid.Grid;
+BEGIN
+  CheckColumn("Matrix.Column", a, column); Store.Load(a, TRUE, g); DEFER Grid.Close(g);
+  Grid.Open(h, 1, Rows(a)); DEFER Grid.Close(h); Grid.Copy(h, 0, g, column, 0); Store.Save(h, TRUE, result)
+END Column;
+
+(** The rows start .. start + count - 1. Rows that are not there stop the program. *)
+PROCEDURE TakeRows*(a: Matrix; start, count: INTEGER; VAR result: Matrix);
+VAR g, h: Grid.Grid; i: INTEGER;
+BEGIN
+  IF (start < 0) OR (count < 0) OR (start > Rows(a)) OR (count > Rows(a) - start) THEN
+    Mistake.Stop("Matrix.TakeRows", Text.FromInt(count) + " rows from row " + Text.FromInt(start) + " are not in a matrix of " + Shape(a))
+  END;
+  Store.Load(a, FALSE, g); DEFER Grid.Close(g); Grid.Open(h, count, Columns(a)); DEFER Grid.Close(h);
+  FOR i := 0 TO count - 1 DO Grid.Copy(h, i, g, start + i, 0) END;
+  Store.Save(h, FALSE, result)
+END TakeRows;
+
+(** Copy count rows, from row start on, to an array of your own: the element in row i
+   and column j goes to values[(i - start) * Columns(a) + j]. The array may be longer.
+   The rest of it stays as it was. The way back is Draft.PutRows.
+   Take many rows at once if you can. In a large matrix a call for fewer than some thousand
+   elements reads them one by one, like Get and Item. Large
+   blocks are read faster. *)
+PROCEDURE GetRows*(a: Matrix; start, count: INTEGER; VAR values: ARRAY OF REAL);
+VAR left: INTEGER;
+BEGIN
+  IF (start < 0) OR (count < 0) OR (start > Rows(a)) OR (count > Rows(a) - start) THEN
+    Mistake.Stop("Matrix.GetRows", Text.FromInt(count) + " rows from row " + Text.FromInt(start) + " are not in a matrix of " + Shape(a))
+  END;
+  left := count * Columns(a);
+  IF left > LEN(values) THEN
+    Mistake.Stop("Matrix.GetRows", Text.FromInt(left) + " elements do not fit into an array of " + Text.FromInt(LEN(values)))
+  END;
+  Store.Read(a, start * Columns(a), left, values)
+END GetRows;
+
+(** The columns start .. start + count - 1. Columns that are not there stop the program. *)
+PROCEDURE TakeColumns*(a: Matrix; start, count: INTEGER; VAR result: Matrix);
+VAR g, h: Grid.Grid; i: INTEGER;
+BEGIN
+  IF (start < 0) OR (count < 0) OR (start > Columns(a)) OR (count > Columns(a) - start) THEN
+    Mistake.Stop("Matrix.TakeColumns", Text.FromInt(count) + " columns from column " + Text.FromInt(start) + " are not in a matrix of " + Shape(a))
+  END;
+  Store.Load(a, TRUE, g); DEFER Grid.Close(g); Grid.Open(h, count, Rows(a)); DEFER Grid.Close(h);
+  FOR i := 0 TO count - 1 DO Grid.Copy(h, i, g, start + i, 0) END;
+  Store.Save(h, TRUE, result)
+END TakeColumns;
+
+(** a on top of b. Both have as many columns, else the program stops. *)
+PROCEDURE Stack*(a, b: Matrix; VAR result: Matrix);
+VAR g, h, r: Grid.Grid; i: INTEGER;
+BEGIN
+  IF Columns(a) # Columns(b) THEN Mistake.Mismatch("Matrix.Stack", a, b)
+  ELSIF ~Fits(Rows(a) + Rows(b), Columns(a)) THEN Mistake.Stop("Matrix.Stack", "the result has more than MaxElements")
+  END;
+  Store.Load(a, FALSE, g); DEFER Grid.Close(g); Store.Load(b, FALSE, h); DEFER Grid.Close(h);
+  Grid.Open(r, Rows(a) + Rows(b), Columns(a)); DEFER Grid.Close(r);
+  FOR i := 0 TO Rows(a) - 1 DO Grid.Copy(r, i, g, i, 0) END;
+  FOR i := 0 TO Rows(b) - 1 DO Grid.Copy(r, Rows(a) + i, h, i, 0) END;
+  Store.Save(r, FALSE, result)
+END Stack;
+
+(** a to the left of b. Both have as many rows, else the program stops. *)
+PROCEDURE Beside*(a, b: Matrix; VAR result: Matrix);
+VAR g, h, r: Grid.Grid; i: INTEGER;
+BEGIN
+  IF Rows(a) # Rows(b) THEN Mistake.Mismatch("Matrix.Beside", a, b)
+  ELSIF ~Fits(Rows(a), Columns(a) + Columns(b)) THEN Mistake.Stop("Matrix.Beside", "the result has more than MaxElements")
+  END;
+  Store.Load(a, TRUE, g); DEFER Grid.Close(g); Store.Load(b, TRUE, h); DEFER Grid.Close(h);
+  Grid.Open(r, Columns(a) + Columns(b), Rows(a)); DEFER Grid.Close(r);
+  FOR i := 0 TO Columns(a) - 1 DO Grid.Copy(r, i, g, i, 0) END;
+  FOR i := 0 TO Columns(b) - 1 DO Grid.Copy(r, Columns(a) + i, h, i, 0) END;
+  Store.Save(r, TRUE, result)
+END Beside;
+
+(** Replace one row by a matrix with one row and as many columns. *)
+PROCEDURE SetRow*(VAR a: Matrix; row: INTEGER; values: Matrix);
+VAR g, h: Grid.Grid;
+BEGIN
+  CheckRow("Matrix.SetRow", a, row);
+  IF (Rows(values) # 1) OR (Columns(values) # Columns(a)) THEN Mistake.Mismatch("Matrix.SetRow", a, values) END;
+  Store.Load(a, FALSE, g); DEFER Grid.Close(g); Store.Load(values, FALSE, h); DEFER Grid.Close(h);
+  Grid.Copy(g, row, h, 0, 0); Store.Save(g, FALSE, a)
+END SetRow;
+
+(** Replace one column by a vector with as many rows. *)
+PROCEDURE SetColumn*(VAR a: Matrix; column: INTEGER; values: Matrix);
+VAR g, h: Grid.Grid;
+BEGIN
+  CheckColumn("Matrix.SetColumn", a, column);
+  IF (Columns(values) # 1) OR (Rows(values) # Rows(a)) THEN Mistake.Mismatch("Matrix.SetColumn", a, values) END;
+  Store.Load(a, TRUE, g); DEFER Grid.Close(g); Store.Load(values, TRUE, h); DEFER Grid.Close(h);
+  Grid.Copy(g, column, h, 0, 0); Store.Save(g, TRUE, a)
+END SetColumn;
+
+(** The main diagonal as a vector. *)
+PROCEDURE Diagonal*(a: Matrix; VAR result: Matrix);
+VAR g: Grid.Grid; i, n: INTEGER;
+BEGIN
+  n := Math.Min(Rows(a), Columns(a)); Grid.Open(g, 1, n); DEFER Grid.Close(g);
+  FOR i := 0 TO n - 1 DO Grid.Put(g, 0, i, Store.At(a, i * Columns(a) + i)) END;
+  Store.Save(g, TRUE, result)
+END Diagonal;
+
+(** The square matrix with this vector on its diagonal. *)
+PROCEDURE FromDiagonal*(v: Matrix; VAR result: Matrix);
+VAR g: Grid.Grid; i, n: INTEGER;
+BEGIN
+  n := Rows(v) * Columns(v);
+  IF (Rows(v) # 1) & (Columns(v) # 1) & (n > 0) THEN Mistake.Stop("Matrix.FromDiagonal", "a " + Shape(v) + " matrix is not a vector")
+  ELSIF ~Fits(n, n) THEN Mistake.Stop("Matrix.FromDiagonal", "the result has more than MaxElements")
+  END;
+  Grid.Open(g, n, n); DEFER Grid.Close(g);
+  FOR i := 0 TO n - 1 DO Grid.Put(g, i, i, Store.At(v, i)) END;
+  Store.Save(g, FALSE, result)
+END FromDiagonal;
+
+(* ---- Questions ---- *)
+
+(** TRUE if the sizes and all elements are equal. A NaN equals nothing. *)
+PROCEDURE Equal*(a, b: Matrix): BOOLEAN;
+VAR g, h: Grid.Grid; i, j: INTEGER; same: BOOLEAN;
+BEGIN
+  same := (Rows(a) = Rows(b)) & (Columns(a) = Columns(b));
+  IF same THEN
+    Store.Load(a, FALSE, g); DEFER Grid.Close(g); Store.Load(b, FALSE, h); DEFER Grid.Close(h);
+    FOR i := 0 TO g.lines - 1 DO
+      FOR j := 0 TO g.size - 1 DO same := same & (Grid.Get(g, i, j) = Grid.Get(h, i, j)) END
+    END
+  END
+RETURN same
+END Equal;
+
+(** The largest magnitude, or NaN if there is a NaN. 0 for an empty matrix. *)
+PROCEDURE Largest*(a: Matrix): REAL;
+RETURN Store.Largest(a)
+END Largest;
+
+(** TRUE if no element is a NaN or an infinity. *)
+PROCEDURE IsFinite*(a: Matrix): BOOLEAN;
+RETURN Math.IsFinite(Largest(a))
+END IsFinite;
+
+(** TRUE if the matrix is square and equals its transpose to the last bit. `Multiply` makes such a matrix of one and its transpose. For
+    another that is symmetric but for rounding, take the mean of it and its transpose. *)
+PROCEDURE IsSymmetric*(a: Matrix): BOOLEAN;
+VAR t: Matrix;
+BEGIN Transpose(a, t)
+RETURN Equal(a, t)
+END IsSymmetric;
+
+(** The length of a vector, or the Frobenius norm: the root of the sum of
+   squares. It does not overflow or underflow unless the result does. *)
+PROCEDURE Norm*(a: Matrix): REAL;
+VAR g: Grid.Grid; i, n: INTEGER; most, hi, lo, x: REAL;
+BEGIN
+  most := Largest(a); x := most;
+  IF (most > 0.0) & Math.IsFinite(most) THEN
+    Store.Load(a, FALSE, g); DEFER Grid.Close(g); n := Lines.Exponent(most); hi := 0.0; lo := 0.0;
+    FOR i := 0 TO g.lines - 1 DO
+      Lines.ScaleLine(g, i, -n); Grid.WideDot(g, i, g, i, hi, lo)
+    END;
+    x := Math.Sqrt(hi + lo); PACK(x, n)
+  END
+RETURN x
+END Norm;
+
+PROCEDURE LargestTotal(a: Matrix; byColumn: BOOLEAN): REAL;
+VAR g: Grid.Grid; i: INTEGER; x, most: REAL;
+BEGIN
+  Store.Load(a, byColumn, g); DEFER Grid.Close(g); most := 0.0;
+  FOR i := 0 TO g.lines - 1 DO x := Grid.Total(g, i); IF (x > most) OR (x # x) THEN most := x END END
+RETURN most
+END LargestTotal;
+
+(** The largest sum of magnitudes in a column. *)
+PROCEDURE ColumnNorm*(a: Matrix): REAL;
+RETURN LargestTotal(a, TRUE)
+END ColumnNorm;
+
+(** The largest sum of magnitudes in a row. *)
+PROCEDURE RowNorm*(a: Matrix): REAL;
+RETURN LargestTotal(a, FALSE)
+END RowNorm;
+
+(* ---- Text ---- *)
+
+(** The matrix that a text describes. Rows are separated by a semicolon or a line break, elements by blanks or a comma: "1 2.5; -3 4e2".
+    Blank lines, and a separator at the end, are ignored. An empty text is the empty matrix. A number is written as in Oberon, but a whole
+    number needs no point.
+
+    Syntax if the text is not a matrix, or if its rows are not equally long. TooLarge if a number passes the largest REAL. Then errorAt is the
+    place in the text, counted in bytes of UTF-8, and result stays as it was. After Ok errorAt is -1. *)
+PROCEDURE Parse*(text: STRING; VAR result: Matrix; VAR errorAt: INTEGER): INTEGER;
+VAR s: BYTES; at, status, code, rows, columns, column, count, pass, start, where: INTEGER;
+    g: Grid.Grid; scan: Reals.Scanner; x: REAL; comma: BOOLEAN;
+
+  PROCEDURE Fail(why, place: INTEGER);
+  BEGIN IF status = Ok THEN status := why; where := place END END Fail;
+
+  PROCEDURE EndRow;
+  BEGIN
+    IF comma THEN Fail(Syntax, at)
+    ELSIF column > 0 THEN
+      IF rows = 0 THEN columns := column ELSIF column # columns THEN Fail(Syntax, at) END;
+      INC(rows); column := 0
+    END
+  END EndRow;
+
+BEGIN
+  s := Text.Encode(text); status := Ok; where := -1; columns := 0;
+  FOR pass := 1 TO 2 DO                         (* count and check, then store. LIMITS.md#counts-of-the-method *)
+    IF status = Ok THEN
+      IF pass = 2 THEN Grid.Open(g, rows, columns) END;
+      at := 0; rows := 0; column := 0; count := 0; comma := FALSE;
+      WHILE (at < LEN(s)) & (status = Ok) DO
+        code := s[at];
+        IF (code = 32) OR (code = 9) OR (code = 13) THEN INC(at)
+        ELSIF (code = 59) OR (code = 10) THEN EndRow; INC(at)
+        ELSIF code = 44 THEN
+          IF comma OR (column = 0) THEN Fail(Syntax, at) END;
+          comma := TRUE; INC(at)
+        ELSE
+          start := at; Reals.Start(scan, at);
+          WHILE (at < LEN(s)) & (s[at] # 32) & (s[at] # 9) & (s[at] # 13) & (s[at] # 10) & (s[at] # 59) & (s[at] # 44) DO
+            IF Reals.Feed(scan, s[at]) THEN END; INC(at)
+          END;
+          code := Reals.Finish(scan, x, where);
+          IF code = Numeral.Ok THEN
+            where := -1; INC(count);
+            IF count > MaxElements THEN Fail(TooLarge, start)
+            ELSIF pass = 2 THEN Grid.Put(g, rows, column, x)
+            END;
+            INC(column); comma := FALSE
+          ELSIF code = Numeral.Overflow THEN Fail(TooLarge, start)
+          ELSE start := where; Fail(Syntax, start)
+          END
+        END
+      END;
+      IF status = Ok THEN EndRow END
+    END
+  END;
+  IF status = Ok THEN Store.Save(g, FALSE, result) END;
+  Grid.Close(g); errorAt := where
+RETURN status
+END Parse;
+
+(** x as text. It also takes what Text.FromReal stops the program for: "Infinity",
+   which stands for "not known" in the errors of this library, "-Infinity" and
+   "NaN". *)
+PROCEDURE Number*(x: REAL): STRING;
+VAR text: STRING;
+BEGIN
+  IF Math.IsFinite(x) THEN text := Text.FromReal(x)
+  ELSIF x > 0.0 THEN text := "Infinity" ELSIF x < 0.0 THEN text := "-Infinity" ELSE text := "NaN"
+  END
+RETURN text
+END Number;
+
+(** On one line, with the shortest digits that Parse reads back to the same
+   finite numbers: "1.0 2.5; -3.0 400.0". *)
+PROCEDURE Format*(a: Matrix): STRING;
+VAR text, part: STRING; i, j: INTEGER;
+BEGIN
+  FOR i := 0 TO Rows(a) - 1 DO
+    part := ""; IF i > 0 THEN part := "; " END;
+    FOR j := 0 TO Columns(a) - 1 DO
+      IF j > 0 THEN part := part + " " END;
+      part := part + Number(Store.At(a, i * Columns(a) + j))
+    END;
+    text := text + part
+  END
+RETURN text
+END Format;
+
+(** For reading: one line for each row, with aligned columns and up to 18
+   digits after the point. *)
+PROCEDURE Layout*(a: Matrix; places: INTEGER): STRING;
+VAR text, line, item: STRING; i, j, width: INTEGER; style: Fmt.Style; pass: INTEGER; x: REAL;
+BEGIN
+  IF (places < 0) OR (places > Fmt.MaxPlaces) THEN Mistake.Stop("Matrix.Layout", "places must be from 0 to 18") END;
+  width := 0;
+  FOR pass := 1 TO 2 DO  (* LIMITS.md#counts-of-the-method *)
+    FOR i := 0 TO Rows(a) - 1 DO
+      line := "";
+      FOR j := 0 TO Columns(a) - 1 DO
+        x := Store.At(a, i * Columns(a) + j); Fmt.Default(style);
+        IF Math.IsFinite(x) THEN ASSERT(Fmt.Fixed(x, places, style, item) = Fmt.Ok) ELSE item := Number(x) END;
+        IF pass = 1 THEN width := Math.Max(width, LEN(item))
+        ELSE
+          IF j > 0 THEN line := line + "  " END;
+          WHILE LEN(item) < width DO item := " " + item END;
+          line := line + item
+        END
+      END;
+      IF pass = 2 THEN IF i > 0 THEN line := "\n" + line END; text := text + line END
+    END
+  END
+RETURN text
+END Layout;
+
+END Numbers.Matrix.

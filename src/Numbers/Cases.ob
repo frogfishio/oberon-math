@@ -1,0 +1,483 @@
+(** Splits a hard formula into cases that are solved one by one, and keeps a
+    record in plain text, so that a search that was stopped can go on later.
+    A case gives some variables a value. When every case is shown to have no
+    model, one more proof is needed: that no model lies outside of the cases.
+    It is found by the solver and read by Numbers.Proof like all others, so
+    nothing rests on how this module makes the cases. If one were left out,
+    that last proof would fail or a model would be found.
+    A record begins with the formula itself. Every proof and model in it is
+    checked again when it is read. *)
+MODULE Numbers.Cases;
+IMPORT Common := Numbers, Sentences := Numbers.Text, Numbers.BitSet, Numbers.List, Numbers.Internal.Vector, Numbers.Formula, Numbers.DIMACS, Numbers.SAT, Numbers.Proof, Text;
+
+CONST
+  (** Next: one more case has no model, and there is more to do. Step also: a case was divided, or more was allowed. *)
+  Ok* = Common.Ok;
+  (** Model has a model of the formula, which was checked. *)
+  Satisfiable* = SAT.Satisfiable;
+  (** Every case and that they are enough was proved, and the proofs were checked. *)
+  Unsatisfiable* = SAT.Unsatisfiable;
+  (** A limit was reached: Divide the case, or allow more. The proof of a case can also be too long for its checker, and then only Divide helps.
+      Resume: the checker reached its limit, which neither changes. Solve it anew from Start. *)
+  Unfinished* = Common.Unfinished;
+  (** Next: every case is finished, and a limit was reached while showing that they are enough. There is nothing left to divide.
+      Allow more. If it was the checker of the proof that gave up, that does not help either: start again with other cases. So end a loop that
+      allows more at some limit, as Step does. *)
+  LastUnfinished* = 59;
+  (** The case is too large for the solver, as SAT.TooLarge, or there is no model and the formula is too large for the checker, as Proof.TooLarge.
+      Or its clauses come close to Formula.MaxLength. Divide does not help. *)
+  TooLarge* = Common.TooLarge;
+  (** There is no memory for the tables of the solver or of the checker. If a proof or the record cannot grow, the program traps, and that
+      can come first. Here limits.proof changes nothing: every proof is kept. *)
+  NoMemory* = Common.NoMemory;
+  (** An answer did not pass its check: a fault in the library. *)
+  Internal* = Common.Internal;
+  (** Resume: the record is about another formula, or no record. *)
+  Foreign* = 52;
+  (** Resume: an entry is wrong, or its proof is. *)
+  Corrupt* = Common.Corrupt;
+  (** Resume: the last entry was cut off, and those before it were taken. *)
+  Truncated* = Common.Truncated;
+  (** The most variables that Start can split by. *)
+  MaxSplit* = 62;  (* LIMITS.md#variables-to-split-by *)
+  LeastRaise = 100;  (* LIMITS.md#least-raise-of-the-conflicts *)
+  Title = "oberon cases 1\n";
+
+TYPE
+  (** A search that is split into cases, with all that it has proved so far. A plain value: a copy goes on by itself. Record and
+      Resume keep it in a file. *)
+  Run* = RECORD
+    formula, rest: Formula.Formula;                (* rest: with a clause that rules out each finished case *)
+    split, path: List.List;
+    finished, state, saved: INTEGER; all: BOOLEAN; (* all: every case is finished *)
+    model: BitSet.Set; text: STRING
+  END;
+
+  Writer = RECORD text: STRING; block: ARRAY 4096 OF CHAR; used: INTEGER END;  (* LIMITS.md#blocks-of-text-and-bytes *)
+
+(** What a status of this module means, in a sentence for a person. *)
+PROCEDURE Describe*(status: INTEGER): STRING;
+VAR text: STRING;
+BEGIN
+  IF status = Ok THEN text := "There are more cases to solve."
+  ELSIF status = Satisfiable THEN text := "The formula has a model."
+  ELSIF status = Unsatisfiable THEN text := "The formula has no model."
+  ELSIF status = Unfinished THEN text := "A limit was reached before the case was solved or its proof checked."
+  ELSIF status = LastUnfinished THEN text := "Every case is finished, but a limit was reached while showing that they are enough."
+  ELSIF status = TooLarge THEN text := "The formula is too large for the solver, or for the checker of proofs."
+  ELSIF status = Internal THEN text := "An answer did not pass its check. This is a fault in the library."
+  ELSIF status = Foreign THEN text := "The record is not about this formula."
+  ELSIF status = Corrupt THEN text := "The record is damaged."
+  ELSIF status = Truncated THEN text := "The end of the record is missing."
+  ELSE text := Sentences.Describe(status)
+  END
+RETURN text
+END Describe;
+
+(* ---- Text ---- *)
+
+PROCEDURE Give(VAR text: STRING): STRING;            (* the only reference, so + can extend it in place *)
+VAR result: STRING;
+BEGIN result := text; text := ""
+RETURN result
+END Give;
+
+PROCEDURE Flush(VAR w: Writer);
+BEGIN w.block[w.used] := 0X; w.used := 0; w.text := Give(w.text) + STR(w.block)
+END Flush;
+
+PROCEDURE Put(VAR w: Writer; c: CHAR);
+BEGIN IF w.used = LEN(w.block) - 1 THEN Flush(w) END; w.block[w.used] := c; INC(w.used)
+END Put;
+
+PROCEDURE PutText(VAR w: Writer; text: STRING);
+VAR i: INTEGER;
+BEGIN FOR i := 0 TO LEN(text) - 1 DO Put(w, text[i]) END
+END PutText;
+
+PROCEDURE Part(text: STRING; from, end: INTEGER): STRING;
+VAR w: Writer; i: INTEGER;
+BEGIN FOR i := from TO end - 1 DO Put(w, text[i]) END; Flush(w)
+RETURN w.text
+END Part;
+
+(* "case 1 -2 0" *)
+PROCEDURE Entry(word: STRING; values: List.List): STRING;
+VAR text: STRING;
+BEGIN text := word + " "; IF List.Count(values) > 0 THEN text := text + (List.Format(values) + " ") END
+RETURN text + "0\n"
+END Entry;
+
+(* The values, if line is exactly an entry with this word. *)
+PROCEDURE ReadEntry(line, word: STRING; VAR values: List.List): BOOLEAN;
+VAR scan: Text.Scanner; item: STRING; value, at: INTEGER; good: BOOLEAN; empty: List.List;
+BEGIN
+  values := empty; value := 1; good := (line # "") & Text.Fields(Part(line, 0, LEN(line) - 1), " ", scan); IF good THEN good := Text.NextField(scan, item) END;
+  WHILE good & (value # 0) DO
+    good := Text.NextField(scan, item); IF good THEN good := Text.ParseInt(item, value, at) = 0 END;
+    IF good & (value # 0) THEN List.Add(values, value) END
+  END
+RETURN good & (Entry(word, values) = line)
+END ReadEntry;
+
+(* ---- The cases ---- *)
+
+(* The literals in path that stay when it is cut to this many. *)
+PROCEDURE CutTo(VAR path: List.List; count: INTEGER);
+VAR new: List.List; i: INTEGER;
+BEGIN FOR i := 0 TO count - 1 DO List.Add(new, List.Get(path, i)) END; path := new
+END CutTo;
+
+(* Go on to the case after the one in hand. *)
+PROCEDURE Advance(VAR run: Run);
+VAR depth, i, literal: INTEGER;
+BEGIN
+  depth := List.Count(run.path); INC(run.finished);
+  WHILE (depth > 0) & (List.Get(run.path, depth - 1) < 0) DO DEC(depth) END;
+  IF depth = 0 THEN run.all := TRUE; CutTo(run.path, 0)
+  ELSE
+    literal := List.Get(run.path, depth - 1); CutTo(run.path, depth - 1); List.Add(run.path, -literal);
+    FOR i := depth TO List.Count(run.split) - 1 DO List.Add(run.path, List.Get(run.split, i)) END
+  END
+END Advance;
+
+(* What the case in hand asks: the formula with its values, or in the end the
+   formula without all finished cases. *)
+PROCEDURE Question(run: Run; VAR f: Formula.Formula);
+VAR i: INTEGER;
+BEGIN
+  IF run.all THEN f := run.rest
+  ELSE f := run.formula; FOR i := 0 TO List.Count(run.path) - 1 DO Formula.Require(f, List.Get(run.path, i)) END
+  END
+END Question;
+
+PROCEDURE CheckVariable(f: Formula.Formula; path: List.List; variable: INTEGER): BOOLEAN;
+VAR i: INTEGER; fresh: BOOLEAN;
+BEGIN
+  fresh := (variable >= 1) & (variable <= Formula.Variables(f));
+  FOR i := 0 TO List.Count(path) - 1 DO IF ABS(List.Get(path, i)) = variable THEN fresh := FALSE END END
+RETURN fresh
+END CheckVariable;
+
+PROCEDURE SetSplit(VAR run: Run; variables: List.List): BOOLEAN;
+VAR i: INTEGER; good: BOOLEAN; path: List.List;
+BEGIN
+  good := List.Count(variables) <= MaxSplit; i := 0;
+  WHILE good & (i < List.Count(variables)) DO
+    good := CheckVariable(run.formula, path, List.Get(variables, i)); IF good THEN List.Add(path, List.Get(variables, i)) END; INC(i)
+  END;
+  IF good THEN run.split := variables; run.path := path; run.text := Title + DIMACS.Format(run.formula) + Entry("split", variables) END
+RETURN good
+END SetSplit;
+
+(** A search for a model of f with a case for each way to give these variables
+    values: 2 to the power of their number. They must be different variables of
+    f, at most MaxSplit. With none there is one case. *)
+PROCEDURE Start*(f: Formula.Formula; variables: List.List; VAR run: Run);
+VAR new: Run; good: BOOLEAN;
+BEGIN new.formula := f; Formula.Adopt(new.formula); new.rest := new.formula; good := SetSplit(new, variables); ASSERT(good); run := new
+END Start;
+
+(** The variables that occur most often in f, up to count of them: a fair choice
+    if you know of no better one. *)
+PROCEDURE Busiest*(f: Formula.Formula; count: INTEGER; VAR variables: List.List);
+VAR uses: Vector.Vector; i, v, best: INTEGER; new: List.List;
+BEGIN
+  ASSERT(count >= 0); ASSERT(Vector.Reserve(uses, Formula.Variables(f) + 1)); FOR v := 0 TO Formula.Variables(f) DO Vector.Add(uses, 0) END;
+  FOR i := 0 TO Formula.Length(f) - 1 DO v := ABS(Formula.Literal(f, i)); IF v > 0 THEN Vector.Set(uses, v, Vector.Get(uses, v) + 1) END END;
+  best := 1;
+  WHILE (List.Count(new) < count) & (best > 0) DO
+    best := 0; FOR v := 1 TO Formula.Variables(f) DO IF Vector.Get(uses, v) > Vector.Get(uses, best) THEN best := v END END;
+    IF best > 0 THEN List.Add(new, best); Vector.Set(uses, best, 0) END
+  END;
+  Vector.Free(uses); variables := new
+END Busiest;
+
+(** Cases that are not finished. *)
+PROCEDURE Open*(run: Run): INTEGER;
+VAR i, count: INTEGER;
+BEGIN
+  count := ORD((run.state = Ok) & ~run.all);
+  IF count = 1 THEN
+    FOR i := 0 TO List.Count(run.path) - 1 DO
+      IF List.Get(run.path, i) < 0 THEN                (* the second case of two *)
+      ELSIF i < List.Count(run.split) THEN count := count + LSL(1, List.Count(run.split) - 1 - i) ELSE INC(count)
+      END
+    END
+  END
+RETURN count
+END Open;
+
+(** Cases that are finished: each was shown to have no model. *)
+PROCEDURE Finished*(run: Run): INTEGER;
+RETURN run.finished
+END Finished;
+
+(** The literals of the case in hand. *)
+PROCEDURE Current*(run: Run; VAR literals: List.List);
+BEGIN literals := run.path
+END Current;
+
+(** Split the case in hand into two by the value of one more variable. A case
+    must be open, as it is after Unfinished from Next, and the variable not have a value in it. Else the program stops. *)
+PROCEDURE Divide*(VAR run: Run; variable: INTEGER);
+VAR one: List.List;
+BEGIN
+  ASSERT((run.state = Ok) & ~run.all & CheckVariable(run.formula, run.path, variable));
+  List.Add(run.path, variable); List.Add(one, variable); run.text := Give(run.text) + Entry("divide", one)
+END Divide;
+
+(** The true variables of a model of the formula. The answer must be Satisfiable. *)
+PROCEDURE Model*(run: Run; VAR model: BitSet.Set);
+BEGIN ASSERT(run.state = Satisfiable); model := run.model
+END Model;
+
+(* ---- Finishing cases ---- *)
+
+(* The literals of the case still fit into the formula, and the clause that rules it out into rest. *)
+PROCEDURE Fits(run: Run): BOOLEAN;
+RETURN run.all OR (Formula.Length(run.rest) + 2 * List.Count(run.path) < Formula.MaxLength)
+END Fits;
+
+(* Take this proof for the case in hand, or for the end, if it is right. *)
+PROCEDURE TakeProof(VAR run: Run; proof: STRING; VAR errorAt: INTEGER): INTEGER;
+VAR f: Formula.Formula; status: INTEGER;
+BEGIN
+  IF Fits(run) THEN Question(run, f); status := Proof.Check(f, proof, errorAt) ELSE status := TooLarge END;
+  IF status = Proof.Ok THEN
+    IF run.all THEN run.text := Give(run.text) + "enough\n"; run.state := Unsatisfiable
+    ELSE run.text := Give(run.text) + Entry("case", run.path); Formula.NotAll(run.rest, run.path); Advance(run)
+    END;
+    run.text := Give(run.text) + (proof + "end\n")
+  END
+RETURN status
+END TakeProof;
+
+(* The checker says nothing about the proof. Its three statuses for that are those of this module. *)
+PROCEDURE GaveUp(status: INTEGER): BOOLEAN;
+RETURN (status = Unfinished) OR (status = TooLarge) OR (status = NoMemory)
+END GaveUp;
+
+PROCEDURE TakeModel(VAR run: Run; model: BitSet.Set): BOOLEAN;
+VAR good: BOOLEAN; true: List.List; v: INTEGER;
+BEGIN
+  good := Formula.Satisfied(run.formula, model);
+  IF good THEN
+    v := BitSet.Next(model, 0); WHILE v # BitSet.None DO List.Add(true, v); v := BitSet.Next(model, v) END;
+    run.model := model; run.state := Satisfiable; run.text := Give(run.text) + Entry("model", true)
+  END
+RETURN good
+END TakeModel;
+
+(* NextWithin. Reason is that of the solver, or 0 if it was not the solver that stopped. *)
+PROCEDURE Work(VAR run: Run; limits: SAT.Limits; VAR reason: INTEGER): INTEGER;
+VAR f: Formula.Formula; answer: SAT.Answer; bounds: SAT.Limits; verdict, status, at: INTEGER;
+BEGIN
+  reason := 0; status := run.state; IF (status = Ok) & ~Fits(run) THEN status := TooLarge
+  ELSIF status = Ok THEN
+    Question(run, f); bounds := limits; bounds.proof := TRUE; verdict := SAT.SolveWithin(f, bounds, answer); reason := answer.reason;
+    IF verdict = SAT.Satisfiable THEN IF TakeModel(run, answer.model) THEN status := Satisfiable ELSE status := Internal END
+    ELSIF verdict = SAT.Unsatisfiable THEN
+      status := TakeProof(run, answer.proof, at);
+      IF status = Ok THEN status := run.state ELSIF ~GaveUp(status) THEN status := Internal END
+    ELSIF answer.reason = SAT.NoMemory THEN status := NoMemory
+    ELSIF answer.reason = SAT.TooLarge THEN status := TooLarge
+    ELSIF answer.reason = SAT.Internal THEN status := Internal
+    ELSE status := Unfinished
+    END;
+    IF run.all & (status = Unfinished) THEN status := LastUnfinished END
+  END
+RETURN status
+END Work;
+
+(** The same as Next, within limits. *)
+PROCEDURE NextWithin*(VAR run: Run; limits: SAT.Limits): INTEGER;
+VAR reason: INTEGER;
+RETURN Work(run, limits, reason)
+END NextWithin;
+
+(** Solve the case in hand, or when all are finished, show that they are enough.
+    Call it until the status is not Ok. After Satisfiable or Unsatisfiable it
+    does nothing more. Unless the status is one of these three, the run is
+    unchanged. Step does the same and goes on after a limit by itself.
+    The limits are those of SAT.Defaults. *)
+PROCEDURE Next*(VAR run: Run): INTEGER;
+VAR limits: SAT.Limits;
+BEGIN SAT.Defaults(limits)
+RETURN NextWithin(run, limits)
+END Next;
+
+(* More conflicts than before, and never above most, which is the larger one and above 0. *)
+PROCEDURE Raised(conflicts, most: INTEGER): INTEGER;
+VAR more: INTEGER;
+BEGIN
+  IF conflicts < 0 THEN conflicts := 0 END;
+  IF conflicts < LeastRaise THEN more := LeastRaise ELSE more := conflicts END;
+  IF most - conflicts > more THEN most := conflicts + more END
+RETURN most
+END Raised;
+
+(** One turn of a long search that decides by itself how to go on: NextWithin, and then
+    - after Unfinished it divides the case by a variable that has no value in it, and answers Ok;
+    - after LastUnfinished it allows twice as many conflicts, at least 100 more and at most `most`, and answers Ok.
+    Call it until the status is not Ok, and save Unsaved after each call. That comes to an end: Unfinished is the answer only if the case has
+    a value for every variable that occurs, and LastUnfinished only if limits.conflicts has reached `most`, or if more conflicts are no help.
+    If `most` is not above limits.conflicts, 0 and less too, it never allows more. A case itself never gets more.
+    More conflicts are no help when the last proof gets longer than limits.proofLength or when the checker gives up. The length stays as you set
+    it, for it is memory: 4 bytes for each character. If you have the memory, set more and call again.
+    Limits.conflicts keeps the raised number, and nothing else in limits is changed. So a second search with the same record of limits starts with
+    more than the first: give each search a copy of its own.
+    Which variable it takes is the same each time, but may change in a later version. The record says which it was, so it can still be read. *)
+PROCEDURE Step*(VAR run: Run; VAR limits: SAT.Limits; most: INTEGER): INTEGER;
+VAR status, reason, i: INTEGER; busy: List.List;
+BEGIN
+  status := Work(run, limits, reason);
+  IF status = Unfinished THEN
+    Busiest(run.formula, List.Count(run.path) + 1, busy); i := 0;
+    WHILE (i < List.Count(busy)) & ~CheckVariable(run.formula, run.path, List.Get(busy, i)) DO INC(i) END;
+    IF i < List.Count(busy) THEN Divide(run, List.Get(busy, i)); status := Ok END
+  ELSIF (status = LastUnfinished) & (reason = SAT.ConflictLimit) & (limits.conflicts < most) & (most > 0) THEN
+    limits.conflicts := Raised(limits.conflicts, most); status := Ok
+  END
+RETURN status
+END Step;
+
+(* ---- The record ---- *)
+
+(** The whole record. Write it to a new file. *)
+PROCEDURE Record*(VAR run: Run): STRING;
+BEGIN run.saved := LEN(run.text)
+RETURN run.text
+END Record;
+
+(** What was added to the record since the last call of Record, Unsaved or
+    Resume. Append it to the file after each Next, Divide and Step. After Resume the file must be what Resume took: if that was Truncated, or if there
+    was no file, write Record to it first. *)
+PROCEDURE Unsaved*(VAR run: Run): STRING;
+VAR from: INTEGER;
+BEGIN from := run.saved; run.saved := LEN(run.text)
+RETURN Part(run.text, from, LEN(run.text))
+END Unsaved;
+
+(* Where the line that starts at "at" ends, after its end mark, or -1. *)
+PROCEDURE LineEnd(text: STRING; at: INTEGER): INTEGER;
+BEGIN WHILE (at < LEN(text)) & (text[at] # 0AX) DO INC(at) END; IF at < LEN(text) THEN INC(at) ELSE at := -1 END
+RETURN at
+END LineEnd;
+
+(* The proof has only lines as the solver writes them: "3 -4 0" or "d 3 -4 0", with
+   variables that a formula can have. *)
+PROCEDURE Plain(proof: STRING): BOOLEAN;
+VAR at, digits, value: INTEGER; good, zero, minus: BOOLEAN;
+BEGIN
+  at := 0; good := (proof = "") OR (proof[LEN(proof) - 1] = 0AX);
+  WHILE good & (at < LEN(proof)) DO
+    IF proof[at] = "d" THEN INC(at); good := proof[at] = " "; INC(at) END;
+    zero := FALSE;
+    WHILE good & ~zero DO                              (* the end of a line stops the count of digits *)
+      minus := FALSE; IF at < LEN(proof) THEN minus := proof[at] = "-" END; INC(at, ORD(minus));
+      digits := 0; value := 0; zero := at < LEN(proof); IF zero THEN zero := proof[at] = "0" END;
+      WHILE (at < LEN(proof)) & (value <= Formula.MaxVariables) & (proof[at] >= "0") & (proof[at] <= "9") DO value := 10 * value + ORD(proof[at]) - ORD("0"); INC(at); INC(digits) END;
+      good := (at < LEN(proof)) & (digits > 0) & (value <= Formula.MaxVariables) & (~zero OR (digits = 1) & ~minus);
+      IF good THEN good := proof[at] = CHR(32 - 22 * ORD(zero)); INC(at) END
+    END
+  END
+RETURN good
+END Plain;
+
+(** Go on from a record of the same formula. The run is one from Start with that
+    formula. It takes over the split and all that was finished, once every proof
+    and model has been checked again, which takes about as long as finding them.
+    Truncated: all complete entries were taken. Replace the file by Record before you append to it. An empty text is Truncated too.
+    Only one program at a time may use a file. Two of them spoil the record, and nothing here can notice it.
+    Any other status than Ok leaves the run unchanged.
+    The checker reads a proof up to the contradiction, so what somebody added behind it is taken as well, if it looks like
+    a proof. Unsatisfiable is still right then, but FullProof may be refused by a checker.
+    ErrorAt is where the entry at fault starts, or a character that no record has. *)
+PROCEDURE Resume*(VAR run: Run; record: STRING; VAR errorAt: INTEGER): INTEGER;
+VAR new: Run; head, line, word: STRING; at, end, body, last, i, status, check: INTEGER; values: List.List; model: BitSet.Set; good: BOOLEAN;
+BEGIN
+  errorAt := -1; status := Ok; head := Title + DIMACS.Format(run.formula); at := 0; new := run;
+  IF Text.StartsWith(record, head) THEN i := LEN(head); WHILE (i < LEN(record)) & (record[i] < 7FX) DO INC(i) END;
+    IF i < LEN(record) THEN status := Corrupt; at := i ELSE at := LEN(head) END
+  ELSIF Text.StartsWith(head, record) THEN status := Truncated
+  ELSE status := Foreign
+  END;
+  IF (status = Ok) & (LineEnd(record, at) = -1) THEN status := Truncated END;
+  IF status = Ok THEN
+    end := LineEnd(record, at); new.formula := run.formula; new.rest := run.formula; new.finished := 0; new.state := Ok; new.all := FALSE;
+    IF ReadEntry(Part(record, at, end), "split", values) THEN IF SetSplit(new, values) THEN at := end ELSE status := Corrupt END ELSE status := Corrupt END
+  END;
+  WHILE (status = Ok) & (at < LEN(record)) DO
+    end := LineEnd(record, at); IF end = -1 THEN line := "" ELSE line := Part(record, at, end) END;
+    IF end = -1 THEN status := Truncated
+    ELSIF new.state # Ok THEN status := Corrupt        (* nothing comes after the answer *)
+    ELSIF new.all & (line = "enough\n") OR ~new.all & (line = Entry("case", new.path)) THEN
+      body := end; last := body; end := LineEnd(record, last);
+      WHILE (end # -1) & ((end - last # 4) OR (record[last] # "e")) DO last := end; end := LineEnd(record, last) END;
+      IF end = -1 THEN status := Truncated
+      ELSIF (Part(record, last, end) # "end\n") OR ~Plain(Part(record, body, last)) THEN status := Corrupt
+      ELSE
+        check := TakeProof(new, Part(record, body, last), i);
+        IF GaveUp(check) THEN status := check ELSIF check # Ok THEN status := Corrupt END
+      END
+    ELSIF ReadEntry(line, "divide", values) THEN
+      good := ~new.all & (List.Count(values) = 1); IF good THEN good := CheckVariable(new.formula, new.path, List.Get(values, 0)) END;
+      IF good THEN Divide(new, List.Get(values, 0)) ELSE status := Corrupt END
+    ELSIF ReadEntry(line, "model", values) THEN
+      BitSet.Clear(model); good := TRUE;
+      FOR i := 0 TO List.Count(values) - 1 DO
+        IF (List.Get(values, i) >= 1) & (List.Get(values, i) <= Formula.Variables(run.formula)) THEN BitSet.Include(model, List.Get(values, i)) ELSE good := FALSE END
+      END;
+      IF good THEN good := TakeModel(new, model) END; IF ~good THEN status := Corrupt END
+    ELSE status := Corrupt
+    END;
+    IF status = Ok THEN at := end END
+  END;
+  IF status # Ok THEN errorAt := at END;
+  IF (status = Ok) OR (status = Truncated) THEN new.saved := LEN(new.text); run := new END
+RETURN status
+END Resume;
+
+(* ---- One proof ---- *)
+
+(** One DRAT proof that the formula of this run has no model, for Proof.Check
+    or any other checker. The answer must be Unsatisfiable. In the proof of a
+    case each clause gets the negated literals of the case added, which makes it
+    follow from the formula alone. This holds for proofs by RUP, which the
+    solver writes. Clauses that hold because of the case itself are left out. *)
+PROCEDURE FullProof*(run: Run): STRING;
+VAR w: Writer; at, end, literal, sign, i, k: INTEGER; line: STRING; path, clause: List.List; holds, delete, twice: BOOLEAN;
+
+  PROCEDURE Negated;                                 (* the clause that rules out the case *)
+  VAR i: INTEGER;
+  BEGIN FOR i := 0 TO List.Count(path) - 1 DO PutText(w, Text.FromInt(-List.Get(path, i))); Put(w, " ") END; Put(w, "0"); Put(w, 0AX)
+  END Negated;
+
+BEGIN
+  ASSERT(run.state = Unsatisfiable); at := LEN(Title + DIMACS.Format(run.formula)); at := LineEnd(run.text, at);
+  WHILE at < LEN(run.text) DO
+    end := LineEnd(run.text, at); line := Part(run.text, at, end);
+    IF line[0] = "e" THEN IF line = "end\n" THEN Negated ELSE List.Clear(path) END                    (* "end" or "enough" *)
+    ELSIF Text.StartsWith(line, "case") THEN ASSERT(ReadEntry(line, "case", path))
+    ELSIF Text.StartsWith(line, "divide") THEN                                                        (* nothing to prove *)
+    ELSE
+      List.Clear(clause); holds := FALSE; delete := line[0] = "d"; i := ORD(delete); literal := 1;
+      WHILE literal # 0 DO
+        WHILE line[i] <= " " DO INC(i) END; sign := 1; IF line[i] = "-" THEN sign := -1; INC(i) END; literal := 0;
+        WHILE line[i] > " " DO literal := 10 * literal + ORD(line[i]) - ORD("0"); INC(i) END;
+        literal := sign * literal; twice := literal = 0;
+        FOR k := 0 TO List.Count(path) - 1 DO IF literal = List.Get(path, k) THEN holds := TRUE ELSIF literal = -List.Get(path, k) THEN twice := TRUE END END;
+        IF ~twice THEN List.Add(clause, literal) END
+      END;
+      IF ~holds THEN
+        IF delete THEN PutText(w, "d ") END;
+        FOR k := 0 TO List.Count(clause) - 1 DO PutText(w, Text.FromInt(List.Get(clause, k))); Put(w, " ") END; Negated
+      END
+    END;
+    at := end
+  END;
+  Flush(w)
+RETURN w.text
+END FullProof;
+END Numbers.Cases.

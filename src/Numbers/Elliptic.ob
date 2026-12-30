@@ -1,0 +1,353 @@
+(** Elliptic integrals and the elliptic functions of Jacobi, for real arguments.
+
+   Every m here is the parameter, and k = Sqrt(m) is the modulus. Books and programs that write
+   K(k) mean the modulus: pass k * k. With the modulus 0.5, K is 1.6857...:
+
+     quarter := E.K(0.25)
+
+   while E.K(0.5) = 1.8540... belongs to the modulus 0.7071... m is any REAL up to 1, also below
+   0. phi is the amplitude, an angle in radians.
+
+   No call traps. A NaN argument, or one outside the stated domain, gives a NaN. *)
+MODULE Numbers.Elliptic;
+IMPORT Math, N := Numbers, W := Numbers.Internal.Wide, X := Numbers.Internal.Scaled;
+
+CONST
+  Close = 0.0001;          (* the series of Carlson have 32 digits for a spread below this. LIMITS.md#changes-of-formula *)
+  MaxPeriods = 1.0E+15;    (* beyond it 32 digits of K do not tell where in its period an argument lies. LIMITS.md#periods-of-an-elliptic-function *)
+
+(* ---- The symmetric forms of Carlson ---- *)
+
+PROCEDURE Step(x, y, z: X.Number; VAR a, b, c, l: X.Number);      (* the roots, and l = ab + bc + ca *)
+VAR s, t: X.Number;
+BEGIN X.Root(x, a); X.Root(y, b); X.Root(z, c); X.Plus(a, b, s); X.Times(s, c, s); X.Times(a, b, t); X.Plus(s, t, l) END Step;
+
+PROCEDURE Quarter(VAR x: X.Number; l: X.Number);      (* (x + l) / 4 *)
+BEGIN X.Plus(x, l, x); IF x.r.hi # 0.0 THEN x.n := x.n - 2 END END Quarter;
+
+PROCEDURE Away(x, a: X.Number; VAR r: W.Real);      (* 1 - x / a *)
+VAR t: X.Number;
+BEGIN X.Less(x, t); X.Plus(a, t, t); X.Over(t, a, t); r := t.r; W.Scale(r, Math.Max(-500, t.n)) END Away;
+
+PROCEDURE Larger(a, b: REAL): REAL;
+BEGIN IF b > a THEN a := b END RETURN a END Larger;
+
+(* s := s + a b above / below *)
+PROCEDURE Gather(VAR s: W.Real; a, b: W.Real; above, below: REAL);
+VAR t: W.Real;
+BEGIN W.Multiply(a, b, t); W.MultiplyReal(t, above, t); W.DivideReal(t, below, t); W.Add(s, t, s) END Gather;
+
+(* RF(x, y, z) for values of at least 0, at most one of them 0. Each step makes the spread at
+   least four times smaller in the end. The series lacks its terms of order 8 in the spread. *)
+PROCEDURE First(x0, y0, z0: X.Number; VAR r: X.Number);
+VAR x, y, z, p, q, s, l, m, three: X.Number; a, b, c, e2, e3, sum, one, t: W.Real; far: REAL;
+BEGIN
+  W.Set(1.0, 0.0, one); X.Set(3.0, three); x := x0; y := y0; z := z0;
+  REPEAT
+    Step(x, y, z, p, q, s, l); Quarter(x, l); Quarter(y, l); Quarter(z, l);
+    X.Plus(x, y, m); X.Plus(m, z, m); X.Over(m, three, m); Away(x, m, a); Away(y, m, b);
+    far := Larger(ABS(a.hi), Larger(ABS(b.hi), ABS(a.hi + b.hi)))
+  UNTIL far < Close;
+  W.Add(a, b, c); W.Negate(c, c); W.Multiply(a, b, e3); W.Multiply(c, c, e2); W.Subtract(e3, e2, e2); W.Multiply(e3, c, e3);
+  sum := one; Gather(sum, e2, one, -1.0, 10.0); Gather(sum, e3, one, 1.0, 14.0); W.Multiply(e2, e2, t); Gather(sum, t, one, 1.0, 24.0); Gather(sum, e2, e3, -3.0, 44.0);
+  Gather(sum, t, e2, -5.0, 208.0); Gather(sum, e3, e3, 3.0, 104.0); Gather(sum, t, e3, 1.0, 16.0);
+  X.Root(m, m); X.Take(sum, p); X.Over(p, m, r)
+END First;
+
+(* RJ(x, y, z, p) for x, y, z as above and p > 0. For p = z it is RD(x, y, z). *)
+PROCEDURE Third(x0, y0, z0, p0: X.Number; VAR r: X.Number);
+VAR x, y, z, p, a, b, c, s, l, m, d, w, t, total, unit, five: X.Number; e, f, g, u, one, sum, e2, e3, e4, e5, u2, u3, v: W.Real; far: REAL; n: INTEGER; same: BOOLEAN;
+BEGIN
+  W.Set(1.0, 0.0, one); X.Set(1.0, unit); X.Set(5.0, five); X.Set(0.0, total); n := 0; x := x0; y := y0; z := z0; p := p0; same := (p.r.hi = z.r.hi) & (p.r.lo = z.r.lo) & (p.n = z.n);
+  REPEAT
+    (* total + 4^-n / d RC(1, 2 s (p + l) / d) for s = sqrt(p) and d = (s + a) (s + b) (s + c).
+       The argument of RC is 1 for p = z. It is mostly written with a difference, which loses digits. *)
+    Step(x, y, z, a, b, c, l); X.Root(p, s);
+    X.Plus(s, a, a); X.Plus(s, b, b); X.Plus(s, c, c); X.Times(a, b, d); X.Times(d, c, d); X.Over(unit, d, t);
+    IF ~same THEN X.Plus(p, l, w); X.Times(w, s, w); INC(w.n); X.Over(w, d, w); First(unit, w, w, w); X.Times(t, w, t) END;
+    t.n := t.n - 2 * n; X.Plus(total, t, total); INC(n);
+    Quarter(x, l); Quarter(y, l); Quarter(z, l); Quarter(p, l);
+    X.Plus(x, y, m); X.Plus(m, z, m); X.Plus(m, p, m); X.Plus(m, p, m); X.Over(m, five, m);
+    Away(x, m, e); Away(y, m, f); Away(z, m, g); Away(p, m, u);
+    far := Larger(ABS(e.hi), Larger(ABS(f.hi), Larger(ABS(g.hi), ABS(u.hi))))
+  UNTIL far < Close;
+  (* e2 = ef + eg + fg - 3 u^2, e3 = efg + 2 e2 u + 4 u^3, e4 = (2 efg + e2 u + 3 u^3) u, e5 = efg u^2 *)
+  W.Multiply(u, u, u2); W.Multiply(u2, u, u3); W.Multiply(e, f, e2); W.Multiply(e2, g, v); Gather(e2, e, g, 1.0, 1.0); Gather(e2, f, g, 1.0, 1.0); Gather(e2, u2, one, -3.0, 1.0);
+  e3 := v; Gather(e3, e2, u, 2.0, 1.0); Gather(e3, u3, one, 4.0, 1.0);
+  W.Set(0.0, 0.0, e4); Gather(e4, v, u, 2.0, 1.0); Gather(e4, e2, u2, 1.0, 1.0); Gather(e4, u3, u, 3.0, 1.0); W.Multiply(v, u2, e5);
+  W.Multiply(e2, e2, v); sum := one; Gather(sum, e2, one, -3.0, 14.0); Gather(sum, e3, one, 1.0, 6.0); Gather(sum, v, one, 9.0, 88.0); Gather(sum, e4, one, -3.0, 22.0);
+  Gather(sum, e2, e3, -9.0, 52.0); Gather(sum, e5, one, 3.0, 26.0); Gather(sum, v, e2, -1.0, 16.0); Gather(sum, e3, e3, 3.0, 40.0); Gather(sum, e2, e4, 3.0, 20.0);
+  Gather(sum, v, e3, 45.0, 272.0); Gather(sum, e3, e4, -9.0, 68.0); Gather(sum, e2, e5, -9.0, 68.0);
+  X.Root(m, t); X.Times(t, m, t); X.Take(sum, w); X.Over(w, t, w); w.n := w.n - 2 * n; X.Set(6.0, t); X.Times(total, t, total); X.Plus(w, total, r)
+END Third;
+
+PROCEDURE AreFit(x, y, z: REAL): BOOLEAN;
+BEGIN RETURN (x >= 0.0) & (y >= 0.0) & (z >= 0.0) & (x <= N.MaxReal) & (y <= N.MaxReal) & (z <= N.MaxReal) END AreFit;
+
+(** Carlson's RF. It has no parameter m; K(m) is CarlsonF(0.0, 1.0 - m, 1.0). It is half
+   the integral of 1 / sqrt((t + x) (t + y) (t + z)) over t from 0 to infinity, for finite x, y, z
+   of at least 0. CarlsonF(1.0, 2.0, 4.0) = 0.6850858166334359. Infinity if two of them are 0. *)
+PROCEDURE CarlsonF*(x, y, z: REAL): REAL;
+VAR r: REAL; a, b, c: X.Number;
+BEGIN
+  IF ~AreFit(x, y, z) THEN r := N.NaN ELSIF ORD(x = 0.0) + ORD(y = 0.0) + ORD(z = 0.0) >= 2 THEN r := N.Infinity
+  ELSE X.Set(x, a); X.Set(y, b); X.Set(z, c); First(a, b, c, a); r := X.Value(a)
+  END
+RETURN r
+END CarlsonF;
+
+(** Carlson's RC(x, y) = CarlsonF(x, y, y), for x of at least 0 and y above 0.
+   CarlsonC(1.0, 2.0) = 0.7853981633974483, which is pi / 4. Infinity for y = 0. *)
+PROCEDURE CarlsonC*(x, y: REAL): REAL;
+BEGIN RETURN CarlsonF(x, y, y) END CarlsonC;
+
+(** Carlson's RJ, 3/2 of the integral of 1 / ((t + p) sqrt((t + x) (t + y) (t + z))) over t from
+   0 to infinity, for finite x, y, z of at least 0 and p above 0. CarlsonJ(1.0, 2.0, 4.0, 3.0) =
+   0.26377357847854027. Infinity for p = 0, or if two of the others are 0. *)
+PROCEDURE CarlsonJ*(x, y, z, p: REAL): REAL;
+VAR r: REAL; a, b, c, d: X.Number;
+BEGIN
+  IF ~AreFit(x, y, z) OR ~AreFit(p, 0.0, 0.0) THEN r := N.NaN ELSIF (p = 0.0) OR (ORD(x = 0.0) + ORD(y = 0.0) + ORD(z = 0.0) >= 2) THEN r := N.Infinity
+  ELSE X.Set(x, a); X.Set(y, b); X.Set(z, c); X.Set(p, d); Third(a, b, c, d, a); r := X.Value(a)
+  END
+RETURN r
+END CarlsonJ;
+
+(** Carlson's RD(x, y, z) = CarlsonJ(x, y, z, z), in which z has a place of its own.
+   CarlsonD(1.0, 2.0, 4.0) = 0.21838072549338966. *)
+PROCEDURE CarlsonD*(x, y, z: REAL): REAL;
+BEGIN RETURN CarlsonJ(x, y, z, z) END CarlsonD;
+
+(* ---- Complete integrals ---- *)
+
+PROCEDURE Rest(m: REAL; VAR r: X.Number);      (* 1 - m, to 32 digits *)
+VAR a: X.Number;
+BEGIN X.Set(1.0, r); X.Set(-m, a); X.Plus(r, a, r) END Rest;
+
+(* K(m) = RF(0, 1 - m, 1), for m < 1. *)
+PROCEDURE WholeF(m: REAL; VAR r: X.Number);
+VAR zero, one, a: X.Number;
+BEGIN X.Set(0.0, zero); X.Set(1.0, one); Rest(m, a); First(zero, a, one, r) END WholeF;
+
+(* E(m) = (1 - m) (RD(0, 1 - m, 1) + RD(0, 1, 1 - m)) / 3, where nothing cancels. *)
+PROCEDURE WholeE(m: REAL; VAR r: X.Number);
+VAR zero, one, a, b, c: X.Number;
+BEGIN X.Set(0.0, zero); X.Set(1.0, one); Rest(m, a); Third(zero, a, one, one, b); Third(zero, one, a, a, c); X.Plus(b, c, b); X.Times(a, b, b); X.Set(3.0, c); X.Over(b, c, r) END WholeE;
+
+(** The complete integral of the first kind for the parameter m, k = Sqrt(m): the integral of
+   1 / sqrt(1 - m sin^2 t) from 0 to pi / 2. K(0.25) = 1.685750354812596. m is up to 1, and at 1
+   the result is infinity. *)
+PROCEDURE K*(m: REAL): REAL;
+VAR y: REAL; a: X.Number;
+BEGIN
+  IF ~(m <= 1.0) THEN y := N.NaN ELSIF m = 1.0 THEN y := N.Infinity ELSIF m = -N.Infinity THEN y := 0.0
+  ELSE WholeF(m, a); y := X.Value(a)
+  END
+RETURN y
+END K;
+
+(** The complete integral of the second kind for the parameter m, k = Sqrt(m): the integral of
+   sqrt(1 - m sin^2 t) from 0 to pi / 2. E(0.25) = 1.4674622093394272. m is up to 1. An ellipse
+   with the half axes a >= b has the circumference 4 a E(1 - (b / a)^2). *)
+PROCEDURE E*(m: REAL): REAL;
+VAR y: REAL; a: X.Number;
+BEGIN
+  IF ~(m <= 1.0) THEN y := N.NaN ELSIF m = 1.0 THEN y := 1.0 ELSIF m = -N.Infinity THEN y := N.Infinity
+  ELSE WholeE(m, a); y := X.Value(a)
+  END
+RETURN y
+END E;
+
+(* The integral of 1 / ((1 - n sin^2 t) sqrt(1 - m sin^2 t)) from 0 to an angle with the sine s
+   and the cosine c, for n < 1 and m < 1. With x, y, z = c^2, 1 - m s^2, 1 and the two numbers
+   p = 1 - n s^2 and q, for which (p - c^2) (q - c^2) = (y - c^2) (1 - c^2), it is
+     s (s^2 RJ(p) + (q - c^2) RJ(q)) / 3 + s c RC(y, p q),
+   where nothing cancels, also for n far below 0. *)
+PROCEDURE PartOfPi(n, m: REAL; s, c: X.Number; VAR r: X.Number);
+VAR one, ss, cc, y, p, q, t, u, v: X.Number;
+BEGIN
+  X.Set(1.0, one); X.Times(s, s, ss); X.Times(c, c, cc);
+  Rest(m, y); X.Times(y, ss, t); X.Plus(cc, t, y);             (* 1 - m s^2 = c^2 + (1 - m) s^2 *)
+  Rest(n, p); X.Over(t, p, u); X.Plus(cc, u, q); X.Times(p, ss, p); X.Plus(cc, p, p);
+  Third(cc, y, one, p, v); X.Times(v, ss, v); Third(cc, y, one, q, t); X.Times(t, u, t); X.Plus(v, t, v); X.Set(3.0, t); X.Over(v, t, v);
+  IF c.r.hi > 0.0 THEN X.Times(p, q, t); First(y, t, t, t); X.Times(t, c, t); X.Plus(v, t, v) END;
+  X.Times(v, s, r)
+END PartOfPi;
+
+(** The complete integral of the third kind for the parameter m, k = Sqrt(m): the integral of
+   1 / ((1 - n sin^2 t) sqrt(1 - m sin^2 t)) from 0 to pi / 2. n, the characteristic, comes first.
+   Some books give it the other sign. CompletePi(0.5, 0.25) = 2.4136715042011945. n and m are up
+   to 1. Infinity where one of them is 1. *)
+PROCEDURE CompletePi*(n, m: REAL): REAL;
+VAR y: REAL; zero, one, a: X.Number;
+BEGIN
+  IF ~(m <= 1.0) OR ~(n <= 1.0) THEN y := N.NaN ELSIF (m = -N.Infinity) OR (n = -N.Infinity) THEN IF (m = 1.0) OR (n = 1.0) THEN y := N.NaN ELSE y := 0.0 END
+  ELSIF (m = 1.0) OR (n = 1.0) THEN y := N.Infinity
+  ELSE X.Set(0.0, zero); X.Set(1.0, one); PartOfPi(n, m, one, zero, a); y := X.Value(a)
+  END
+RETURN y
+END CompletePi;
+
+(* ---- Incomplete integrals ---- *)
+
+(* phi = j pi + t with t from -pi/2 to pi/2: s and c for the sine and cosine of |t|, and j,
+   which is wide, since phi may be far: up to there phi / pi would leave the range on the way. *)
+PROCEDURE Split(phi: REAL; VAR s, c: X.Number; VAR j: X.Number; VAR negative: BOOLEAN);
+VAR a, b, pi: W.Real; p: X.Number; q: REAL; k: INTEGER;
+BEGIN      (* phi > 0 *)
+  IF phi < 1.0E-20 THEN X.Set(phi, s); X.Set(1.0, c); X.Set(0.0, j); negative := FALSE  (* LIMITS.md#parts-too-small-to-count *)
+  ELSE
+    W.SinCos(phi, a, b); W.Set(W.PiHi, W.PiLo, pi);
+    IF phi < 1.0E+15 THEN
+      q := phi / N.Pi; k := FLOOR(q + 0.5);
+      IF ODD(k) # (b.hi < 0.0) THEN IF q > FLT(k) THEN INC(k) ELSE DEC(k) END END;      (* the sign of the cosine decides beside pi / 2 *)
+      X.Set(FLT(k), j)
+    ELSE X.Set(phi, j); X.Set(-N.Atan(a.hi / b.hi), p); X.Plus(j, p, j); X.Take(pi, p); X.Over(j, p, j)
+    END;
+    negative := (a.hi < 0.0) # (b.hi < 0.0); IF a.hi < 0.0 THEN W.Negate(a, a) END; IF b.hi < 0.0 THEN W.Negate(b, b) END;
+    X.Take(a, s); X.Take(b, c)
+  END
+END Split;
+
+(* c^2 and 1 - m s^2, for m <= 1 *)
+PROCEDURE Squares(m: REAL; s, c: X.Number; VAR x, y: X.Number);
+VAR t: X.Number;
+BEGIN X.Times(c, c, x); Rest(m, y); X.Times(s, s, t); X.Times(y, t, y); X.Plus(x, y, y) END Squares;
+
+PROCEDURE PartOfF(m: REAL; s, c: X.Number; VAR r: X.Number);
+VAR one, x, y: X.Number;
+BEGIN X.Set(1.0, one); Squares(m, s, c, x, y); First(x, y, one, x); X.Times(x, s, r) END PartOfF;
+
+PROCEDURE PartOfE(m: REAL; s, c: X.Number; VAR r: X.Number);
+VAR one, x, y, f, d, t: X.Number;
+BEGIN
+  X.Set(1.0, one); Squares(m, s, c, x, y); First(x, y, one, f); Third(x, y, one, one, d);
+  X.Times(d, s, d); X.Times(d, s, d); X.Set(-m, t); X.Times(d, t, d); X.Set(3.0, t); X.Over(d, t, d); X.Plus(f, d, f); X.Times(f, s, r)
+END PartOfE;
+
+(* 2 j whole + part *)
+PROCEDURE Together(j: X.Number; negative: BOOLEAN; whole: X.Number; VAR part: X.Number);
+VAR t: X.Number;
+BEGIN IF negative THEN X.Less(part, part) END; IF j.r.hi # 0.0 THEN t := j; X.Times(t, whole, t); INC(t.n); X.Plus(t, part, part) END END Together;
+
+(** The integral of the first kind for the parameter m, k = Sqrt(m): the integral of
+   1 / sqrt(1 - m sin^2 t) from 0 to phi. F(1.0, 0.25) = 1.0373561200021773. phi is any angle and
+   m up to 1. For m = 1 the result is infinite from pi / 2 on. *)
+PROCEDURE F*(phi, m: REAL): REAL;
+VAR y: REAL; s, c, a, whole, j: X.Number; negative: BOOLEAN;
+BEGIN
+  IF (phi # phi) OR ~(m <= 1.0) THEN y := N.NaN ELSIF phi = 0.0 THEN y := phi
+  ELSIF N.IsInfinite(phi) THEN IF m = -N.Infinity THEN y := N.NaN ELSE y := phi END ELSIF m = -N.Infinity THEN y := 0.0 * phi
+  ELSE
+    Split(ABS(phi), s, c, j, negative);
+    IF (m = 1.0) & (j.r.hi # 0.0) THEN y := N.Infinity
+    ELSE PartOfF(m, s, c, a); X.Set(0.0, whole); IF j.r.hi # 0.0 THEN WholeF(m, whole) END; Together(j, negative, whole, a); y := X.Value(a)
+    END;
+    IF phi < 0.0 THEN y := -y END
+  END
+RETURN y
+END F;
+
+(** The integral of the second kind for the parameter m, k = Sqrt(m): the integral of
+   sqrt(1 - m sin^2 t) from 0 to phi. IncompleteE(1.0, 0.25) = 0.9648764542686274. phi is any
+   angle and m up to 1. *)
+PROCEDURE IncompleteE*(phi, m: REAL): REAL;
+VAR y: REAL; s, c, a, whole, j: X.Number; negative: BOOLEAN;
+BEGIN
+  IF (phi # phi) OR ~(m <= 1.0) THEN y := N.NaN ELSIF phi = 0.0 THEN IF m = -N.Infinity THEN y := N.NaN ELSE y := phi END
+  ELSIF N.IsInfinite(phi) THEN y := phi ELSIF m = -N.Infinity THEN y := -m; IF phi < 0.0 THEN y := m END
+  ELSE
+    Split(ABS(phi), s, c, j, negative); IF m = 1.0 THEN a := s; X.Set(1.0, whole) ELSE PartOfE(m, s, c, a); X.Set(0.0, whole); IF j.r.hi # 0.0 THEN WholeE(m, whole) END END;
+    Together(j, negative, whole, a); y := X.Value(a); IF phi < 0.0 THEN y := -y END
+  END
+RETURN y
+END IncompleteE;
+
+(** The integral of the third kind for the parameter m, k = Sqrt(m): the integral of
+   1 / ((1 - n sin^2 t) sqrt(1 - m sin^2 t)) from 0 to phi, with the characteristic n first.
+   IncompletePi(0.5, 1.0, 0.25) = 1.2280144143162206. phi is any angle, m is up to 1, and n is any
+   finite REAL. For n = 1 or m = 1 the result is infinite from pi / 2 on. For n above 1 the
+   integrand has a pole, and for phi beyond it the result is a NaN. *)
+PROCEDURE IncompletePi*(n, phi, m: REAL): REAL;
+VAR y: REAL; s, c, a, b, whole, one, zero, j: X.Number; negative: BOOLEAN;
+BEGIN
+  IF (n # n) OR (phi # phi) OR ~(m <= 1.0) OR N.IsInfinite(n) OR N.IsInfinite(m) OR N.IsInfinite(phi) THEN y := N.NaN ELSIF phi = 0.0 THEN y := phi
+  ELSE
+    Split(ABS(phi), s, c, j, negative); X.Set(1.0, one); X.Set(0.0, zero);
+    IF (n < 1.0) & (m = 1.0) & (j.r.hi # 0.0) THEN y := N.Infinity
+    ELSIF n < 1.0 THEN
+      PartOfPi(n, m, s, c, a); whole := zero; IF j.r.hi # 0.0 THEN PartOfPi(n, m, one, zero, whole) END; Together(j, negative, whole, a); y := X.Value(a)
+    ELSE      (* RF + n s^2 / 3 RJ(1 - n s^2), before the pole. For n = 1 the integrand is above 0. *)
+      X.Times(s, s, a); X.Set(-n, b); X.Times(a, b, a); X.Plus(one, a, a); IF n = 1.0 THEN X.Times(c, c, a) END;
+      IF (j.r.hi # 0.0) OR (a.r.hi <= 0.0) THEN IF n > 1.0 THEN y := N.NaN ELSE y := N.Infinity END
+      ELSE
+        Squares(m, s, c, b, whole); IF m = 1.0 THEN whole := b END; Third(b, whole, one, a, a); X.Times(a, s, a); X.Times(a, s, a); X.Set(n, b); X.Times(a, b, a); X.Set(3.0, b); X.Over(a, b, a);
+        PartOfF(m, s, c, b); X.Times(a, s, a); X.Plus(a, b, a); y := X.Value(a)
+      END
+    END;
+    IF phi < 0.0 THEN y := -y END
+  END
+RETURN y
+END IncompletePi;
+
+(* ---- The functions of Jacobi ---- *)
+
+(* sn, cn and dn for m = 1 - r^2 between 0 and 1 and |u| <= K, by the steps of Gauss, which
+   bring m down to 0 as its square. dn^2 = r^2 + m cn^2 has no difference. *)
+PROCEDURE Down(u0, m, root: W.Real; VAR s, c, d: W.Real);
+VAR u: W.Real; part, comp: ARRAY 16 OF W.Real; t, one, v: W.Real; n: INTEGER;  (* LIMITS.md#terms-of-a-method *)
+BEGIN
+  W.Set(1.0, 0.0, one); n := 0; u := u0; part[0] := m; comp[0] := root;
+  WHILE (part[n].hi > 1.0E-34) & (n < 15) DO      (* k1 = (1 - r) / (1 + r) = m / (1 + r)^2. LIMITS.md#parts-too-small-to-count, LIMITS.md#terms-of-a-method *)
+    W.Add(one, comp[n], t); W.Multiply(u, t, v); W.Scale(v, -1); u := v;      (* u / (1 + k1) = u (1 + r) / 2 *)
+    W.Multiply(t, t, v); W.Divide(part[n], v, v); W.Multiply(v, v, part[n + 1]); W.Sqrt(comp[n], v); W.Scale(v, 1); W.Divide(v, t, comp[n + 1]); INC(n)
+  END;
+  W.Set(W.PiHi, W.PiLo, t); W.Divide(u, t, t); W.SinCosPi(t, s, c); d := one;
+  WHILE n > 0 DO
+    DEC(n); W.Sqrt(part[n + 1], v);                      (* k1 *)
+    W.Multiply(s, s, t); W.Multiply(t, v, t); W.Add(one, t, t);      (* 1 + k1 s^2 *)
+    W.Multiply(c, d, c); W.Divide(c, t, c); W.Add(one, v, v); W.Multiply(s, v, s); W.Divide(s, t, s);
+    W.Multiply(c, c, t); W.Multiply(t, part[n], t); W.Multiply(comp[n], comp[n], v); W.Add(t, v, t); W.Sqrt(t, d)
+  END
+END Down;
+
+(** The functions sn, cn and dn of u for the parameter m, k = Sqrt(m), from one call: the sine
+   and cosine of the angle phi with F(phi, m) = u, and sqrt(1 - m sn^2). For u = 1 and m = 0.25
+   sn is 0.8226355781298623. m is up to 1, u any finite REAL. The error is at most
+   0.51 units in the last place, but not beside a zero of sn or cn: there it is about 1e-31 of u, which
+   is many units of a result that is so small. For a large u it is that everywhere. All three are
+   NaN from 1e15 half periods on, where 32 digits do not tell the place in a period. *)
+PROCEDURE Jacobi*(u, m: REAL; VAR sn, cn, dn: REAL);
+VAR whole, t, g, q: X.Number; v, s, c, d, one, part, root: W.Real; k: INTEGER; turned: BOOLEAN;
+BEGIN
+  sn := N.NaN; cn := sn; dn := sn;
+  IF (ABS(u) <= N.MaxReal) & (m <= 1.0) & (m >= -N.MaxReal) THEN
+    W.Set(1.0, 0.0, one);
+    IF u = 0.0 THEN sn := u; cn := 1.0; dn := 1.0
+    ELSIF m = 1.0 THEN      (* tanh u and 1 / cosh u = 2 e / (1 + e^2) for e = exp(-|u|) *)
+      sn := N.Tanh(u); W.Set(-ABS(u), 0.0, v); W.Exp(v, v, k); X.Take(v, t); t.n := t.n + k;
+      X.Times(t, t, q); X.Set(1.0, g); X.Plus(g, q, q); X.Over(t, q, t); INC(t.n); cn := X.Value(t); dn := cn
+    ELSIF m = 0.0 THEN      (* sine and cosine, whose zeros SinCos knows to more than 32 digits *)
+      IF ABS(u) < N.Pi * MaxPeriods THEN W.SinCos(ABS(u), s, c); sn := W.Round(s, 0); IF u < 0.0 THEN sn := -sn END; cn := W.Round(c, 0); dn := 1.0 END
+    ELSE
+      (* For m < 0 with g = sqrt(1 - m): sn = s / (d g), cn = c / d, dn = 1 / d at u g for -m / (1 - m). *)
+      X.Set(u, t); Rest(m, q); WholeF(m, whole); turned := FALSE;
+      X.Over(t, whole, g); DEC(g.n);      (* in half periods *)
+      IF ABS(X.Short(g)) < MaxPeriods THEN
+        k := FLOOR(X.Short(g) + 0.5); turned := ODD(k); IF k # 0 THEN X.Set(FLT(-2 * k), g); X.Times(g, whole, g); X.Plus(t, g, t) END;
+        X.Root(q, g); IF m < 0.0 THEN X.Times(t, g, t) END; v := t.r; W.Scale(v, Math.Max(-1000, t.n));
+        IF m < 0.0 THEN X.Over(q, q, q); X.Set(-m, whole); Rest(m, q); X.Over(whole, q, whole); part := whole.r; W.Scale(part, Math.Max(-1000, whole.n)); X.Set(1.0, whole); X.Over(whole, g, whole); root := whole.r; W.Scale(root, Math.Max(-1000, whole.n))
+        ELSE W.Set(m, 0.0, part); root := g.r; W.Scale(root, g.n)
+        END;
+        Down(v, part, root, s, c, d);
+        IF ABS(v.hi) < 1.0E-17 THEN s := v; c := one; d := one END;      (* and the digits of a tiny u. LIMITS.md#parts-too-small-to-count *)
+        IF m < 0.0 THEN W.Divide(c, d, c); X.Take(s, t); X.Take(d, q); X.Over(t, q, t); X.Over(t, g, t); W.Divide(one, d, d) ELSE X.Take(s, t) END;
+        IF (k = 0) & (ABS(v.hi) < 1.0E-17) THEN X.Set(u, t) END;      (* sn = u; v has no room for the digits of a subnormal u. LIMITS.md#parts-too-small-to-count *)
+        IF turned THEN X.Less(t, t); W.Negate(c, c) END;
+        sn := X.Value(t); cn := W.Round(c, 0); dn := W.Round(d, 0)
+      END
+    END
+  END
+END Jacobi;
+
+END Numbers.Elliptic.

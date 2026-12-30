@@ -1,0 +1,222 @@
+MODULE Approximations;
+(* How far the approximate p of Numbers.Tests is from the exact one, for data without ties.
+   Each exact chance is added up here from terms that are all positive. *)
+IMPORT N := Numbers, H := Numbers.Tests, D := Numbers.Distributions, S := Numbers.Special, Draws, Math, Text, IO, C := IO.Console;
+
+CONST Most = 120000;
+
+TYPE List = ARRAY Most OF REAL;
+
+VAR x, y, chance, sum, next: List; row: ARRAY 60 OF List;
+
+PROCEDURE Say(name: STRING; value: REAL);
+BEGIN ASSERT(C.PrintLine(name + (": " + Text.FromReal(value))) = IO.Ok) END Say;
+
+PROCEDURE Larger(a, b: REAL): REAL;
+VAR r: REAL;
+BEGIN IF a > b THEN r := a ELSE r := b END RETURN r END Larger;
+
+(* All ways to choose m of m + n ranks are equally likely; every U comes up once. *)
+PROCEDURE MannWhitney*(m, n: INTEGER);
+VAR i, k, u, top: INTEGER; p, worst: REAL; r: H.Result;
+BEGIN
+  ASSERT((m < LEN(row)) & (m * n < Most)); top := m * n; FOR k := 0 TO m DO FOR u := 0 TO top DO row[k][u] := 0.0 END END; row[0][0] := 1.0;
+  (* row[k][u]: the chance that the first i values hold k of x, which lie above u of y *)
+  FOR i := 1 TO m + n DO
+    FOR k := Math.Min(i, m) TO 0 BY -1 DO
+      FOR u := top TO 0 BY -1 DO      (* place i goes to x with the chance of those left *)
+        p := 0.0; IF i - 1 - k <= n THEN IF (i - 1 >= k) & (n > i - 1 - k) THEN p := row[k][u] * FLT(n - (i - 1 - k)) / FLT(m + n - i + 1) END END;
+        IF (k > 0) & (i - k <= n) & (u >= i - k) THEN p := p + row[k - 1][u - (i - k)] * FLT(m - k + 1) / FLT(m + n - i + 1) END; row[k][u] := p
+      END
+    END
+  END;
+  worst := 0.0; p := 0.0;
+  FOR u := 0 TO top DO
+    p := p + row[m][u];
+    FOR i := 0 TO m - 1 DO x[i] := FLT(i) + 0.5; IF i >= m - u DIV n THEN x[i] := x[i] + 2000.0 END END;      (* these lie above all of y *)
+    k := m - 1 - u DIV n; IF k >= 0 THEN x[k] := 1000.5 + FLT(u MOD n) / FLT(n + 1) END;
+    FOR i := 0 TO n - 1 DO y[i] := 1000.5 + (FLT(i) + 0.5) / FLT(n + 1) END;
+    ASSERT(H.MannWhitney(x, m, y, n, r) = N.Ok); ASSERT(~r.exact & (r.statistic = FLT(u))); worst := Larger(worst, ABS(r.less - p))
+  END;
+  Say("MannWhitney, one side, " + (Text.FromInt(m) + (" and " + Text.FromInt(n))), worst)
+END MannWhitney;
+
+(* Each rank is positive or negative with the same chance. *)
+PROCEDURE Wilcoxon*(n: INTEGER);
+VAR i, v, top, left: INTEGER; p, worst: REAL; r: H.Result;
+BEGIN
+  top := n * (n + 1) DIV 2; FOR v := 0 TO top DO chance[v] := 0.0 END; chance[0] := 1.0;
+  FOR i := 1 TO n DO FOR v := top TO 0 BY -1 DO chance[v] := 0.5 * chance[v]; IF v >= i THEN chance[v] := chance[v] + 0.5 * chance[v - i] END END END;
+  FOR i := 0 TO n - 1 DO y[i] := 0.0 END; p := 0.0; worst := 0.0;
+  FOR v := 0 TO top DO
+    p := p + chance[v]; left := v; FOR i := n TO 1 BY -1 DO IF i <= left THEN x[i - 1] := FLT(i); left := left - i ELSE x[i - 1] := -FLT(i) END END;
+    ASSERT(H.Wilcoxon(x, y, n, r) = N.Ok); ASSERT(~r.exact & (r.statistic = FLT(v))); worst := Larger(worst, ABS(r.less - p))
+  END;
+  Say("Wilcoxon, one side, " + Text.FromInt(n), worst)
+END Wilcoxon;
+
+(* The chance that n even values keep all counts within d of the line, with d in values. As
+   if they came one by one at random times, given that n came: e^-g g^j / j! per stretch g. *)
+PROCEDURE Within(n: INTEGER; d: REAL): REAL;
+VAR a, b, g, t, p: REAL; i, j, k, low, high, was, end: INTEGER;
+BEGIN
+  a := 0.0; was := 0; end := 0; chance[0] := 1.0;
+  REPEAT      (* the next break is at some i + d or i - d *)
+    b := FLT(FLOOR(a - d + 1.0E-9) + 1) + d; t := FLT(FLOOR(a + d + 1.0E-9) + 1) - d; IF t < b THEN b := t END; IF b > FLT(n) THEN b := FLT(n) END; g := b - a;
+    low := Math.Max(0, FLOOR(b - d + 1.0E-9) + 1); high := Math.Min(n, FLOOR(a + d + 1.0E-9)); IF b = FLT(n) THEN low := Math.Max(0, FLOOR(b - d + 1.0E-9) + 1) END;
+    FOR k := low TO high DO
+      p := 0.0; t := Math.Exp(-g); FOR j := k TO was BY -1 DO IF j <= end THEN p := p + chance[j] * t END; t := t * g / FLT(k - j + 1) END; next[k] := p
+    END;
+    FOR k := low TO high DO chance[k] := next[k] END; was := low; end := high; a := b
+  UNTIL a = FLT(n);
+  t := FLT(n);
+  RETURN chance[n] * Math.Exp(t - t * Math.Log(t) + S.LogGamma(t + 1.0))
+END Within;
+
+PROCEDURE KolmogorovSmirnov*(n: INTEGER);
+VAR i, k: INTEGER; worst, shift: REAL; r: H.Result; d: D.Distribution;
+BEGIN
+  ASSERT(D.Uniform(0.0, 1.0, d) = N.Ok); worst := 0.0;
+  FOR k := 1 TO 60 DO      (* the distance is t / sqrt(n) for t from 0.4 to 2.5 *)
+    shift := (0.4 + 0.035 * FLT(k) + 0.0123) / Math.Sqrt(FLT(n)); FOR i := 0 TO n - 1 DO x[i] := (FLT(i) + 0.5) / FLT(n) + shift; IF x[i] > 1.0 THEN x[i] := 1.0 END END;
+    ASSERT(H.KolmogorovSmirnov(x, n, d, r) = N.Ok); ASSERT(~r.exact); worst := Larger(worst, ABS(r.p - (1.0 - Within(n, r.statistic * FLT(n)))))
+  END;
+  Say("KolmogorovSmirnov, " + Text.FromInt(n), worst)
+END KolmogorovSmirnov;
+
+(* The chance that a random order of n and m values keeps |i m - j n| below far. *)
+PROCEDURE Stays(n, m, far: INTEGER): REAL;
+VAR i, j: INTEGER; p, left: REAL;
+BEGIN
+  FOR j := 0 TO m DO chance[j] := 0.0 END;
+  FOR i := 0 TO n DO FOR j := 0 TO m DO
+    p := 0.0; left := FLT(n + m - i - j + 1);
+    IF i + j = 0 THEN p := 1.0 ELSE IF i > 0 THEN p := chance[j] * FLT(n - i + 1) / left END; IF j > 0 THEN p := p + chance[j - 1] * FLT(m - j + 1) / left END END;
+    IF ABS(i * m - j * n) >= far THEN p := 0.0 END; chance[j] := p
+  END END
+RETURN chance[m]
+END Stays;
+
+PROCEDURE KolmogorovSmirnovTwo*(n, m: INTEGER);
+VAR i, k, far: INTEGER; worst, shift: REAL; r: H.Result;
+BEGIN
+  worst := 0.0; FOR i := 0 TO m - 1 DO y[i] := (FLT(i) + 0.5) / FLT(m) END;
+  FOR k := 1 TO 60 DO
+    shift := (0.3 + 0.036 * FLT(k)) * Math.Sqrt(1.0 / FLT(n) + 1.0 / FLT(m)); FOR i := 0 TO n - 1 DO x[i] := (FLT(i) + 0.3) / FLT(n) + shift END;
+    ASSERT(H.KolmogorovSmirnovTwo(x, n, y, m, r) = N.Ok); ASSERT(~r.exact); far := FLOOR(r.statistic * FLT(n) * FLT(m) + 0.5); worst := Larger(worst, ABS(r.p - (1.0 - Stays(n, m, far))))
+  END;
+  Say("KolmogorovSmirnovTwo, " + (Text.FromInt(n) + (" and " + Text.FromInt(m))), worst)
+END KolmogorovSmirnovTwo;
+
+(* All ways to spread five values per cell over equal cells. *)
+PROCEDURE ChiSquared*(cells: INTEGER);
+VAR n, s, ways: INTEGER; observed: ARRAY 5 OF INTEGER; expected: ARRAY 5 OF REAL; r: H.Result; p, low, all: REAL; approximate: ARRAY 700 OF REAL;
+
+  PROCEDURE Spread(cell, cells, left, s: INTEGER; chance: REAL; VAR observed: ARRAY OF INTEGER; expected: ARRAY OF REAL; VAR approximate: ARRAY OF REAL);
+  VAR i: INTEGER; c: REAL; r: H.Result;
+  BEGIN
+    IF cell = cells - 1 THEN
+      observed[cell] := left; c := chance; FOR i := 1 TO left DO c := c / FLT(cells * i) END; s := s + left * left; sum[s] := sum[s] + c;
+      ASSERT(H.GoodnessOfFit(observed, expected, cells, 0, r) = N.Ok); approximate[s] := r.p
+    ELSE
+      c := chance; FOR i := 0 TO left DO observed[cell] := i; Spread(cell + 1, cells, left - i, s + i * i, c, observed, expected, approximate); c := c / FLT(cells * (i + 1)) END
+    END
+  END Spread;
+
+BEGIN
+  n := 5 * cells; FOR s := 0 TO n * n DO sum[s] := 0.0; approximate[s] := -1.0 END; FOR s := 0 TO cells - 1 DO expected[s] := 5.0 END; p := 1.0; FOR s := 1 TO n DO p := p * FLT(s) END;
+  Spread(0, cells, n, 0, p, observed, expected, approximate); p := 0.0; low := 0.0; all := 0.0;
+  FOR s := n * n TO 0 BY -1 DO
+    IF approximate[s] >= 0.0 THEN p := p + sum[s]; IF p < 0.1 THEN low := Larger(low, ABS(p - approximate[s])) END; all := Larger(all, ABS(p - approximate[s])) END
+  END;
+  ASSERT(ABS(p - 1.0) < 1.0E-12); Say("Chi squared, " + (Text.FromInt(cells) + " cells, exact p below 0.1"), low); Say("  any p", all)
+END ChiSquared;
+
+(* ---- Welch ---- *)
+
+(* The chance that |T| > t for v degrees of freedom. constant = ln(Gamma((v + 1) / 2) / Gamma(v / 2) / sqrt(pi)). *)
+PROCEDURE Both(t, v, constant: REAL; VAR p, density: REAL);
+VAR a, b, x, z, c, f, d, e, u: REAL; k, half: INTEGER; swap: BOOLEAN;
+BEGIN
+  a := 0.5 * v; b := 0.5; x := v / (v + t * t); z := t * t / (v + t * t); c := Math.Exp(constant + a * Math.Log(x) + 0.5 * Math.Log(z)); density := 2.0 * c / t;
+  swap := x >= (a + 1.0) / (a + b + 2.0); IF swap THEN u := a; a := b; b := u; x := z END;
+  d := 1.0 / (1.0 - (a + b) * x / (a + 1.0)); f := d; e := 1.0; k := 0;      (* the continued fraction of the beta function *)
+  REPEAT
+    INC(k);
+    FOR half := 0 TO 1 DO
+      IF half = 0 THEN u := FLT(k) * (b - FLT(k)) * x / ((a + FLT(2 * k - 1)) * (a + FLT(2 * k))) ELSE u := -(a + FLT(k)) * (a + b + FLT(k)) * x / ((a + FLT(2 * k)) * (a + FLT(2 * k + 1))) END;
+      d := 1.0 / (1.0 + u * d); e := 1.0 + u / e; f := f * d * e
+    END
+  UNTIL (ABS(d * e - 1.0) < 1.0E-15) OR (k > 10000);
+  p := c * f / a; IF swap THEN p := 1.0 - p END
+END Both;
+
+PROCEDURE Constant(v: REAL): REAL;
+BEGIN RETURN S.LogGamma(0.5 * v + 0.5) - S.LogGamma(0.5 * v) - 0.5 * Math.Log(N.Pi) END Constant;
+
+(* The chance of p <= alpha for m and n values, the first variance being ratio times the
+   second. Let the first sample have the share sin^2 of the sum of squares. Given that, the
+   statistic is a Student t of m + n - 2 degrees times a factor. steps per unit. *)
+PROCEDURE Chance(m, n: INTEGER; ratio, alpha: REAL; steps: INTEGER): REAL;
+VAR i: INTEGER; a, b, spread, total, weight, s, q, w, low, high, first, second, v, t, p, density, move, constant, all: REAL;
+BEGIN
+  a := ratio / FLT(m * (m - 1)); b := 1.0 / FLT(n * (n - 1)); spread := ratio / FLT(m) + 1.0 / FLT(n); total := 0.0; weight := 0.0; t := 2.0; all := Constant(FLT(m + n - 2));
+  FOR i := -7 * steps DIV 2 TO 7 * steps DIV 2 DO
+    s := FLT(i) / FLT(steps); q := 0.5 * N.Pi * N.Sinh(s); w := N.Cosh(s) / (N.Cosh(q) * N.Cosh(q));
+    low := Math.Sin(0.5 * N.Pi / (1.0 + Math.Exp(-2.0 * q))); high := Math.Sin(0.5 * N.Pi / (1.0 + Math.Exp(2.0 * q)));
+    w := w * Math.Exp(FLT(m - 2) * Math.Log(low) + FLT(n - 2) * Math.Log(high)); weight := weight + w;
+    IF w > 1.0E-18 * weight THEN
+      first := a * low * low; second := b * high * high; v := (first + second) * (first + second) / (first * first / FLT(m - 1) + second * second / FLT(n - 1)); constant := Constant(v);
+      REPEAT Both(t, v, constant, p, density); move := (p - alpha) / (density * t); IF move > 1.0 THEN move := 1.0 ELSIF move < -1.0 THEN move := -1.0 END; t := t * Math.Exp(move) UNTIL ABS(move) < 1.0E-10;
+      Both(t * Math.Sqrt(FLT(m + n - 2) * (first + second) / spread), FLT(m + n - 2), all, p, density); total := total + w * p
+    END
+  END
+RETURN total / weight
+END Chance;
+
+(* The worst over ratios of the variances from 1e-4 to 1e4. *)
+PROCEDURE Welch*(m, n: INTEGER);
+VAR i, k: INTEGER; alpha: ARRAY 9 OF REAL; e, worst, small, most: REAL; at, p: REAL; r: REAL;
+BEGIN
+  alpha[0] := 0.001; alpha[1] := 0.01; alpha[2] := 0.05; alpha[3] := 0.1; alpha[4] := 0.2; alpha[5] := 0.3; alpha[6] := 0.5; alpha[7] := 0.7; alpha[8] := 0.9; worst := 0.0; most := 0.0; small := 0.0; at := 1.0; p := 0.5;
+  FOR i := -16 TO 16 DO FOR k := 0 TO 8 DO
+    r := Math.Exp(FLT(i) * 0.25 * Math.Log(10.0)); e := Chance(m, n, r, alpha[k], 16); IF k = 2 THEN most := Larger(most, e) END;
+    e := ABS(e - alpha[k]); IF e > worst THEN worst := e; at := r; p := alpha[k] END
+  END END;
+  Say("Welch, " + (Text.FromInt(m) + (" and " + Text.FromInt(n))), worst); Say("  at a stated p of", p); Say("  and a ratio of", at); Say("  the chance of a p up to 0.05, at most", most);
+  Say("  difference with twice the points", ABS(Chance(m, n, at, p, 32) - Chance(m, n, at, p, 16)))
+END Welch;
+
+(* The integral against drawn samples and Numbers.Tests itself. *)
+PROCEDURE WelchDrawn*(m, n: INTEGER; ratio, alpha: REAL; runs: INTEGER);
+VAR i, k, hits: INTEGER; r: H.Result; e: REAL;
+BEGIN
+  Draws.Seed(1); hits := 0;
+  FOR i := 1 TO runs DO
+    FOR k := 0 TO m - 1 DO x[k] := Math.Sqrt(ratio) * Draws.Normal() END; FOR k := 0 TO n - 1 DO y[k] := Draws.Normal() END;
+    ASSERT(H.Welch(x, m, y, n, r) = N.Ok); IF r.p <= alpha THEN INC(hits) END
+  END;
+  e := Chance(m, n, ratio, alpha, 16); Say("Welch, " + (Text.FromInt(m) + (" and " + (Text.FromInt(n) + ", integral"))), e); Say("  drawn", FLT(hits) / FLT(runs)); Say("  deviation of the draws", Math.Sqrt(e * (1.0 - e) / FLT(runs)))
+END WelchDrawn;
+
+(* One part of the measurements. *)
+PROCEDURE Part*(k: INTEGER): BOOLEAN;
+VAR known: BOOLEAN;
+BEGIN
+  known := TRUE;
+  CASE k OF
+    0: ChiSquared(2); ChiSquared(3); ChiSquared(4); ChiSquared(5)
+  | 1: MannWhitney(50, 51); MannWhitney(9, 92); MannWhitney(1, 1000); MannWhitney(8, 993)
+  | 2: Wilcoxon(201)
+  | 3: KolmogorovSmirnov(2001)
+  | 4: KolmogorovSmirnovTwo(1000, 1001); KolmogorovSmirnovTwo(100, 10001); KolmogorovSmirnovTwo(101, 10100); KolmogorovSmirnovTwo(300, 3400); KolmogorovSmirnovTwo(10, 100001)
+  | 5: Welch(2, 2); Welch(2, 5); Welch(2, 30); Welch(2, 100); Welch(2, 1000)
+  | 6: Welch(3, 3); Welch(3, 30); Welch(5, 5); Welch(5, 10); Welch(5, 100); Welch(5, 1000)
+  | 7: Welch(10, 10); Welch(10, 20); Welch(10, 100); Welch(10, 1000); Welch(20, 20); Welch(30, 30); Welch(30, 100); Welch(100, 100)
+  | 8: WelchDrawn(2, 5, 10.0, 0.05, 1000000); WelchDrawn(5, 10, 0.1, 0.1, 1000000); WelchDrawn(3, 3, 1.0, 0.3, 1000000); WelchDrawn(2, 100, 10000.0, 0.05, 100000)
+  ELSE known := FALSE
+  END
+RETURN known
+END Part;
+
+END Approximations.

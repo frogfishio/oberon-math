@@ -1,0 +1,17 @@
+MODULE Main;
+(* The functions build and run without a heap. *)
+IMPORT N := Numbers, S := Numbers.Sums, F := Numbers.Special, B := Numbers.Bessel, L := Numbers.Elliptic, U := Numbers.Statistics,
+  D := Numbers.Distributions, I := Numbers.Integers, E := Numbers.NearestFraction, Random;
+
+PROCEDURE main(): INTEGER;
+VAR f: I.Factors; above, below: INTEGER; d: D.Distribution; g: Random.State; s: S.Sum; x: ARRAY 3 OF REAL; bins: ARRAY 2 OF INTEGER; r: REAL;
+BEGIN
+  S.Add(s, N.Hypot(3.0, 4.0)); S.Add(s, N.Cbrt(-125.0));
+  ASSERT(S.Value(s) = 0.0); ASSERT(N.Log2(1024.0) = 10.0);
+  ASSERT((F.LambertW(0.0) = 0.0) & (F.Zeta(0.0) = -0.5)); ASSERT(L.E(1.0) = 1.0); ASSERT((F.Gamma(5.0) = 24.0) & (B.J(0, 0.0) = 1.0));
+  x[0] := 3.0; x[1] := 1.0; x[2] := 2.0; ASSERT(U.Median(x, 3, r) = N.Ok); ASSERT(r = 2.0); ASSERT((U.Sort(x, 3) = N.Ok) & (U.Histogram(x, 3, 0.0, 4.0, bins) = N.Ok)); ASSERT((x[0] = 1.0) & (bins[0] = 1));
+  Random.Seed(g, 1); ASSERT(D.Binomial(10, 0.5, d) = N.Ok); ASSERT(D.Lower(d, 3.0) = 0.171875); ASSERT(D.Sample(g, d) <= 10.0);
+  ASSERT(I.Factor(360, f) = N.Ok); ASSERT((f.count = 3) & (f.power[0] = 3)); ASSERT(E.Find(N.Pi, 10, above, below) = N.Ok); ASSERT(above = 22)
+RETURN 0
+END main;
+END Main.

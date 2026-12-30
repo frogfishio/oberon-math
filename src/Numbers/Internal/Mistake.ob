@@ -1,0 +1,27 @@
+MODULE Numbers.Internal.Mistake;
+(* Private to this package; it may change in any version.
+
+   What happens after a mistake in the calling program: a line that says which, and the end of the program. *)
+IMPORT IO, Console := IO.Console, Text, Store := Numbers.Internal.Store;
+
+(* Print a line about a mistake in the calling program and trap. *)
+PROCEDURE Stop*(call, problem: STRING);
+BEGIN
+  IF Console.ErrorLine("Numbers." + call + ": " + problem) = IO.Ok THEN END;
+  ASSERT(FALSE)                 (* see the line above on stderr *)
+END Stop;
+
+(* The size in words, such as "3 by 4" *)
+PROCEDURE Shape*(a: Store.Matrix): STRING;
+RETURN Text.FromInt(Store.Rows(a)) + " by " + Text.FromInt(Store.Columns(a))
+END Shape;
+
+(* Stop because of two sizes that do not fit. *)
+PROCEDURE Mismatch*(call: STRING; a, b: Store.Matrix);
+BEGIN Stop(call, "the sizes " + Shape(a) + " and " + Shape(b) + " do not fit") END Mismatch;
+
+(* Stop the program if the matrix is not square. *)
+PROCEDURE NeedSquare*(call: STRING; a: Store.Matrix);
+BEGIN IF Store.Rows(a) # Store.Columns(a) THEN Stop(call, "a " + Shape(a) + " matrix is not square") END END NeedSquare;
+
+END Numbers.Internal.Mistake.

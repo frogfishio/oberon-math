@@ -1,0 +1,66 @@
+MODULE Numbers.Internal.Vector;
+(* Internal to @oberon/math: a long array of INT32 in memory that can be
+   changed in place, as long as an INT32 can point into it. The proof checker
+   does not use it, so that a fault here cannot hide in both. Every vector must
+   be freed. *)
+IMPORT Common := Numbers;
+
+CONST
+  Page = 4096; Pages = 8192;  (* LIMITS.md#pages-of-a-table *)
+  (* The numbers in the first table, 33,554,432. LIMITS.md#numbers-in-a-table-of-the-solver. A second table is there only for more numbers than that,
+     since a table of tables for every number costs one more look each time. *)
+  Near = Page * Pages;
+  Shelves = 64;  (* LIMITS.md#pages-of-a-table *)
+  MaxCount* = 2147483647;                   (* Near * Shelves - 1. LIMITS.md#numbers-in-a-table-of-the-solver *)
+
+TYPE
+  Block = POINTER TO RECORD at: ARRAY Page OF INT32 END;
+  Shelf = POINTER TO RECORD block: ARRAY Pages OF Block END;
+  Vector* = RECORD
+    block: ARRAY Pages OF Block; shelf: ARRAY Shelves OF Shelf;      (* shelf 0 is not used: block stands for it *)
+    count*, held: INTEGER                                            (* held: the blocks *)
+  END;
+
+PROCEDURE Free*(VAR v: Vector);
+VAR s: INTEGER;
+BEGIN
+  WHILE v.held > Pages DO DEC(v.held); FREE(v.shelf[v.held DIV Pages].block[v.held MOD Pages]) END;
+  WHILE v.held > 0 DO DEC(v.held); FREE(v.block[v.held]); v.block[v.held] := NIL END;
+  FOR s := 1 TO Shelves - 1 DO IF v.shelf[s] # NIL THEN FREE(v.shelf[s]); v.shelf[s] := NIL END END; v.count := 0
+END Free;
+
+(* Make room for count values. FALSE if there is none; Refusal says why. *)
+PROCEDURE Reserve*(VAR v: Vector; count: INTEGER): BOOLEAN;
+VAR fits: BOOLEAN; s: INTEGER; new: Block;
+BEGIN
+  fits := count <= MaxCount;
+  WHILE fits & (v.held * Page < count) DO
+    s := v.held DIV Pages; IF (s > 0) & (v.shelf[s] = NIL) THEN NEW(v.shelf[s]); fits := v.shelf[s] # NIL END;
+    IF fits THEN NEW(new); fits := new # NIL END;
+    IF fits THEN IF s = 0 THEN v.block[v.held] := new ELSE v.shelf[s].block[v.held MOD Pages] := new END; INC(v.held) END
+  END
+RETURN fits
+END Reserve;
+
+(* Why there is no room for count values: TooLarge or NoMemory. *)
+PROCEDURE Refusal*(count: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN IF count > MaxCount THEN status := Common.TooLarge ELSE status := Common.NoMemory END
+RETURN status
+END Refusal;
+
+PROCEDURE Get*(v: Vector; i: INTEGER): INTEGER;
+VAR value: INTEGER;
+BEGIN IF i < Near THEN value := v.block[ASR(i, 12)].at[i MOD Page] ELSE value := v.shelf[ASR(i, 25)].block[ASR(i, 12) MOD Pages].at[i MOD Page] END
+RETURN value
+END Get;
+
+PROCEDURE Set*(VAR v: Vector; i, value: INTEGER);
+BEGIN IF i < Near THEN v.block[ASR(i, 12)].at[i MOD Page] := value ELSE v.shelf[ASR(i, 25)].block[ASR(i, 12) MOD Pages].at[i MOD Page] := value END
+END Set;
+
+(* There must be room. *)
+PROCEDURE Add*(VAR v: Vector; value: INTEGER);
+BEGIN Set(v, v.count, value); INC(v.count)
+END Add;
+END Numbers.Internal.Vector.

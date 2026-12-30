@@ -1,0 +1,274 @@
+(* The SAT solver against whole truth tables: every small set of clauses, and random formulas with up to 20
+   variables. A model is tried on the clauses here, and every "unsatisfiable"
+   must pass the proof checker. *)
+MODULE Main;
+IMPORT F := Numbers.Formula, SAT := Numbers.SAT, Proof := Numbers.Proof, Bits := Numbers.BitSet, List := Numbers.List, Text;
+
+CONST Cases = (* generated *) """
+  every 1 3 8 25228799
+  every 2 9 512 771339786
+  every 3 3 3304 941701916
+  random 1 1 1 1
+  random 2 1 2 2
+  random 3 1 3 1
+  random 4 1 3 1
+  random 5 1 4 0
+  random 6 1 5 1
+  random 7 2 3 2
+  random 8 2 5 3
+  random 9 2 6 2
+  random 10 2 7 1
+  random 11 2 8 0
+  random 12 2 10 1
+  random 13 3 4 6
+  random 14 3 7 0
+  random 15 3 9 4
+  random 16 3 10 2
+  random 17 3 12 1
+  random 18 3 15 2
+  random 19 4 6 4
+  random 20 4 10 0
+  random 21 4 12 3
+  random 22 4 14 1
+  random 23 4 16 0
+  random 24 4 20 1
+  random 25 5 7 13
+  random 26 5 12 3
+  random 27 5 15 1
+  random 28 5 17 0
+  random 29 5 20 8
+  random 30 5 25 0
+  random 31 6 9 16
+  random 32 6 15 4
+  random 33 6 18 7
+  random 34 6 21 0
+  random 35 6 24 0
+  random 36 6 30 0
+  random 37 7 10 32
+  random 38 7 17 15
+  random 39 7 21 0
+  random 40 7 24 0
+  random 41 7 28 0
+  random 42 7 35 0
+  random 43 8 12 24
+  random 44 8 20 26
+  random 45 8 24 5
+  random 46 8 28 0
+  random 47 8 32 2
+  random 48 8 40 0
+  random 49 9 13 76
+  random 50 9 22 36
+  random 51 9 27 0
+  random 52 9 31 0
+  random 53 9 36 0
+  random 54 9 45 0
+  random 55 10 15 64
+  random 56 10 25 18
+  random 57 10 30 1
+  random 58 10 35 1
+  random 59 10 40 0
+  random 60 10 50 0
+  random 61 11 16 60
+  random 62 11 27 20
+  random 63 11 33 2
+  random 64 11 38 2
+  random 65 11 44 0
+  random 66 11 55 0
+  random 67 12 18 48
+  random 68 12 30 84
+  random 69 12 36 6
+  random 70 12 42 24
+  random 71 12 48 8
+  random 72 12 60 0
+  random 73 13 19 340
+  random 74 13 32 27
+  random 75 13 39 0
+  random 76 13 45 8
+  random 77 13 52 4
+  random 78 13 65 0
+  random 79 14 21 186
+  random 80 14 35 2
+  random 81 14 42 2
+  random 82 14 49 0
+  random 83 14 56 0
+  random 84 14 70 0
+  random 85 15 22 1130
+  random 86 15 37 28
+  random 87 15 45 6
+  random 88 15 52 20
+  random 89 15 60 0
+  random 90 15 75 0
+  random 91 16 24 1616
+  random 92 16 40 42
+  random 93 16 48 0
+  random 94 16 56 0
+  random 95 16 64 0
+  random 96 16 80 0
+  random 97 17 25 1112
+  random 98 17 42 618
+  random 99 17 51 0
+  random 100 17 59 0
+  random 101 17 68 0
+  random 102 17 85 0
+  random 103 18 27 1127
+  random 104 18 45 97
+  random 105 18 54 86
+  random 106 18 63 12
+  random 107 18 72 0
+  random 108 18 90 0
+  random 109 19 28 1718
+  random 110 19 47 165
+  random 111 19 57 104
+  random 112 19 66 0
+  random 113 19 76 0
+  random 114 19 95 0
+  random 115 20 30 7527
+  random 116 20 50 122
+  random 117 20 60 28
+  random 118 20 70 0
+  random 119 20 80 0
+  random 120 20 100 0
+  """;
+
+VAR seed: INTEGER;
+
+PROCEDURE Next(): INTEGER;                           (* the generator that made the expected answers *)
+BEGIN seed := (seed * 1103515245 + 12345) MOD 2147483648
+RETURN seed DIV 65536
+END Next;
+
+(* The clauses once more, read without Formula.Satisfied. *)
+PROCEDURE Holds(f: F.Formula; model: Bits.Set): BOOLEAN;
+VAR i, x: INTEGER; clause, all: BOOLEAN;
+BEGIN
+  all := TRUE; clause := FALSE;
+  FOR i := 0 TO F.Length(f) - 1 DO
+    x := F.Literal(f, i);
+    IF x = 0 THEN all := all & clause; clause := FALSE
+    ELSIF x > 0 THEN clause := clause OR Bits.Contains(model, x)
+    ELSE clause := clause OR ~Bits.Contains(model, -x)
+    END
+  END
+RETURN all
+END Holds;
+
+PROCEDURE Check(f: F.Formula; answer: SAT.Answer; verdict: INTEGER; satisfiable: BOOLEAN);
+VAR at: INTEGER;
+BEGIN
+  ASSERT((verdict = answer.verdict) & (answer.reason = 0));
+  IF verdict = SAT.Satisfiable THEN
+    ASSERT(Holds(f, answer.model)); ASSERT(answer.proof = ""); ASSERT(Bits.Last(answer.model) <= F.Variables(f));
+    ASSERT(~Bits.Contains(answer.model, 0))
+  ELSE
+    ASSERT(verdict = SAT.Unsatisfiable); ASSERT(Proof.Check(f, answer.proof, at) = Proof.Ok); ASSERT(Bits.IsEmpty(answer.model))
+  END;
+  ASSERT((verdict = SAT.Satisfiable) = satisfiable)
+END Check;
+
+(* Exclude one model after the other. This asks one solver many times about a
+   formula that grows. *)
+PROCEDURE CountModels(start: F.Formula; variables: INTEGER): INTEGER;
+VAR f: F.Formula; solver: SAT.Solver; limits: SAT.Limits; answer: SAT.Answer; none, not: List.List; v, count: INTEGER;
+BEGIN
+  f := start; SAT.Defaults(limits); count := 0;
+  WHILE SAT.Continue(solver, f, none, limits, answer) = SAT.Satisfiable DO
+    Check(f, answer, SAT.Satisfiable, TRUE); INC(count); not := none;
+    FOR v := 1 TO variables DO IF Bits.Contains(answer.model, v) THEN List.Add(not, -v) ELSE List.Add(not, v) END END;
+    F.Clause(f, not)
+  END;
+  Check(f, answer, answer.verdict, FALSE); SAT.Close(solver)
+RETURN count
+END CountModels;
+
+PROCEDURE Every(n, most, sets, want: INTEGER);
+VAR f: F.Formula; none: List.List; pool, count, total, i, k, v: INTEGER; clause: ARRAY 27 OF List.List;
+
+  PROCEDURE Go(first, left: INTEGER; f: F.Formula);
+  VAR i, models: INTEGER; g: F.Formula; answer: SAT.Answer; verdict: INTEGER;
+  BEGIN
+    models := CountModels(f, n); INC(count); total := (total * 31 + models) MOD 1000000007;
+    verdict := SAT.Solve(f, answer); Check(f, answer, verdict, models > 0);
+    IF left > 0 THEN FOR i := first TO pool - 1 DO g := f; F.Clause(g, clause[i]); Go(i + 1, left - 1, g) END END
+  END Go;
+
+BEGIN
+  pool := 1; FOR i := 1 TO n DO pool := 3 * pool END;
+  FOR i := 0 TO pool - 1 DO                           (* digit 0: absent, 1: true, 2: false, the last variable first *)
+    clause[i] := none; k := pool DIV 3; FOR v := 1 TO n DO
+      IF i DIV k MOD 3 = 1 THEN List.Add(clause[i], v) ELSIF i DIV k MOD 3 = 2 THEN List.Add(clause[i], -v) END; k := k DIV 3 + ORD(k = 1)
+    END
+  END;
+  F.Declare(f, n); count := 0; total := 0; Go(0, most, f); ASSERT(count = sets); ASSERT(total = want)
+END Every;
+
+PROCEDURE Random(from, n, m, models: INTEGER);
+VAR f: F.Formula; part: F.Formula; none, clause, assumed: List.List; i, k, x, size, verdict, v, at: INTEGER;
+    solver: SAT.Solver; limits: SAT.Limits; answer, again: SAT.Answer;
+BEGIN
+  seed := from; F.Declare(f, n); SAT.Defaults(limits);
+  FOR i := 1 TO m DO
+    IF Next() MOD 40 = 0 THEN size := 1 ELSE size := 2 + Next() MOD 3 END;
+    clause := none;
+    FOR k := 1 TO size DO x := Next() MOD n + 1; IF Next() MOD 2 = 1 THEN x := -x END; List.Add(clause, x) END;
+    F.Clause(f, clause);
+    IF i MOD 7 = 0 THEN verdict := SAT.Continue(solver, f, none, limits, answer); IF verdict = SAT.Satisfiable THEN Check(f, answer, verdict, TRUE) END END
+  END;
+  verdict := SAT.Continue(solver, f, none, limits, answer); Check(f, answer, verdict, models > 0);
+  verdict := SAT.Solve(f, answer); Check(f, answer, verdict, models > 0);
+  (* Under assumptions. What the solver says must hold for the formula with
+     them added, and the ones it blames must be enough. *)
+  FOR i := 1 TO 12 DO
+    assumed := none; part := f;
+    FOR k := 1 TO Next() MOD 6 DO x := Next() MOD n + 1; IF Next() MOD 2 = 1 THEN x := -x END; List.Add(assumed, x); F.Require(part, x) END;
+    verdict := SAT.Continue(solver, f, assumed, limits, answer);
+    ASSERT(SAT.Solve(part, again) = verdict); Check(part, answer, verdict, verdict = SAT.Satisfiable);
+    IF verdict = SAT.Unsatisfiable THEN
+      part := f;
+      FOR k := 0 TO List.Count(answer.core) - 1 DO
+        x := List.Get(answer.core, k); F.Require(part, x); size := 0;
+        FOR v := 0 TO List.Count(assumed) - 1 DO IF List.Get(assumed, v) = x THEN size := 1 END END; ASSERT(size = 1)
+      END;
+      ASSERT(Proof.Check(part, answer.proof, at) = Proof.Ok);
+      IF List.Count(answer.core) = 0 THEN ASSERT(models = 0) END
+    END
+  END;
+  SAT.Close(solver);
+  IF models <= 200 THEN ASSERT(CountModels(f, n) = models) END
+END Random;
+
+PROCEDURE Number(VAR scan: Text.Scanner): INTEGER;
+VAR item: STRING; value, at: INTEGER;
+BEGIN ASSERT(Text.NextField(scan, item)); ASSERT(Text.ParseInt(item, value, at) = 0)
+RETURN value
+END Number;
+
+PROCEDURE Oracle;
+VAR lines: Text.LineScanner; scan: Text.Scanner; line, kind: STRING; a, b, c, count: INTEGER;
+BEGIN
+  Text.Lines(Cases, lines); count := 0;
+  WHILE Text.NextLine(lines, line) DO
+    ASSERT(Text.Fields(line, " ", scan)); ASSERT(Text.NextField(scan, kind)); a := Number(scan); b := Number(scan); c := Number(scan);
+    IF kind = "every" THEN Every(a, b, c, Number(scan)) ELSE Random(a, b, c, Number(scan)) END; INC(count)
+  END;
+  ASSERT(count = 123)
+END Oracle;
+
+(* Many variables, clauses of every length, and the edge cases. *)
+PROCEDURE Shapes;
+VAR f, empty, chain: F.Formula; group, none: List.List; answer: SAT.Answer; i, verdict: INTEGER;
+BEGIN
+  verdict := SAT.Solve(f, answer); Check(f, answer, verdict, TRUE); ASSERT(Bits.IsEmpty(answer.model));
+  F.Declare(f, 70); verdict := SAT.Solve(f, answer); Check(f, answer, verdict, TRUE);
+  F.Clause(empty, none); verdict := SAT.Solve(empty, answer); Check(empty, answer, verdict, FALSE);
+  F.Clause(f, none); F.Require(f, 1); verdict := SAT.Solve(f, answer); Check(f, answer, verdict, FALSE);
+  (* A long chain: each variable makes the next one true. *)
+  FOR i := 1 TO 19999 DO F.Implies(chain, i, i + 1) END; F.Require(chain, 1);
+  verdict := SAT.Solve(chain, answer); Check(chain, answer, verdict, TRUE); ASSERT(Bits.Count(answer.model) = 20000);
+  FOR i := 1 TO 20000 DO List.Add(group, i) END; F.NotAll(chain, group); verdict := SAT.Solve(chain, answer); Check(chain, answer, verdict, FALSE)
+END Shapes;
+
+PROCEDURE main(): INTEGER;
+BEGIN Shapes; Oracle
+RETURN 0
+END main;
+END Main.

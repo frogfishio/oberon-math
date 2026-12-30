@@ -1,0 +1,158 @@
+MODULE Main;
+(* Fits with known answers: data of the statistical reference datasets of NIST
+   with the certified values printed there, models that a linear fit can check,
+   and data that do not determine the parameters. *)
+IMPORT Numbers, Math, F := Numbers.Functions, T := Numbers.Fitting, Linear := Numbers.Linear, Words := Numbers.Text, M := Numbers.Matrix, Text, IO, C := IO.Console;
+
+CONST Infinity = Numbers.Infinity;
+
+TYPE Known = RECORD (F.Context) xs, ys, weights: M.Matrix; calls: INTEGER END;
+
+VAR errorAt: INTEGER; seed: INTEGER; largest: REAL;
+
+PROCEDURE Next(): REAL;
+BEGIN seed := (seed * 48271) MOD 2147483647
+RETURN FLT(seed) / 2147483647.0
+END Next;
+
+PROCEDURE Power(x: REAL; p: ARRAY OF REAL): REAL; RETURN p[0] * Math.Exp(p[1] * Math.Log(x)) END Power;
+PROCEDURE Rising(x: REAL; p: ARRAY OF REAL): REAL; RETURN p[0] * (1.0 - Math.Exp(-p[1] * x)) END Rising;
+PROCEDURE Meyer(x: REAL; p: ARRAY OF REAL): REAL; RETURN p[0] * Math.Exp(p[1] / (x + p[2])) END Meyer;
+PROCEDURE Ratio(x: REAL; p: ARRAY OF REAL): REAL; RETURN p[0] * (x * x + x * p[1]) / (x * x + x * p[2] + p[3]) END Ratio;
+PROCEDURE Growth(x: REAL; p: ARRAY OF REAL): REAL; RETURN p[0] / (1.0 + Math.Exp(p[1] - p[2] * x)) END Growth;
+PROCEDURE Bent(x: REAL; p: ARRAY OF REAL): REAL; RETURN Math.Exp(p[0]) * x + p[1] * p[1] * p[1] + p[2] * x * x END Bent;
+PROCEDURE Falling(x: REAL; p: ARRAY OF REAL): REAL; RETURN p[0] * Math.Exp(-p[1] * x) END Falling;
+PROCEDURE Both(x: REAL; p: ARRAY OF REAL): REAL; RETURN p[0] * p[1] * x + p[2] END Both;
+PROCEDURE Idle(x: REAL; p: ARRAY OF REAL): REAL; RETURN p[0] * x + p[1] END Idle;
+PROCEDURE Fading(x: REAL; p: ARRAY OF REAL): REAL; RETURN x * (1.0 + Math.Exp(-p[0])) END Fading;
+PROCEDURE Rough(x: REAL; p: ARRAY OF REAL): REAL; RETURN x * ABS(p[0] - 2.0) + ABS(p[1] - p[0]) + 1.0 END Rough;
+PROCEDURE Broken(x: REAL; p: ARRAY OF REAL): REAL; RETURN Math.Sqrt(p[0]) + Infinity - Infinity END Broken;
+
+PROCEDURE Set(text: STRING; VAR a: M.Matrix);
+BEGIN ASSERT(M.Parse(text, a, errorAt) = M.Ok) END Set;
+
+(* All digits certified are 11; 9 of them are asked for, and 7 of the uncertainties *)
+PROCEDURE Certified(f: T.Model; xs, ys: STRING; first, second, parameters, deviations: STRING; squares: REAL);
+VAR x, y, start, want, sd: M.Matrix; fit: T.Fit; turn, i: INTEGER;
+BEGIN
+  Set(xs, x); Set(ys, y); Set(parameters, want); Set(deviations, sd);
+  FOR turn := 0 TO 1 DO
+    IF turn = 0 THEN Set(first, start) ELSE Set(second, start) END;
+    ASSERT(T.Curve(f, x, y, start, fit) = T.Ok); ASSERT(fit.reason = T.Level); ASSERT(fit.rank = M.Rows(want)); ASSERT(ABS(fit.squares - squares) <= 1.0E-9 * squares); ASSERT(fit.slope < 1.0E-9);
+    FOR i := 0 TO M.Rows(want) - 1 DO
+      ASSERT(ABS(M.Item(fit.parameters, i) - M.Item(want, i)) <= 1.0E-9 * ABS(M.Item(want, i))); ASSERT(M.Item(fit.errors, i) <= 1.0E-7 * ABS(M.Item(want, i)));
+      ASSERT(ABS(M.Item(fit.uncertainties, i) - M.Item(sd, i)) <= 1.0E-7 * M.Item(sd, i)); ASSERT(ABS(M.Get(fit.covariance, i, i) - M.Item(sd, i) * M.Item(sd, i)) <= 1.0E-6 * M.Item(sd, i) * M.Item(sd, i))
+    END
+  END
+END Certified;
+
+PROCEDURE Reference;
+BEGIN
+  Certified(Rising, "77.6;114.9;141.1;190.8;239.9;289.0;332.8;378.4;434.8;477.3;536.8;593.1;689.1;760.0", "10.07;14.73;17.94;23.93;29.61;35.18;40.02;44.82;50.76;55.05;61.01;66.40;75.47;81.78", "500; 0.0001", "250; 0.0005",
+    "238.94212918; 0.00055015643181", "2.7070075241; 0.0000072668688436", 0.12455138894);        (* Misra1a *)
+  Certified(Power, "1.309;1.471;1.490;1.565;1.611;1.680", "2.138;3.421;3.597;4.340;4.882;5.660", "1; 5", "0.7; 4", "0.76886226176; 3.8604055871", "0.018281973860; 0.051726610913", 0.0043173084083);     (* DanWood *)
+  Certified(Ratio, "4;2;1;0.5;0.25;0.167;0.125;0.1;0.0833;0.0714;0.0625", "0.1957;0.1947;0.1735;0.16;0.0844;0.0627;0.0456;0.0342;0.0323;0.0235;0.0246", "0.2; 0.2; 0.1; 0.1", "0.25; 0.39; 0.415; 0.39",
+    "0.19280693458; 0.19128232873; 0.12305650693; 0.13606233068", "0.011435312227; 0.19633220911; 0.080842031232; 0.090025542308", 3.0750560385E-4);        (* MGH09 *)
+  Certified(Meyer, "50;55;60;65;70;75;80;85;90;95;100;105;110;115;120;125", "34780;28610;23650;19630;16370;13720;11540;9744;8261;7030;6005;5147;4427;3820;3307;2872", "2; 400000; 25000", "0.02; 4000; 250",
+    "0.0056096364710; 6181.3463463; 345.22363462", "0.00015687892471; 23.309021107; 0.78486103508", 87.945855171);                                          (* MGH10 *)
+  Certified(Rising, "1;2;3;5;7;10", "109;149;149;191;213;224", "1; 1", "100; 0.75", "213.80940889; 0.54723748542", "12.354515176; 0.10455993237", 1168.0088766);   (* BoxBOD *)
+  Certified(Growth, "9;14;21;28;42;57;63;70;79", "8.93;10.80;18.59;22.33;39.35;56.11;61.73;64.62;67.08", "100; 1; 0.1", "75; 2.5; 0.07",
+    "72.462237576; 2.6180768402; 0.067359200066", "1.7340283401; 0.088295217536; 0.0034465663377", 8.0565229338)                                          (* Rat42 *)
+END Reference;
+
+(* A model that is linear in other parameters: e^p0, p1^3 and p2. The linear fit
+   gives the answer in another way. *)
+PROCEDURE Linearized;
+VAR k, i, n, low, done: INTEGER; xs, ys, a, want, start: M.Matrix; fit: T.Fit; t, x, u: REAL;
+BEGIN
+  seed := 4711; low := 0; done := 0; largest := 0.0;
+  FOR k := 0 TO 199 DO
+    n := 4 + k MOD 9; M.Zero(n, 1, xs); M.Zero(n, 1, ys); M.Zero(n, 3, a); M.Zero(3, 1, start);
+    FOR i := 0 TO n - 1 DO
+      x := (FLT(i) + 0.5 * Next()) / 3.0; M.SetItem(xs, i, x); M.Set(a, i, 0, x); M.Set(a, i, 1, 1.0); M.Set(a, i, 2, x * x);
+      t := (3.0 + 2.0 * Next()) * x + 4.0 - 0.3 * x * x; IF k MOD 4 # 0 THEN t := t + 0.1 * (Next() - 0.5) END; M.SetItem(ys, i, t)
+    END;
+    M.SetItem(start, 0, 2.0 * Next()); M.SetItem(start, 1, 1.0 + Next()); M.SetItem(start, 2, Next());
+    ASSERT(Linear.LeastSquares(a, ys, want) = M.Ok);
+    IF M.Item(want, 0) > 0.1 THEN
+      INC(done); ASSERT(T.Curve(Bent, xs, ys, start, fit) = T.Ok);
+      FOR i := 0 TO 2 DO
+        t := M.Item(fit.parameters, i); u := M.Item(want, i); IF i = 0 THEN u := Math.Log(u) ELSIF i = 1 THEN x := 1.0; IF u < 0.0 THEN x := -1.0 END; u := x * Math.Exp(Math.Log(ABS(u)) / 3.0) END;
+        t := ABS(t - u) / (M.Item(fit.errors, i) + 1.0E-14 * (1.0 + ABS(u))); IF t > largest THEN largest := t END; IF t > 1.0 THEN INC(low) END; ASSERT(M.Item(fit.errors, i) < 1.0E-5)
+      END
+    END
+  END;
+  ASSERT(C.PrintLine(Text.FromInt(done) + " fits against linear ones: " + Text.FromInt(low) + " errors too low, largest " + Text.FromReal(largest)) = IO.Ok); ASSERT(low = 0)
+END Linearized;
+
+PROCEDURE Weighted(i: INTEGER; p: ARRAY OF REAL; VAR c: F.Context): REAL;
+VAR y: REAL;
+BEGIN y := (p[0] - M.Item(c(Known).ys, i)) / M.Item(c(Known).weights, i); IF i = 0 THEN INC(c(Known).calls) END
+RETURN y
+END Weighted;
+
+(* A mean of three values known to 1, 1 and 2, by hand:
+   (1 + 3 / 1 + 1 / 4) / (9 / 4) *)
+PROCEDURE Mean;
+VAR c: Known; start: M.Matrix; fit: T.Fit; m, s: REAL;
+BEGIN
+  Set("1; 3; 1", c.ys); Set("1; 1; 2", c.weights); Set("0", start); c.calls := 0; ASSERT(T.Residuals(Weighted, c, 3, start, fit) = T.Ok); m := 17.0 / 9.0; s := (m - 1.0) * (m - 1.0) * 1.25 + (3.0 - m) * (3.0 - m);
+  ASSERT(ABS(M.Item(fit.parameters, 0) - m) <= M.Item(fit.errors, 0)); ASSERT(ABS(fit.squares - s) <= 1.0E-14); ASSERT(ABS(fit.deviation - Math.Sqrt(0.5 * s)) <= 1.0E-14);
+  ASSERT(ABS(M.Item(fit.uncertainties, 0) - Math.Sqrt(0.5 * s / 2.25)) <= 1.0E-12); ASSERT(fit.calls = c.calls)
+END Mean;
+
+PROCEDURE Refused;
+VAR xs, ys, start: M.Matrix; fit, keep, none: T.Fit; status, k: INTEGER;
+BEGIN
+  Set("1; 2; 3; 4", xs); Set("3.1; 5; 7; 9.2", ys); Set("1; 1; 1", start);
+  status := T.Curve(Both, xs, ys, start, fit); ASSERT(status = T.Undetermined); ASSERT(fit.rank = 2); ASSERT(ABS(fit.squares - 0.023) < 1.0E-15); ASSERT(ABS(M.Item(fit.parameters, 0) * M.Item(fit.parameters, 1) - 2.03) < 1.0E-12);
+  ASSERT(M.Item(fit.uncertainties, 0) = Infinity); ASSERT(M.Item(fit.errors, 1) = Infinity); ASSERT(M.Item(fit.uncertainties, 2) < 1.0); ASSERT(ABS(M.Item(fit.parameters, 2) - 1.0) <= M.Item(fit.errors, 2));
+  status := T.Curve(Idle, xs, ys, start, fit); ASSERT(status = T.Undetermined); ASSERT(fit.rank = 2); ASSERT(M.Item(fit.uncertainties, 2) = Infinity); ASSERT(M.Item(fit.uncertainties, 0) < 1.0);  (* the third has no effect *)
+  Set("1; 2; 3", xs); Set("1; 2; 3", ys); Set("0", start); status := T.Curve(Fading, xs, ys, start, fit); ASSERT(status # T.Ok); ASSERT(fit.squares < 1.0E-6);
+  Set("1; 4; 9", ys); Set("5; 0", start); status := T.Curve(Rough, xs, ys, start, fit); ASSERT((status = T.Ok) OR (status = T.NotSettled) OR (status = T.Undetermined));
+  (* one point and then nothing: the best p1 is infinite. The end is not a minimum, so no uncertainty is known *)
+  Set("0; 1; 2; 3; 4", xs); Set("1; 0; 0; 0; 0", ys); Set("0.5; 0.5", start); ASSERT(T.Curve(Falling, xs, ys, start, fit) = T.NotSettled); ASSERT(fit.reason = T.Away); ASSERT(M.Item(fit.parameters, 1) > 20.0); ASSERT(fit.squares < 1.0E-15);
+  FOR k := 0 TO 1 DO ASSERT(M.Item(fit.uncertainties, k) = Infinity); ASSERT(M.Item(fit.errors, k) = Infinity); ASSERT(M.Get(fit.covariance, k, k) = Infinity) END;
+  ASSERT(Text.Find(T.Report(fit), "p1 = " + Text.FromReal(M.Item(fit.parameters, 1)) + ", uncertainty unknown") > 0);
+  (* the first start that NIST gives for MGH09 leads into a valley without an end: no answer, and that is said *)
+  Set("4;2;1;0.5;0.25;0.167;0.125;0.1;0.0833;0.0714;0.0625", xs); Set("0.1957;0.1947;0.1735;0.16;0.0844;0.0627;0.0456;0.0342;0.0323;0.0235;0.0246", ys); Set("25; 39; 41.5; 39", start);
+  ASSERT(T.Curve(Ratio, xs, ys, start, fit) = T.NotSettled); ASSERT(fit.reason # T.Level); ASSERT(fit.squares > 3.1E-4);
+  (* as many points as parameters: the fit is exact, and nothing is left to judge by *)
+  Set("1; 2", xs); Set("3; 5", ys); Set("0; 0", start); ASSERT(T.Curve(Idle, xs, ys, start, fit) = T.Ok); ASSERT(M.Item(fit.uncertainties, 0) = Infinity); ASSERT(fit.deviation = Infinity); ASSERT(ABS(M.Item(fit.parameters, 0) - 2.0) <= M.Item(fit.errors, 0));
+  ASSERT(Text.Find(T.Report(fit), "deviation of a point unknown") > 0); ASSERT(T.Report(none) = "Nothing was fitted yet.");
+  keep := fit; Set("0; 0; 0", start); ASSERT(T.Curve(Idle, xs, ys, start, fit) = T.TooFew); ASSERT(T.Curve(Broken, xs, ys, xs, fit) = T.NotFinite); M.Zero(0, 0, start); ASSERT(T.Curve(Idle, xs, ys, start, fit) = T.TooFew);
+  M.Zero(65, 1, start); ASSERT(T.Curve(Idle, xs, ys, start, fit) = T.TooLarge); ASSERT(fit.calls = keep.calls); ASSERT(fit.squares = keep.squares);
+  ASSERT(T.Why(0) = "Unknown reason."); ASSERT((T.Why(T.Level) # T.Why(0)) & (T.Why(T.Stuck) # T.Why(0)) & (T.Why(T.Limited) # T.Why(0)) & (T.Why(T.Away) # T.Why(0))); ASSERT(Words.Describe(T.Undetermined) # Words.Describe(999))
+END Refused;
+
+(* The caller says how many calls are allowed. With more of them the fit is better, or the same to the last
+   digits: the last step of all may move the sum of the squares by the rounding in it. *)
+PROCEDURE Decay(i: INTEGER; p: ARRAY OF REAL; VAR c: F.Context): REAL;
+VAR y: REAL;
+BEGIN INC(c(Known).calls); y := p[0] * Math.Exp(-p[1] * FLT(i)) + p[2] - M.Item(c(Known).ys, i)
+RETURN y
+END Decay;
+
+(* More calls never give a worse fit. At the very end the sum cannot tell two places
+   apart any more, while the length of the step still can: there it may move by its own
+   rounding, which is far below 1.0E-14 of it. *)
+PROCEDURE Limits;
+VAR c: Known; start: M.Matrix; fit, empty: T.Fit; l: T.Limits; k, status: INTEGER; last: REAL;
+BEGIN
+  Set("9.1; 5.7; 3.6; 2.4; 1.7; 1.2; 1.1; 0.8", c.ys); Set("1; 1; 0", start); last := Infinity; k := 0; status := T.Unfinished;
+  WHILE status = T.Unfinished DO
+    fit := empty; c.calls := 0; l.calls := k; status := T.ResidualsWithin(Decay, c, 8, start, l, fit); ASSERT((fit.calls <= k) & (c.calls = 8 * fit.calls)); ASSERT(fit.squares <= last * (1.0 + 1.0E-14)); last := fit.squares;
+    IF status = T.Unfinished THEN ASSERT((fit.calls = k) & (fit.reason = T.Limited) & (fit.slope = Infinity) & (fit.rank = 0) & (M.Item(fit.uncertainties, 0) = Infinity) & (M.Item(fit.errors, 2) = Infinity)); ASSERT((last = Infinity) = (k = 0)) END; INC(k, 1 + k DIV 20)
+  END;
+  ASSERT((status = T.Ok) & (fit.reason = T.Level) & (fit.rank = 3)); ASSERT(k > 100); ASSERT(Text.Find(T.Describe(T.Unfinished), "limits.calls") > 0);
+  l.calls := -1; ASSERT(T.ResidualsWithin(Decay, c, 8, start, l, fit) = T.Unfinished); ASSERT((fit.calls = 0) & (fit.reason = T.Limited))
+END Limits;
+
+PROCEDURE main(): INTEGER;
+BEGIN
+  ASSERT(T.MaxSize = 64);      (* as its comment says *)
+  Mean; Refused; Limits; Linearized; Reference
+RETURN 0
+END main;
+
+END Main.

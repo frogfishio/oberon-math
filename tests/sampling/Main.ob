@@ -1,0 +1,87 @@
+MODULE Main;
+(* Samples follow their distribution, and a seed gives the same ones everywhere. *)
+IMPORT N := Numbers, D := Numbers.Distributions, U := Numbers.Statistics, Math, Random, Text, IO, C := IO.Console;
+CONST Many = 10000;
+VAR v: ARRAY Many OF REAL;
+
+(* Kolmogorov's distance between 10000 samples and Lower. By chance alone it is above
+   the bound here for one seed in 500. The first three values with seed 1 were recorded
+   from this library: they guard against change, and are not published values. *)
+PROCEDURE Try(status: INTEGER; d: D.Distribution; a, b, c: REAL);
+VAR s: Random.State; i, j: INTEGER; far, y: REAL;
+
+  PROCEDURE See(gap: REAL);
+  BEGIN IF ABS(gap) > far THEN far := ABS(gap) END END See;
+
+BEGIN
+  ASSERT(status = N.Ok); Random.Seed(s, 1); ASSERT(D.Fill(s, d, Many, v) = N.Ok);
+  ASSERT((v[0] = a) & (v[1] = b) & (v[2] = c));
+  ASSERT(U.Sort(v, Many) = N.Ok); far := 0.0; i := 0;
+  WHILE i < Many DO
+    j := i; WHILE (j < Many) & (v[j] = v[i]) DO INC(j) END;
+    y := D.Lower(d, v[i]); See(y - FLT(j) / FLT(Many));
+    IF j = i + 1 THEN See(y - FLT(i) / FLT(Many)) END;
+    i := j
+  END;
+  IF far * Math.Sqrt(FLT(Many)) >= 1.86 THEN ASSERT(C.PrintLine("distance " + Text.FromReal(far)) = IO.Ok) END;
+  ASSERT(far * Math.Sqrt(FLT(Many)) < 1.86)
+END Try;
+
+(* Parameters at their limits: no trap, no endless loop, and no value out of range. *)
+PROCEDURE Extremes;
+VAR size: ARRAY 7 OF REAL; d: D.Distribution; s: Random.State; i, j, k: INTEGER; a, b: REAL;
+
+  PROCEDURE Look(status: INTEGER; low, high: REAL);
+  VAR i: INTEGER; x, y: REAL;
+  BEGIN
+    IF status = N.Ok THEN
+      FOR i := 1 TO 20 DO x := D.Sample(s, d); ASSERT((x >= low) & (x <= high)) END;
+      x := D.InverseLower(d, 0.3); y := D.InverseUpper(d, 1.0E-9); ASSERT((x >= low) & (x <= y) & (y <= high))
+    END
+  END Look;
+
+BEGIN
+  Random.Seed(s, 5); size[0] := 1.0E-100; size[1] := 1.0E-20; size[2] := 0.3; size[3] := 1.0; size[4] := 1000.0;
+  size[5] := 1.0E+15; size[6] := 1.0E+100;
+  FOR i := 0 TO 6 DO
+    FOR j := 0 TO 6 DO
+      a := size[i]; b := size[j];
+      Look(D.Gamma(a, b, d), 0.0, N.Infinity); Look(D.Beta(a, b, d), 0.0, 1.0); Look(D.F(a, b, d), 0.0, N.Infinity);
+      Look(D.Weibull(a, b, d), 0.0, N.Infinity); Look(D.LogNormal(a, b, d), 0.0, N.Infinity);
+      Look(D.Normal(a, b, d), -N.Infinity, N.Infinity); Look(D.Student(a, d), -N.Infinity, N.Infinity);
+      Look(D.NegativeBinomial(a, b, d), 0.0, N.Infinity); Look(D.Poisson(a, d), 0.0, N.Infinity);
+      k := 7; IF a <= 1.0E+15 THEN k := FLOOR(a) END;
+      Look(D.Binomial(k, b, d), 0.0, FLT(k))
+    END
+  END;
+  Look(D.Hypergeometric(D.MaxPopulation, 400000000, 300000000, d), 0.0, 3.0E+8);
+  Look(D.Hypergeometric(D.MaxPopulation, 3, D.MaxPopulation - 1, d), 2.0, 3.0)
+END Extremes;
+
+PROCEDURE main(): INTEGER;
+VAR d: D.Distribution; status: INTEGER;
+BEGIN
+  status := D.Normal(3.0, 2.0, d); Try(status, d, 7.0030700537973924, 2.58615152958853, 3.7810608789469784);
+  status := D.LogNormal(0.0, 0.5, d); Try(status, d, 2.7203689471648884, 0.9017101810380288, 1.2156333536968138);
+  status := D.Uniform(-3.0, 2.0, d); Try(status, d, 0.3761013291066294, -0.34455188467843034, -0.7357886281919346);
+  status := D.Exponential(3.0, d); Try(status, d, 1.1781489648150438, 1.8984734709505389, 2.3766341830352946);
+  status := D.Weibull(3.0, 2.0, d); Try(status, d, 1.4646133196270996, 1.717082208590317, 1.8505906226948696);
+  status := D.Gamma(0.3, 2.0, d); Try(status, d, 1.9486683464624148, 0.1890591286555285, 0.5685381555674174);
+  status := D.Gamma(4.5, 2.0, d); Try(status, d, 19.46630636514873, 6.444240951771778, 10.451583380263413);
+  status := D.ChiSquared(3.0, d); Try(status, d, 9.877803167209674, 1.4068275069564256, 3.532062988736662);
+  status := D.Beta(0.4, 0.7, d); Try(status, d, 0.8374516087220536, 0.23364026679084646, 0.40156313428212154);
+  status := D.Beta(3.0, 7.0, d); Try(status, d, 0.5775684247106987, 0.22814456859603557, 0.48177620208881666);
+  status := D.Student(5.0, d); Try(status, d, 2.3104761900170963, -3.5318483530827374, 1.4650109373040483);
+  status := D.F(5.0, 12.0, d); Try(status, d, 3.506260187176802, 0.6677526786996222, 2.31452503393965);
+  status := D.Binomial(10, 0.3, d); Try(status, d, 3.0, 1.0, 3.0);
+  status := D.Binomial(1000, 0.3, d); Try(status, d, 287.0, 281.0, 284.0);
+  status := D.NegativeBinomial(3.5, 0.2, d); Try(status, d, 40.0, 4.0, 10.0);
+  status := D.Geometric(0.1, d); Try(status, d, 3.0, 6.0, 7.0);
+  status := D.Poisson(3.0, d); Try(status, d, 3.0, 3.0, 3.0);
+  status := D.Poisson(40.0, d); Try(status, d, 29.0, 50.0, 35.0);
+  status := D.Hypergeometric(50, 20, 10, d); Try(status, d, 3.0, 3.0, 5.0);
+  status := D.Hypergeometric(5000, 4000, 1000, d); Try(status, d, 789.0, 792.0, 807.0);
+  Extremes
+RETURN 0
+END main;
+END Main.

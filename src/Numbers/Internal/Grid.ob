@@ -1,0 +1,563 @@
+MODULE Numbers.Internal.Grid;
+(* Working storage for the linear algebra modules of this package. Not meant
+   for clients: use Numbers.Matrix.
+
+   A grid is a table of REALs in lines of equal size that a program changes in
+   place. The line is what is quick to walk along, so a caller makes it a row
+   or a column as the algorithm needs. A line never shares a page boundary with
+   part of itself unless it is longer than a page. Two grids with lines of the
+   same size break them at the same places, and the operations on two lines
+   rely on that. Every grid opened must be closed. Running out of memory traps,
+   as it does for STRING and BYTES. *)
+
+CONST
+  Cells* = 1024;                (* REALs in a page. LIMITS.md#pages-of-a-table *)
+  Fan = 128;                    (* pages in a leaf, and leaves in a grid or in a node. LIMITS.md#pages-of-a-table *)
+  Splitter = 134217729.0;       (* 2^27 + 1 *)
+  MaxCells* = 34359738368;      (* LIMITS.md#largest-table. 256 GB: more than one computer has
+                                   for one table. Beyond it a size is taken for a mistake and refused at once. *)
+
+TYPE
+  Cell* = ARRAY Cells OF REAL;
+  Triple* = ARRAY 3 OF REAL;  (* LIMITS.md#counts-of-the-method *)
+  Page = POINTER TO PageData;
+  PageData = RECORD cell: Cell END;
+  Leaf = POINTER TO LeafData;
+  LeafData = RECORD page: ARRAY Fan OF Page END;
+  Node = POINTER TO NodeData;
+  NodeData = RECORD down: ARRAY Fan OF Node; leaf: ARRAY Fan OF Leaf END;       (* one of the two is in use *)
+  (* The first Fan leaves hang on the grid itself, which is quick. More of them, beyond
+     8 million cells or so, hang on a tree that gets a new root whenever it is full. So
+     only the memory bounds a grid. *)
+  Grid* = RECORD
+    lines*, size*: INTEGER;
+    together, apart: INTEGER;   (* lines in a page, or pages in a line *)
+    pages: INTEGER;
+    leaf: ARRAY Fan OF Leaf;
+    root: Node; reach: INTEGER  (* how many leaves the tree has places for *)
+  END;
+
+  (* Only to ask for memory *)
+  BoxA = POINTER TO RECORD b: ARRAY 8388608 OF BYTE END;  (* LIMITS.md#asking-for-memory *)
+  BoxB = POINTER TO RECORD b: ARRAY 67108864 OF BYTE END;  (* LIMITS.md#asking-for-memory *)
+  BoxC = POINTER TO RECORD b: ARRAY 536870912 OF BYTE END;  (* LIMITS.md#asking-for-memory *)
+  BoxD = POINTER TO RECORD b: ARRAY 4294967296 OF BYTE END;  (* LIMITS.md#asking-for-memory *)
+  BoxE = POINTER TO RECORD b: ARRAY 34359738368 OF BYTE END;  (* LIMITS.md#asking-for-memory *)
+  BoxF = POINTER TO RECORD b: ARRAY 274877906944 OF BYTE END;  (* LIMITS.md#asking-for-memory *)
+
+(* Leaf u of the tree *)
+PROCEDURE Climb(g: Grid; u: INTEGER; VAR leaf: Leaf);
+VAR node: Node; r: INTEGER;
+BEGIN
+  node := g.root; r := g.reach DIV Fan;
+  WHILE r > 1 DO node := node.down[u DIV r]; u := u MOD r; r := r DIV Fan END;
+  leaf := node.leaf[u]
+END Climb;
+
+(* Page k, for k >= Fan * Fan. The page of a smaller k is looked up where it is needed:
+   a call for each page costs Sparse.Solve time. *)
+PROCEDURE Far(g: Grid; k: INTEGER): Page;
+VAR leaf: Leaf;
+BEGIN
+  Climb(g, k DIV Fan, leaf)
+RETURN leaf.page[k MOD Fan]
+END Far;
+
+PROCEDURE Hang(VAR g: Grid; u: INTEGER; leaf: Leaf);
+VAR node, new: Node; r: INTEGER;
+BEGIN
+  IF u < Fan THEN g.leaf[u] := leaf
+  ELSE
+    IF g.root = NIL THEN NEW(new); ASSERT(new # NIL); g.root := new; g.reach := Fan END;
+    WHILE u >= g.reach DO NEW(new); ASSERT(new # NIL); new.down[0] := g.root; g.root := new; g.reach := g.reach * Fan END;
+    node := g.root; r := g.reach DIV Fan;
+    WHILE r > 1 DO
+      IF node.down[u DIV r] = NIL THEN NEW(new); ASSERT(new # NIL); node.down[u DIV r] := new END;
+      node := node.down[u DIV r]; u := u MOD r; r := r DIV Fan
+    END;
+    node.leaf[u] := leaf
+  END
+END Hang;
+
+PROCEDURE Fell(VAR node: Node);
+VAR i: INTEGER;
+BEGIN FOR i := 0 TO Fan - 1 DO IF node.down[i] # NIL THEN Fell(node.down[i]) END END; FREE(node); node := NIL END Fell;
+
+(* Have as many pages. New ones are all 0. *)
+PROCEDURE Supply(VAR g: Grid; pages: INTEGER);
+VAR leaf: Leaf; page: Page;
+BEGIN
+  WHILE g.pages < pages DO
+    IF g.pages MOD Fan = 0 THEN NEW(leaf); ASSERT(leaf # NIL); Hang(g, g.pages DIV Fan, leaf)
+    ELSIF g.pages < Fan * Fan THEN leaf := g.leaf[g.pages DIV Fan]
+    ELSE Climb(g, g.pages DIV Fan, leaf)
+    END;
+    NEW(page); ASSERT(page # NIL); leaf.page[g.pages MOD Fan] := page; INC(g.pages)
+  END;
+  WHILE g.pages > pages DO
+    DEC(g.pages); IF g.pages < Fan * Fan THEN leaf := g.leaf[g.pages DIV Fan] ELSE Climb(g, g.pages DIV Fan, leaf) END;
+    FREE(leaf.page[g.pages MOD Fan]); IF g.pages MOD Fan = 0 THEN Hang(g, g.pages DIV Fan, NIL); FREE(leaf) END
+  END;
+  IF (pages <= Fan * Fan) & (g.root # NIL) THEN Fell(g.root); g.reach := 0 END
+END Supply;
+
+PROCEDURE Measure(VAR g: Grid; size: INTEGER);
+BEGIN
+  g.size := size; g.together := 0; g.apart := 1;
+  IF (size > 0) & (size <= Cells) THEN g.together := Cells DIV size ELSIF size > Cells THEN g.apart := (size + Cells - 1) DIV Cells END
+END Measure;
+
+(* More lines, all 0, behind those that are there. Nothing is copied. *)
+PROCEDURE More*(VAR g: Grid; lines: INTEGER);
+BEGIN
+  ASSERT(lines >= g.lines); g.lines := lines;
+  IF g.size = 0 THEN Supply(g, 0) ELSIF g.together > 0 THEN Supply(g, (lines + g.together - 1) DIV g.together) ELSE Supply(g, lines * g.apart) END
+END More;
+
+(* The page and the place in it of cell j of line i. *)
+PROCEDURE Locate(g: Grid; i, j: INTEGER; VAR page: Page; VAR at: INTEGER);
+VAR k: INTEGER;
+BEGIN
+  ASSERT((i >= 0) & (i < g.lines) & (j >= 0) & (j < g.size));
+  IF g.together > 0 THEN k := i DIV g.together; at := i MOD g.together * g.size + j
+  ELSE k := i * g.apart + j DIV Cells; at := j MOD Cells
+  END;
+  IF k < Fan * Fan THEN page := g.leaf[k DIV Fan].page[k MOD Fan] ELSE page := Far(g, k) END
+END Locate;
+
+(* Make the one line of g longer or shorter. Nothing is copied. New cells are 0. *)
+PROCEDURE Stretch*(VAR g: Grid; size: INTEGER);
+VAR page: Page; j: INTEGER;
+BEGIN
+  ASSERT((g.lines = 1) & (size >= 0));
+  IF (size < g.size) & (size MOD Cells # 0) THEN
+    page := g.leaf[0].page[0]; IF g.apart > 1 THEN Locate(g, 0, size, page, j) END;
+    FOR j := size MOD Cells TO Cells - 1 DO page.cell[j] := 0.0 END
+  END;
+  Measure(g, size); Supply(g, (size + Cells - 1) DIV Cells)
+END Stretch;
+
+(* Is there memory for as many cells, besides what is taken already? They are asked for in
+   large parts, which are given back at once. So TRUE is no promise: another program can
+   take the memory before the work begins. The work then traps, or the system ends the
+   program. Linux refuses a part that is larger than all its memory, and everything beyond
+   a limit that was set for the program. macOS gives no reliable answer, since it promises
+   more memory than there is. For up to a million cells the system is not asked. *)
+PROCEDURE Room*(cells: INTEGER): BOOLEAN;  (* LIMITS.md#asking-for-memory *)
+
+  PROCEDURE Hold(bytes: INTEGER): BOOLEAN;
+  VAR a: BoxA; b: BoxB; c: BoxC; d: BoxD; e: BoxE; f: BoxF; good: BOOLEAN;
+  BEGIN
+    good := TRUE;
+    IF bytes >= 274877906944 THEN NEW(f); good := f # NIL; IF good THEN good := Hold(bytes - 274877906944); FREE(f) END
+    ELSIF bytes >= 34359738368 THEN NEW(e); good := e # NIL; IF good THEN good := Hold(bytes - 34359738368); FREE(e) END
+    ELSIF bytes >= 4294967296 THEN NEW(d); good := d # NIL; IF good THEN good := Hold(bytes - 4294967296); FREE(d) END
+    ELSIF bytes >= 536870912 THEN NEW(c); good := c # NIL; IF good THEN good := Hold(bytes - 536870912); FREE(c) END
+    ELSIF bytes >= 67108864 THEN NEW(b); good := b # NIL; IF good THEN good := Hold(bytes - 67108864); FREE(b) END
+    ELSIF bytes >= 8388608 THEN NEW(a); good := a # NIL; IF good THEN good := Hold(bytes - 8388608); FREE(a) END
+    END
+  RETURN good
+  END Hold;
+
+RETURN (cells <= 1048576) OR Hold(8 * cells)
+END Room;
+
+PROCEDURE Open*(VAR g: Grid; lines, size: INTEGER);
+BEGIN ASSERT((lines >= 0) & (size >= 0)); g.lines := 0; g.pages := 0; g.root := NIL; g.reach := 0; Measure(g, size); More(g, lines) END Open;
+
+PROCEDURE Close*(VAR g: Grid);
+BEGIN Supply(g, 0); g.lines := 0; g.size := 0 END Close;
+
+(* How many cells from j on lie side by side. *)
+PROCEDURE Run(g: Grid; j: INTEGER): INTEGER;
+VAR n: INTEGER;
+BEGIN
+  n := g.size - j;
+  IF (g.together = 0) & (n > Cells - j MOD Cells) THEN n := Cells - j MOD Cells END
+RETURN n
+END Run;
+
+PROCEDURE Get*(g: Grid; i, j: INTEGER): REAL;
+VAR page: Page; at: INTEGER;
+BEGIN Locate(g, i, j, page, at)
+RETURN page.cell[at]
+END Get;
+
+PROCEDURE Put*(VAR g: Grid; i, j: INTEGER; x: REAL);
+VAR page: Page; at: INTEGER;
+BEGIN Locate(g, i, j, page, at); page.cell[at] := x END Put;
+
+(* ---- Loops over listed cells, for sparse matrices ---- *)
+
+PROCEDURE FlatScatter(place, value: Cell; at, n: INTEGER; f: REAL; VAR w: Cell);
+VAR i, j: INTEGER;
+BEGIN FOR i := at TO at + n - 1 DO j := FLOOR(place[i]); w[j] := w[j] + f * value[i] END END FlatScatter;
+
+PROCEDURE PagedScatter(place, value: Cell; at, n: INTEGER; f: REAL; VAR w: Grid);
+VAR i, j, k, last: INTEGER; page: Page;
+BEGIN
+  last := -1;
+  FOR i := at TO at + n - 1 DO
+    j := FLOOR(place[i]); k := j DIV Cells; IF k # last THEN IF k < Fan * Fan THEN page := w.leaf[k DIV Fan].page[k MOD Fan] ELSE page := Far(w, k) END; last := k END;
+    page.cell[j MOD Cells] := page.cell[j MOD Cells] + f * value[i]
+  END
+END PagedScatter;
+
+PROCEDURE FlatGather(place, value: Cell; at, n: INTEGER; f: REAL; w: Cell; VAR sum: REAL);
+VAR i: INTEGER; s: REAL;
+BEGIN s := sum; FOR i := at TO at + n - 1 DO s := s + f * value[i] * w[FLOOR(place[i])] END; sum := s END FlatGather;
+
+PROCEDURE PagedGather(place, value: Cell; at, n: INTEGER; f: REAL; w: Grid; VAR sum: REAL);
+VAR i, j, k, last: INTEGER; page: Page; s: REAL;
+BEGIN
+  last := -1; s := sum;
+  FOR i := at TO at + n - 1 DO
+    j := FLOOR(place[i]); k := j DIV Cells; IF k # last THEN IF k < Fan * Fan THEN page := w.leaf[k DIV Fan].page[k MOD Fan] ELSE page := Far(w, k) END; last := k END;
+    s := s + f * value[i] * page.cell[j MOD Cells]
+  END;
+  sum := s
+END PagedGather;
+
+(* Add f * value[k] to cell place[k] of w, for k from .. to - 1. All three have one
+   line, place and value are of the same size, and every place must be in w. *)
+PROCEDURE Scatter*(place, value: Grid; from, to: INTEGER; f: REAL; VAR w: Grid);
+VAR p, q, r: Page; at, n: INTEGER;
+BEGIN
+  WHILE from < to DO
+    Locate(place, 0, from, p, at); Locate(value, 0, from, q, at); n := Run(place, from); IF n > to - from THEN n := to - from END;
+    IF w.together > 0 THEN r := w.leaf[0].page[0]; FlatScatter(p.cell, q.cell, at, n, f, r.cell) ELSE PagedScatter(p.cell, q.cell, at, n, f, w) END;
+    INC(from, n)
+  END
+END Scatter;
+
+(* sum := sum + f * value[k] * cell place[k] of w, for k from .. to - 1, as above *)
+PROCEDURE Gather*(place, value: Grid; from, to: INTEGER; f: REAL; w: Grid; VAR sum: REAL);
+VAR p, q, r: Page; at, n: INTEGER;
+BEGIN
+  WHILE from < to DO
+    Locate(place, 0, from, p, at); Locate(value, 0, from, q, at); n := Run(place, from); IF n > to - from THEN n := to - from END;
+    IF w.together > 0 THEN r := w.leaf[0].page[0]; FlatGather(p.cell, q.cell, at, n, f, r.cell, sum) ELSE PagedGather(p.cell, q.cell, at, n, f, w, sum) END;
+    INC(from, n)
+  END
+END Gather;
+
+PROCEDURE FlatOther(place: Cell; at, n: INTEGER; w: Cell; x: REAL): INTEGER;
+VAR i: INTEGER;
+BEGIN i := at; WHILE (i < at + n) & (w[FLOOR(place[i])] = x) DO INC(i) END
+RETURN i - at
+END FlatOther;
+
+PROCEDURE PagedOther(place: Cell; at, n: INTEGER; w: Grid; x: REAL): INTEGER;
+VAR i, j, k, last: INTEGER; page: Page; same: BOOLEAN;
+BEGIN
+  i := at; last := -1; same := TRUE;
+  WHILE same & (i < at + n) DO
+    j := FLOOR(place[i]); k := j DIV Cells; IF k # last THEN IF k < Fan * Fan THEN page := w.leaf[k DIV Fan].page[k MOD Fan] ELSE page := Far(w, k) END; last := k END;
+    IF page.cell[j MOD Cells] = x THEN INC(i) ELSE same := FALSE END
+  END
+RETURN i - at
+END PagedOther;
+
+(* The first k from "from" on for which cell place[k] of w is not x, or "to" *)
+PROCEDURE Other*(place: Grid; from, to: INTEGER; w: Grid; x: REAL): INTEGER;
+VAR p, r: Page; at, n, m: INTEGER; same: BOOLEAN;
+BEGIN
+  same := TRUE;
+  WHILE same & (from < to) DO
+    Locate(place, 0, from, p, at); n := Run(place, from); IF n > to - from THEN n := to - from END;
+    IF w.together > 0 THEN r := w.leaf[0].page[0]; m := FlatOther(p.cell, at, n, r.cell, x) ELSE m := PagedOther(p.cell, at, n, w, x) END;
+    INC(from, m); same := m = n
+  END
+RETURN from
+END Other;
+
+(* ---- Loops over one run of cells ---- *)
+
+PROCEDURE CopyRun(x: Cell; p: INTEGER; VAR y: Cell; q, n: INTEGER);
+VAR i: INTEGER;
+BEGIN FOR i := 0 TO n - 1 DO y[q + i] := x[p + i] END END CopyRun;
+
+PROCEDURE AddRun(f: REAL; x: Cell; p: INTEGER; VAR y: Cell; q, n: INTEGER);
+VAR i: INTEGER;
+BEGIN FOR i := 0 TO n - 1 DO y[q + i] := y[q + i] + f * x[p + i] END END AddRun;
+
+PROCEDURE DotRun(x: Cell; p: INTEGER; y: Cell; q, n: INTEGER; VAR sum: REAL);
+VAR i: INTEGER; s: REAL;
+BEGIN s := sum; FOR i := 0 TO n - 1 DO s := s + x[p + i] * y[q + i] END; sum := s END DotRun;
+
+(* (hi, lo) := (hi, lo) + a * b, with about 32 digits. *)
+PROCEDURE AddProduct*(a, b: REAL; VAR hi, lo: REAL);
+VAR p, e, t, a1, a2, b1, b2, s: REAL;
+BEGIN
+  p := a * b;
+  t := Splitter * a; a1 := t - (t - a); a2 := a - a1;
+  t := Splitter * b; b1 := t - (t - b); b2 := b - b1;
+  e := ((a1 * b1 - p) + a1 * b2 + a2 * b1) + a2 * b2;
+  s := hi + p; t := s - hi;
+  e := ((hi - (s - t)) + (p - t)) + e + lo;
+  hi := s + e; lo := e - (hi - s)
+END AddProduct;
+
+PROCEDURE WideRun(x: Cell; p: INTEGER; y: Cell; q, n: INTEGER; VAR hi, lo: REAL);
+VAR i: INTEGER;
+BEGIN FOR i := 0 TO n - 1 DO AddProduct(x[p + i], y[q + i], hi, lo) END END WideRun;
+
+(* AddProduct(f, x[i], hi[i], lo[i]) for the first n places, bit for bit. *)
+PROCEDURE WideAddTo*(f: REAL; x: Cell; n: INTEGER; VAR hi, lo: Cell);
+VAR i: INTEGER; p, e, t, a1, a2, b, b1, b2, h, s: REAL;
+BEGIN
+  t := Splitter * f; a1 := t - (t - f); a2 := f - a1;
+  FOR i := 0 TO n - 1 DO
+    b := x[i]; h := hi[i]; p := f * b;
+    t := Splitter * b; b1 := t - (t - b); b2 := b - b1;
+    e := (a1 * b1 - p) + a1 * b2 + a2 * b1 + a2 * b2;
+    s := h + p; t := s - h;
+    e := ((h - (s - t)) + (p - t)) + e + lo[i];
+    h := s + e; hi[i] := h; lo[i] := e - (h - s)
+  END
+END WideAddTo;
+
+(* The loops below name cells and not pages, since a page is looked up anew at each cell.
+   The two may be one page: the lines lie apart in it. *)
+PROCEDURE ScaleRun(f: REAL; VAR x: Cell; p, n: INTEGER);
+VAR i: INTEGER;
+BEGIN FOR i := p TO p + n - 1 DO x[i] := f * x[i] END END ScaleRun;
+
+PROCEDURE BlendRun(VAR x: Cell; p: INTEGER; VAR y: Cell; q, n: INTEGER; c, s, r: REAL);
+VAR i: INTEGER; a, b: REAL;
+BEGIN FOR i := 0 TO n - 1 DO a := x[p + i]; b := y[q + i]; x[p + i] := c * a - s * b; y[q + i] := r * a + c * b END END BlendRun;
+
+PROCEDURE SwapRun(VAR x: Cell; p: INTEGER; VAR y: Cell; q, n: INTEGER);
+VAR i: INTEGER; t: REAL;
+BEGIN FOR i := 0 TO n - 1 DO t := x[p + i]; x[p + i] := y[q + i]; y[q + i] := t END END SwapRun;
+
+PROCEDURE LargestRun(x: Cell; p, n: INTEGER; VAR most: REAL);
+VAR i: INTEGER; y, m: REAL;
+BEGIN m := most; FOR i := p TO p + n - 1 DO y := ABS(x[i]); IF (y > m) OR (y # y) THEN m := y END END; most := m END LargestRun;
+
+PROCEDURE TotalRun(x: Cell; p, n: INTEGER; VAR sum: REAL);
+VAR i: INTEGER; s: REAL;
+BEGIN s := sum; FOR i := p TO p + n - 1 DO s := s + ABS(x[i]) END; sum := s END TotalRun;
+
+(* The matrix I - b * a on n columns of three cells, and of two *)
+PROCEDURE MixThree(VAR x: Cell; p: INTEGER; VAR y: Cell; q: INTEGER; VAR z: Cell; r, n: INTEGER; a, b: Triple);
+VAR i: INTEGER; sum: REAL;
+BEGIN
+  FOR i := 0 TO n - 1 DO
+    sum := a[0] * x[p + i] + a[1] * y[q + i] + a[2] * z[r + i];
+    x[p + i] := x[p + i] - sum * b[0]; y[q + i] := y[q + i] - sum * b[1]; z[r + i] := z[r + i] - sum * b[2]
+  END
+END MixThree;
+
+PROCEDURE MixTwo(VAR x: Cell; p: INTEGER; VAR y: Cell; q, n: INTEGER; a, b: Triple);
+VAR i: INTEGER; sum: REAL;
+BEGIN
+  FOR i := 0 TO n - 1 DO
+    sum := a[0] * x[p + i] + a[1] * y[q + i]; x[p + i] := x[p + i] - sum * b[0]; y[q + i] := y[q + i] - sum * b[1]
+  END
+END MixTwo;
+
+(* AddProduct(f, b[i], hi, lo) for the pairs of numbers in x and low, and what the tail d of b and e add *)
+PROCEDURE WideAddRun(f, e: REAL; b: Cell; q: INTEGER; d: Cell; s: INTEGER; VAR x: Cell; p: INTEGER; VAR low: Cell; r, n: INTEGER);
+VAR i: INTEGER; hi, lo: REAL;
+BEGIN
+  FOR i := 0 TO n - 1 DO
+    hi := x[p + i]; lo := low[r + i] + (f * d[s + i] + e * b[q + i]); AddProduct(f, b[q + i], hi, lo); x[p + i] := hi; low[r + i] := lo
+  END
+END WideAddRun;
+
+(* Scatter with about 32 digits: value and w are pairs of grids, each number with what it
+   lacks in the second, and f with fl. Two grids that are opened alike have their cells
+   at the same places. *)
+PROCEDURE WideScatter*(place, value, tail: Grid; from, to: INTEGER; f, fl: REAL; VAR w, low: Grid);
+VAR p, q, t, r, s: Page; at, n, i, j, k, last: INTEGER; hi, lo: REAL;
+BEGIN
+  last := -1;
+  WHILE from < to DO
+    Locate(place, 0, from, p, at); Locate(value, 0, from, q, at); Locate(tail, 0, from, t, at); n := Run(place, from); IF n > to - from THEN n := to - from END;
+    FOR i := at TO at + n - 1 DO
+      j := FLOOR(p.cell[i]); k := j DIV Cells; IF k # last THEN Locate(w, 0, j, r, last); Locate(low, 0, j, s, last); last := k END; j := j MOD Cells;
+      hi := r.cell[j]; lo := s.cell[j] + (f * t.cell[i] + fl * q.cell[i]); AddProduct(f, q.cell[i], hi, lo); r.cell[j] := hi; s.cell[j] := lo
+    END;
+    INC(from, n)
+  END
+END WideScatter;
+
+(* ---- Lines ---- *)
+
+(* Cells from .. from + count - 1 of a line, out to or in from an array. *)
+PROCEDURE Read*(g: Grid; i, from, count: INTEGER; VAR out: Cell; at: INTEGER);
+VAR page: Page; p, n: INTEGER;
+BEGIN
+  WHILE count > 0 DO
+    Locate(g, i, from, page, p); n := Run(g, from); IF n > count THEN n := count END;
+    CopyRun(page.cell, p, out, at, n); INC(from, n); INC(at, n); DEC(count, n)
+  END
+END Read;
+
+PROCEDURE Write*(VAR g: Grid; i, from, count: INTEGER; in: Cell; at: INTEGER);
+VAR page: Page; p, n: INTEGER;
+BEGIN
+  WHILE count > 0 DO
+    Locate(g, i, from, page, p); n := Run(g, from); IF n > count THEN n := count END;
+    CopyRun(in, at, page.cell, p, n); INC(from, n); INC(at, n); DEC(count, n)
+  END
+END Write;
+
+(* Line i of g := line k of h, from cell "from" to the end. *)
+PROCEDURE Copy*(VAR g: Grid; i: INTEGER; h: Grid; k, from: INTEGER);
+VAR a, b: Page; p, q, n: INTEGER;
+BEGIN
+  ASSERT(g.size = h.size);
+  WHILE from < g.size DO
+    Locate(g, i, from, a, p); Locate(h, k, from, b, q); n := Run(g, from);
+    CopyRun(b.cell, q, a.cell, p, n); INC(from, n)
+  END
+END Copy;
+
+(* Line i of g := itself + f * line k of h. *)
+PROCEDURE AddScaled*(VAR g: Grid; i: INTEGER; f: REAL; h: Grid; k, from: INTEGER);
+VAR a, b: Page; p, q, n: INTEGER;
+BEGIN
+  ASSERT(g.size = h.size);
+  WHILE from < g.size DO
+    Locate(g, i, from, a, p); Locate(h, k, from, b, q); n := Run(g, from);
+    AddRun(f, b.cell, q, a.cell, p, n); INC(from, n)
+  END
+END AddScaled;
+
+PROCEDURE Scale*(VAR g: Grid; i: INTEGER; f: REAL; from: INTEGER);
+VAR a: Page; p, n: INTEGER;
+BEGIN
+  WHILE from < g.size DO
+    Locate(g, i, from, a, p); n := Run(g, from);
+    ScaleRun(f, a.cell, p, n); INC(from, n)
+  END
+END Scale;
+
+(* Lines i and k of g := c * line i - s * line k and r * line i + c * line k. *)
+PROCEDURE Blend*(VAR g: Grid; i, k: INTEGER; c, s, r: REAL);
+VAR a, b: Page; p, q, n, from: INTEGER;
+BEGIN
+  from := 0;
+  WHILE from < g.size DO
+    Locate(g, i, from, a, p); Locate(g, k, from, b, q); n := Run(g, from);
+    BlendRun(a.cell, p, b.cell, q, n, c, s, r);
+    INC(from, n)
+  END
+END Blend;
+
+(* The same with r = s. *)
+PROCEDURE Rotate*(VAR g: Grid; i, k: INTEGER; c, s: REAL);
+BEGIN Blend(g, i, k, c, s, s) END Rotate;
+
+(* Apply the matrix I - b * a, for a column b and a row a of three numbers, to
+   the cells i .. i + 2 of each column from .. to - 1. With only two cells the
+   last numbers must be 0 and do not count. *)
+PROCEDURE MixLines*(VAR g: Grid; i, count, from, to: INTEGER; a, b: Triple);
+VAR u, v, w: Page; p, q, r, n: INTEGER;
+BEGIN
+  WHILE from < to DO
+    Locate(g, i, from, u, p); Locate(g, i + 1, from, v, q); n := Run(g, from); IF n > to - from THEN n := to - from END;
+    IF count = 3 THEN Locate(g, i + 2, from, w, r); MixThree(u.cell, p, v.cell, q, w.cell, r, n, a, b)
+    ELSE MixTwo(u.cell, p, v.cell, q, n, a, b)
+    END;
+    INC(from, n)
+  END
+END MixLines;
+
+(* The same for the cells j .. j + 2 of one line. *)
+PROCEDURE MixCells*(VAR g: Grid; i, j, count: INTEGER; a, b: Triple);
+VAR k: INTEGER; sum: REAL; x: Triple;
+BEGIN
+  sum := 0.0;
+  FOR k := 0 TO count - 1 DO x[k] := Get(g, i, j + k); sum := sum + a[k] * x[k] END;
+  FOR k := 0 TO count - 1 DO Put(g, i, j + k, x[k] - sum * b[k]) END
+END MixCells;
+
+PROCEDURE Swap*(VAR g: Grid; i, k: INTEGER);
+VAR a, b: Page; p, q, n, from: INTEGER;
+BEGIN
+  from := 0;
+  WHILE (from < g.size) & (i # k) DO
+    Locate(g, i, from, a, p); Locate(g, k, from, b, q); n := Run(g, from);
+    SwapRun(a.cell, p, b.cell, q, n);
+    INC(from, n)
+  END
+END Swap;
+
+(* The sum of products over cells from .. to - 1. *)
+PROCEDURE Dot*(g: Grid; i: INTEGER; h: Grid; k, from, to: INTEGER): REAL;
+VAR a, b: Page; p, q, n: INTEGER; sum: REAL;
+BEGIN
+  ASSERT((g.size = h.size) & (to <= g.size)); sum := 0.0;
+  WHILE from < to DO
+    Locate(g, i, from, a, p); Locate(h, k, from, b, q); n := Run(g, from);
+    IF n > to - from THEN n := to - from END;
+    DotRun(a.cell, p, b.cell, q, n, sum); INC(from, n)
+  END
+RETURN sum
+END Dot;
+
+(* (hi, lo) := (hi, lo) + the sum of products over the whole lines, carried
+   with about 32 digits. The products must stay between 1.0E-290 and 1.0E+290. *)
+PROCEDURE WideDot*(g: Grid; i: INTEGER; h: Grid; k: INTEGER; VAR hi, lo: REAL);
+VAR a, b: Page; p, q, n, from: INTEGER;
+BEGIN
+  ASSERT(g.size = h.size); from := 0;
+  WHILE from < g.size DO
+    Locate(g, i, from, a, p); Locate(h, k, from, b, q); n := Run(g, from);
+    WideRun(a.cell, p, b.cell, q, n, hi, lo); INC(from, n)
+  END
+END WideDot;
+
+(* The same for count cells of line i of g, from p on, and of line k of h, from q on. *)
+PROCEDURE WidePart*(g: Grid; i, p: INTEGER; h: Grid; k, q, count: INTEGER; VAR hi, lo: REAL);
+VAR a, b: Page; s, t, n: INTEGER;
+BEGIN
+  WHILE count > 0 DO
+    Locate(g, i, p, a, s); Locate(h, k, q, b, t); n := Run(g, p); IF n > Run(h, q) THEN n := Run(h, q) END; IF n > count THEN n := count END;
+    WideRun(a.cell, s, b.cell, t, n, hi, lo); INC(p, n); INC(q, n); DEC(count, n)
+  END
+END WidePart;
+
+(* The pair of lines i of (g, low) := itself + (f, e) * the pair k of (h, less).
+   Each pair of cells holds one number of about 32 digits. *)
+PROCEDURE WideAdd*(VAR g, low: Grid; i: INTEGER; f, e: REAL; h, less: Grid; k, from: INTEGER);
+VAR a, b, c, d: Page; p, q, r, s, n: INTEGER;
+BEGIN
+  ASSERT((g.size = low.size) & (g.size = h.size) & (g.size = less.size));
+  WHILE from < g.size DO
+    Locate(g, i, from, a, p); Locate(h, k, from, b, q);
+    Locate(low, i, from, c, r); Locate(less, k, from, d, s); n := Run(g, from);
+    WideAddRun(f, e, b.cell, q, d.cell, s, a.cell, p, c.cell, r, n);
+    INC(from, n)
+  END
+END WideAdd;
+
+(* The largest magnitude from cell "from" on. A NaN gives a NaN. *)
+PROCEDURE Largest*(g: Grid; i, from: INTEGER): REAL;
+VAR a: Page; p, n: INTEGER; most: REAL;
+BEGIN
+  most := 0.0;
+  WHILE from < g.size DO
+    Locate(g, i, from, a, p); n := Run(g, from);
+    LargestRun(a.cell, p, n, most);
+    INC(from, n)
+  END
+RETURN most
+END Largest;
+
+(* The sum of magnitudes. *)
+PROCEDURE Total*(g: Grid; i: INTEGER): REAL;
+VAR a: Page; p, n, from: INTEGER; sum: REAL;
+BEGIN
+  sum := 0.0; from := 0;
+  WHILE from < g.size DO
+    Locate(g, i, from, a, p); n := Run(g, from);
+    TotalRun(a.cell, p, n, sum); INC(from, n)
+  END
+RETURN sum
+END Total;
+
+END Numbers.Internal.Grid.

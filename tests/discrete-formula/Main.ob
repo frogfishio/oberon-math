@@ -1,0 +1,266 @@
+(* What each way to write clauses means, against counting: for every small list
+   of literals and every bound, each choice of values is tried. Then names, and
+   the DIMACS format with text that is wrong in every way. *)
+MODULE Main;
+IMPORT F := Numbers.Formula, SAT := Numbers.SAT, D := Numbers.DIMACS, List := Numbers.List, Bits := Numbers.BitSet, Process, Random, Text;
+
+CONST Kinds = 9;
+
+VAR seed: Random.State;
+
+PROCEDURE Below(bound: INTEGER): INTEGER;
+VAR value: INTEGER;
+BEGIN ASSERT(Random.Below(seed, bound, value))
+RETURN value
+END Below;
+
+PROCEDURE Write(VAR f: F.Formula; kind: INTEGER; group: List.List; k: INTEGER);
+BEGIN
+  CASE kind OF
+    0: F.Clause(f, group)
+  | 1: F.NotAll(f, group)
+  | 2: F.AtMostOne(f, group)
+  | 3: F.ExactlyOne(f, group)
+  | 4: F.AtMost(f, group, k)
+  | 5: F.AtLeast(f, group, k)
+  | 6: F.Exactly(f, group, k)
+  | 7: F.Parity(f, group, TRUE)
+  | 8: F.Parity(f, group, FALSE)
+  END
+END Write;
+
+PROCEDURE Means(kind, true, count, k: INTEGER): BOOLEAN;
+VAR holds: BOOLEAN;
+BEGIN
+  CASE kind OF
+    0: holds := true > 0
+  | 1: holds := true < count
+  | 2: holds := true <= 1
+  | 3: holds := true = 1
+  | 4: holds := true <= k
+  | 5: holds := true >= k
+  | 6: holds := true = k
+  | 7: holds := ODD(true)
+  | 8: holds := ~ODD(true)
+  END
+RETURN holds
+END Means;
+
+(* The formula can be satisfied with these values exactly when it should. *)
+PROCEDURE Try(kind, variables, k: INTEGER; group: List.List);
+VAR f: F.Formula; solver: SAT.Solver; limits: SAT.Limits; answer: SAT.Answer; values, none: List.List; way, i, true, x: INTEGER; want: BOOLEAN;
+BEGIN
+  F.Declare(f, variables); Write(f, kind, group, k); SAT.Defaults(limits); limits.proof := FALSE;
+  FOR way := 0 TO LSL(1, variables) - 1 DO
+    values := none; true := 0;
+    FOR i := 1 TO variables DO IF ODD(ASR(way, i - 1)) THEN List.Add(values, i) ELSE List.Add(values, -i) END END;
+    FOR i := 0 TO List.Count(group) - 1 DO x := List.Get(group, i); IF ODD(ASR(way, ABS(x) - 1)) = (x > 0) THEN INC(true) END END;
+    want := Means(kind, true, List.Count(group), k);
+    ASSERT((SAT.Continue(solver, f, values, limits, answer) = SAT.Satisfiable) = want)
+  END;
+  SAT.Close(solver)
+END Try;
+
+(* What each call adds at most, as Formula.MaxLength and docs/DISCRETE.md say. *)
+PROCEDURE Lengths;
+VAR f: F.Formula; list, none: List.List; n, k, before: INTEGER;
+BEGIN
+  F.Declare(f, 12);
+  FOR n := 0 TO 12 DO
+    list := none; FOR k := 1 TO n DO List.Add(list, k) END;
+    before := F.Length(f); F.Clause(f, list); ASSERT(F.Length(f) = before + n + 1); before := F.Length(f); F.NotAll(f, list); ASSERT(F.Length(f) = before + n + 1);
+    FOR k := 0 TO n DO
+      before := F.Length(f); F.AtMost(f, list, k); ASSERT(F.Length(f) - before <= n * (7 * k + 2));
+      IF k # 1 THEN before := F.Length(f); F.AtLeast(f, list, k); ASSERT(F.Length(f) - before <= n * (7 * (n - k) + 2)) END
+    END;
+    before := F.Length(f); F.Parity(f, list, TRUE); F.Parity(f, list, FALSE); ASSERT(F.Length(f) - before <= 2 * (20 * n + 1))
+  END
+END Lengths;
+
+PROCEDURE Meanings;
+VAR group, none: List.List; count, kind, k, round, i, x: INTEGER;
+BEGIN
+  FOR count := 0 TO 8 DO
+    group := none; FOR i := 1 TO count DO List.Add(group, i) END;
+    FOR kind := 0 TO Kinds - 1 DO
+      IF (kind >= 4) & (kind <= 6) THEN FOR k := -1 TO count + 1 DO Try(kind, count, k, group) END ELSE Try(kind, count, 0, group) END
+    END
+  END;
+  FOR round := 1 TO 60 DO                                    (* negative literals, and the same variable more than once *)
+    group := none;
+    FOR i := 0 TO Below(8) DO x := 1 + Below(5); IF Below(2) = 0 THEN x := -x END; List.Add(group, x) END;
+    Try(Below(Kinds), 5, Below(6), group)
+  END
+END Meanings;
+
+(* The same without Declare, and with a second statement after the first: it shares variables with it and has
+   one that came between the two. Each choice for all of these must be possible exactly when both hold. *)
+PROCEDURE TryTwo(kind, k, other, most: INTEGER; group, more: List.List);
+VAR f: F.Formula; solver: SAT.Solver; limits: SAT.Limits; answer: SAT.Answer; values, none, second: List.List; way, i, last, new: INTEGER; want: BOOLEAN;
+
+  PROCEDURE Holds(kind, k: INTEGER; group: List.List): BOOLEAN;
+  VAR i, x, bit, true: INTEGER;
+  BEGIN
+    true := 0; FOR i := 0 TO List.Count(group) - 1 DO x := List.Get(group, i); bit := ABS(x) - 1; IF ABS(x) = new THEN bit := last END; IF ODD(ASR(way, bit)) = (x > 0) THEN INC(true) END END
+  RETURN Means(kind, true, List.Count(group), k)
+  END Holds;
+
+BEGIN
+  last := 0; FOR i := 0 TO List.Count(group) - 1 DO IF ABS(List.Get(group, i)) > last THEN last := ABS(List.Get(group, i)) END END;
+  Write(f, kind, group, k); FOR i := 1 TO last DO ASSERT(~F.IsHelp(f, i)) END; FOR i := last + 1 TO F.Variables(f) DO ASSERT(F.IsHelp(f, i)) END;
+  new := F.NewVariable(f); ASSERT(~F.IsHelp(f, new));
+  FOR i := 0 TO List.Count(more) - 1 DO IF ABS(List.Get(more, i)) <= last THEN List.Add(second, List.Get(more, i)) END END; List.Add(second, -new); List.Add(second, new); List.Add(second, new);
+  Write(f, other, second, most); ASSERT(~F.IsHelp(f, new) & ~F.IsHelp(f, 0) & ~F.IsHelp(f, F.Variables(f) + 1)); FOR i := 1 TO last DO ASSERT(~F.IsHelp(f, i)) END;
+  SAT.Defaults(limits); limits.proof := FALSE;
+  FOR way := 0 TO LSL(2, last) - 1 DO
+    values := none; FOR i := 1 TO last DO IF ODD(ASR(way, i - 1)) THEN List.Add(values, i) ELSE List.Add(values, -i) END END; IF ODD(ASR(way, last)) THEN List.Add(values, new) ELSE List.Add(values, -new) END;
+    want := Holds(kind, k, group) & Holds(other, most, second);
+    ASSERT(want = (SAT.Continue(solver, f, values, limits, answer) = SAT.Satisfiable))
+  END;
+  SAT.Close(solver)
+END TryTwo;
+
+PROCEDURE Undeclared;
+VAR group, more: List.List; count, kind, k, round: INTEGER;
+
+  PROCEDURE Fill(VAR group: List.List; count: INTEGER);
+  VAR i, x: INTEGER;
+  BEGIN List.Clear(group); FOR i := 1 TO count DO x := 1 + Below(6); IF Below(2) = 0 THEN x := -x END; List.Add(group, x) END
+  END Fill;
+
+BEGIN
+  FOR count := 0 TO 8 DO
+    List.Clear(group); FOR k := count TO 1 BY -1 DO List.Add(group, k) END;
+    FOR kind := 0 TO Kinds - 1 DO FOR k := -1 TO count + 1 DO IF (kind >= 4) & (kind <= 6) OR (k = 0) THEN Fill(more, Below(5)); TryTwo(kind, k, Below(Kinds), Below(4), group, more) END END END
+  END;
+  FOR round := 1 TO 300 DO Fill(group, Below(10)); Fill(more, Below(7)); TryTwo(Below(Kinds), Below(7) - 1, Below(Kinds), Below(6) - 1, group, more) END
+END Undeclared;
+
+PROCEDURE Give(group: List.List; VAR f: F.Formula);
+VAR new: F.Formula;
+BEGIN F.AtMostOne(new, group); f := new
+END Give;
+
+(* Help variables in many places are all known, and the ones between them are not taken for help. *)
+PROCEDURE HelpVariables;
+VAR f, g: F.Formula; group: List.List; own: Bits.Set; i, k, new, before: INTEGER; model: Bits.Set;
+BEGIN
+  FOR i := 1 TO 6 DO List.Add(group, i); Bits.Include(own, i) END;
+  FOR k := 1 TO 300 DO
+    before := F.Variables(f); IF Below(2) = 0 THEN F.AtMostOne(f, group) ELSE F.Parity(f, group, TRUE) END; ASSERT(F.Variables(f) > before);
+    FOR i := 1 TO Below(3) DO new := F.NewVariable(f); Bits.Include(own, new); F.Either(f, new, -1) END
+  END;
+  FOR i := 0 TO F.Variables(f) + 2 DO ASSERT(F.IsHelp(f, i) = (~Bits.Contains(own, i) & (i >= 1) & (i <= F.Variables(f)))) END;
+  FOR i := 0 TO F.Variables(f) DO Bits.Include(model, i) END; F.WithoutHelp(f, model, model); Bits.Include(own, 0); ASSERT(Bits.Equal(model, own)); g := f; ASSERT(F.IsHelp(g, 7));
+  before := F.Variables(f); F.Adopt(f); FOR i := 1 TO before DO ASSERT(~F.IsHelp(f, i)) END; F.Require(f, 7); ASSERT(F.IsHelp(g, 7));
+  F.AtMostOne(f, group); ASSERT(F.IsHelp(f, before + 1) & ~F.IsHelp(f, before));
+  (* The largest number. Pairs need no help variables. *)
+  List.Clear(group); List.Add(group, -F.MaxVariables); List.Add(group, 2); List.Add(group, F.MaxVariables - 1);
+  Give(group, f); ASSERT(F.Variables(f) = F.MaxVariables); Bits.Clear(model); ASSERT(F.Satisfied(f, model)); Bits.Include(model, 2); ASSERT(~F.Satisfied(f, model)); Bits.Include(model, F.MaxVariables); ASSERT(F.Satisfied(f, model))
+END HelpVariables;
+
+(* What stops the program: stops.txt says how, and tests/stops.sh makes each call in a program of its own. *)
+PROCEDURE Mistake(k: INTEGER);
+VAR f: F.Formula; group, six: List.List; i: INTEGER; limits: SAT.Limits; answer: SAT.Answer; solver: SAT.Solver;
+BEGIN
+  FOR i := 1 TO 6 DO List.Add(six, i) END; List.Add(group, 7); F.AtMostOne(f, six); SAT.Defaults(limits);
+  IF k = 1 THEN F.Clause(f, group) ELSIF k = 2 THEN F.NotAll(f, group) ELSIF k = 3 THEN F.Require(f, -7) ELSIF k = 4 THEN F.Implies(f, 1, 8) ELSIF k = 5 THEN F.Equivalent(f, 11, 1)
+  ELSIF k = 6 THEN F.AtMostOne(f, group) ELSIF k = 7 THEN F.Parity(f, group, TRUE) ELSIF k = 8 THEN F.AtMost(f, group, 5) ELSIF k = 9 THEN i := SAT.Continue(solver, f, group, limits, answer)
+  ELSIF k = 10 THEN List.Add(six, 0); F.AtMostOne(f, six) ELSIF k = 11 THEN List.Add(six, F.MaxVariables); F.AtMostOne(f, six) ELSIF k = 12 THEN List.Add(six, F.MaxVariables + 1); F.AtMost(f, six, 10)
+  ELSIF k = 13 THEN F.Require(f, 12); F.Require(f, 6)                     (* neither is one, so this goes well *)
+  END
+END Mistake;
+
+PROCEDURE Pairs;
+VAR f: F.Formula; group: List.List; model: Bits.Set;
+BEGIN
+  F.Implies(f, 1, 2); F.Equivalent(f, 2, -3); F.Either(f, 1, -4); F.Require(f, 4);
+  ASSERT(D.Format(f) = "p cnf 4 5\n-1 2 0\n-2 -3 0\n3 2 0\n1 -4 0\n4 0\n");
+  Bits.Include(model, 1); Bits.Include(model, 2); ASSERT(~F.Satisfied(f, model)); Bits.Include(model, 4); ASSERT(F.Satisfied(f, model));
+  ASSERT(F.IsTrue(model, 1) & F.IsTrue(model, -3) & ~F.IsTrue(model, 3) & ~F.IsTrue(model, -1));
+  F.Clause(f, group); ASSERT(~F.Satisfied(f, model)); ASSERT((F.Clauses(f) = 6) & (F.Length(f) = 15))
+END Pairs;
+
+PROCEDURE Names;
+VAR f, g: F.Formula; i: INTEGER;
+BEGIN
+  ASSERT(F.Lookup(f, "red") = 0); ASSERT(F.Variable(f, "red") = 1); ASSERT(F.NewVariable(f) = 2); ASSERT(F.Variable(f, "") = 3);
+  ASSERT(F.Variable(f, "gr\u{fc}n") = 4); ASSERT(F.Variable(f, "red") = 1); ASSERT(F.Variables(f) = 4);
+  ASSERT((F.Name(f, 1) = "red") & (F.Name(f, 2) = "") & (F.Name(f, 4) = "gr\u{fc}n") & (F.Name(f, 5) = "") & (F.Name(f, 0) = ""));
+  g := f;
+  FOR i := 5 TO 3000 DO ASSERT(F.Variable(f, "edge " + Text.FromInt(i)) = i) END;
+  FOR i := 5 TO 3000 DO ASSERT(F.Lookup(f, "edge " + Text.FromInt(i)) = i); ASSERT(F.Name(f, i) = "edge " + Text.FromInt(i)) END;
+  ASSERT(F.Lookup(f, "edge 3001") = 0); ASSERT(F.Lookup(g, "edge 5") = 0); ASSERT(F.Variable(g, "other") = 5);
+  ASSERT(F.Lookup(f, "gr\u{fc}n") = 4); ASSERT(F.Lookup(f, "other") = 0)
+END Names;
+
+(* ---- DIMACS ---- *)
+
+PROCEDURE Refuse(text: STRING; want, place: INTEGER);
+VAR f: F.Formula; at: INTEGER;
+BEGIN
+  F.Require(f, 7); ASSERT(D.Parse(text, f, at) = want); ASSERT(at = place);
+  ASSERT((F.Clauses(f) = 1) & (F.Literal(f, 0) = 7))                                         (* unchanged *)
+END Refuse;
+
+PROCEDURE Accept(text, same: STRING);
+VAR f: F.Formula; at: INTEGER;
+BEGIN ASSERT(D.Parse(text, f, at) = D.Ok); ASSERT(at = -1); ASSERT(D.Format(f) = same)
+END Accept;
+
+PROCEDURE Texts;
+VAR f, g, empty: F.Formula; limits: D.Limits; clause, none: List.List; at, i, k, x, status, ok: INTEGER; text: STRING; noise: ARRAY 60 OF CHAR; letters: STRING;
+BEGIN
+  Accept("p cnf 0 0", "p cnf 0 0\n"); Accept("p cnf 0 1\n0", "p cnf 0 1\n0\n"); Accept("p cnf 3 0\n", "p cnf 3 0\n");
+  Accept("c a comment p cnf 9 9\nc\n p\tcnf  3 2 \r\n1 -3\n0\ncomment\n  2 0", "p cnf 3 2\n1 -3 0\n2 0\n");
+  Accept("c \u{fc}\np cnf 1000000 1\n-1000000 0\n", "p cnf 1000000 1\n-1000000 0\n");
+  Refuse("", D.Truncated, 0); Refuse("c", D.Truncated, 1); Refuse("1 0", D.Syntax, 0); Refuse("p", D.Truncated, 1);
+  Refuse("p cn", D.Truncated, 4); Refuse("p cnx 1 1\n", D.Syntax, 4); Refuse("pcnf 1 1\n", D.Syntax, 1); Refuse("p cnf1 1\n", D.Syntax, 5);
+  Refuse("p cnf 1", D.Truncated, 7); Refuse("p cnf 1\n1 0", D.Syntax, 7); Refuse("p cnf -1 1\n", D.Syntax, 6); Refuse("p cnf 1 1 1\n1 0", D.Syntax, 10);
+  Refuse("p cnf 1000001 1\n", D.TooLarge, 6); Refuse("p cnf 1 10000001\n", D.TooLarge, 8);
+  Refuse("p cnf 99999999999999999999999999 1\n", D.TooLarge, 6);
+  Refuse("p cnf 2 1\n1 2", D.Truncated, 13); Refuse("p cnf 2 1\n1 3 0", D.Corrupt, 12); Refuse("p cnf 2 1\n1 0 2 0", D.Corrupt, 14);
+  Refuse("p cnf 2 2\n1 0", D.Corrupt, 13); Refuse("p cnf 2 1\n1 99999999999999 0", D.TooLarge, 12);
+  Refuse("p cnf 2 1\n+1 0", D.Syntax, 10); Refuse("p cnf 2 1\n01 0", D.Syntax, 10); Refuse("p cnf 2 1\n1 -0", D.Syntax, 12); Refuse("p cnf 2 1\n1 00", D.Syntax, 12);
+  Refuse("p cnf 2 1\n1 - 2 0", D.Syntax, 13); Refuse("p cnf 2 1\n1 -", D.Truncated, 13); Refuse("p cnf 2 1\n1x 0", D.Syntax, 11);
+  Refuse("p cnf 2 1\n1 c 0", D.Syntax, 12); Refuse("p cnf 2 1\n1 0\n%\n0\n", D.Syntax, 14); Refuse("p cnf 2 1\n1 \u{fc} 0", D.Syntax, 12);
+  Refuse("p cnf 1 1\np cnf 1 1\n1 0", D.Syntax, 10);
+  (* The limits, on both sides. *)
+  limits.variables := 2; limits.clauses := 2; limits.literals := 3; text := "p cnf 2 2\n1 2 0 -1 0\n";
+  ASSERT(D.ParseWithin(text, limits, f, at) = D.Ok); limits.literals := 2;
+  ASSERT(D.ParseWithin(text, limits, f, at) = D.TooLarge); ASSERT(at = 16); limits.literals := 3; limits.clauses := 1;
+  ASSERT(D.ParseWithin(text, limits, f, at) = D.TooLarge); ASSERT(at = 8); limits.clauses := 2; limits.variables := 1;
+  ASSERT(D.ParseWithin(text, limits, f, at) = D.TooLarge); ASSERT(at = 6);
+  FOR at := 0 TO 5 DO ASSERT(LEN(D.Describe(at)) > 0) END;
+  (* There and back. *)
+  FOR i := 1 TO 300 DO
+    f := empty; F.Declare(f, Below(20));
+    FOR k := 1 TO Below(12) DO
+      clause := none; FOR x := 1 TO Below(6) DO List.Add(clause, (1 + Below(15)) * (1 - 2 * Below(2))) END; F.Clause(f, clause)
+    END;
+    text := D.Format(f); ASSERT(D.Parse(text, g, at) = D.Ok); ASSERT(D.Format(g) = text); ASSERT(F.Extends(f, g) & F.Extends(g, f));
+    F.Clause(f, clause); ASSERT(F.Extends(f, g) & ~F.Extends(g, f))
+  END;
+  (* Noise in the alphabet of the format: no trap, and a formula only from text that means one. *)
+  letters := "0123-- \n\n  012 c"; ok := 0;
+  FOR i := 1 TO 30000 DO
+    k := Below(14); FOR x := 0 TO k - 1 DO noise[x] := letters[Below(LEN(letters))] END; noise[k] := 0X;
+    text := "p cnf " + Text.FromInt(Below(4)); text := text + (" " + Text.FromInt(Below(3))) + ("\n" + STR(noise));
+    IF Below(20) = 0 THEN noise[0] := CHR(1 + Below(400)); noise[1] := 0X; text := text + STR(noise) END;
+    f := empty; status := D.Parse(text, f, at);
+    IF status = D.Ok THEN INC(ok); ASSERT(D.Parse(D.Format(f), g, at) = D.Ok); ASSERT(D.Format(f) = D.Format(g))
+    ELSE ASSERT((at >= 0) & (at <= LEN(Text.Encode(text)))); ASSERT(F.Variables(f) = 0)
+    END
+  END;
+  ASSERT(ok > 1000)
+END Texts;
+
+PROCEDURE main(): INTEGER;
+VAR text: STRING; k, at: INTEGER;
+BEGIN
+  IF Process.ArgumentCount() = 0 THEN Random.Seed(seed, 7); Pairs; Names; Texts; Meanings; Undeclared; HelpVariables; Lengths
+  ELSE ASSERT(Process.Argument(0, text) = Process.Ok); ASSERT(Text.ParseInt(text, k, at) = 0); Mistake(k)
+  END
+RETURN 0
+END main;
+END Main.

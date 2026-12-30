@@ -1,0 +1,86 @@
+MODULE Main;
+(* Systems of 60 to 200 rows with answers known exactly. All numbers are whole
+   and small, so that the products that make the right-hand sides are exact. *)
+IMPORT M := Numbers.Matrix, L := Numbers.Linear;
+
+VAR seed: INTEGER;
+
+PROCEDURE Random(limit: INTEGER): REAL;         (* a whole number from -limit to limit *)
+BEGIN seed := (seed * 1103515245 + 12345) MOD 2147483648
+RETURN FLT(seed DIV 65536 MOD (2 * limit + 1) - limit)
+END Random;
+
+(* Equal, except that an exact 0 may come back as at most 1.0E-20. *)
+PROCEDURE Right(got, want: M.Matrix): BOOLEAN;
+VAR i, j: INTEGER; right: BOOLEAN; x: REAL;
+BEGIN
+  right := (M.Rows(got) = M.Rows(want)) & (M.Columns(got) = M.Columns(want));
+  IF right THEN
+    FOR i := 0 TO M.Rows(got) - 1 DO
+      FOR j := 0 TO M.Columns(got) - 1 DO
+        x := M.Get(want, i, j); right := right & ((M.Get(got, i, j) = x) OR (x = 0.0) & (ABS(M.Get(got, i, j)) <= 1.0E-20))
+      END
+    END
+  END
+RETURN right
+END Right;
+
+PROCEDURE Whole(rows, columns, limit: INTEGER; VAR a: M.Matrix);
+VAR i, j: INTEGER;
+BEGIN
+  M.Zero(rows, columns, a);
+  FOR i := 0 TO rows - 1 DO FOR j := 0 TO columns - 1 DO M.Set(a, i, j, Random(limit)) END END
+END Whole;
+
+PROCEDURE Square(n: INTEGER);
+VAR a, x, y, b: M.Matrix; s: L.Solver;
+BEGIN
+  Whole(n, n, 9, a); Whole(n, 3, 99, x); M.Multiply(a, x, b);
+  ASSERT(L.Prepare(a, s) = L.Ok); ASSERT(L.SolveWith(s, b, y) = L.Ok); ASSERT(Right(y, x));
+  (* The last row a sum of two others *)
+  M.Row(a, 0, x); M.Row(a, 7, y); M.Add(x, y, x); M.SetRow(a, n - 1, x);
+  y := b; ASSERT(L.Solve(a, b, y) = L.Singular); ASSERT(M.Equal(y, b)); ASSERT(L.Condition(a) > 1.0E+13)
+END Square;
+
+(* Second differences. The solution for ones is i * (n + 1 - i) / 2. *)
+PROCEDURE Differences(n: INTEGER);
+VAR a, b, x: M.Matrix; i: INTEGER; c: REAL;
+BEGIN
+  M.Zero(n, n, a); M.Zero(n, 1, b);
+  FOR i := 0 TO n - 1 DO
+    M.Set(a, i, i, 2.0); M.SetItem(b, i, 1.0);
+    IF i > 0 THEN M.Set(a, i, i - 1, -1.0); M.Set(a, i - 1, i, -1.0) END
+  END;
+  ASSERT(L.Solve(a, b, x) = L.Ok);
+  FOR i := 0 TO n - 1 DO ASSERT(M.Item(x, i) = FLT((i + 1) * (n - i)) / 2.0) END;
+  ASSERT(L.Determinant(a) = FLT(n + 1));
+  c := FLT((n + 1) * (n + 1) DIV 2); ASSERT((n MOD 2 = 1) & (ABS(L.Condition(a) / c - 1.0) < 1.0E-10))
+END Differences;
+
+(* Two copies of the same rows, with an error on the one and its opposite on
+   the other: the error is at right angles to every column. *)
+PROCEDURE Tall(rows, columns: INTEGER);
+VAR a, x, y, b, c, e: M.Matrix;
+BEGIN
+  Whole(rows, columns, 9, a); Whole(columns, 2, 99, x); Whole(rows, 2, 999, e); M.Multiply(a, x, b);
+  M.Subtract(b, e, c); M.Add(b, e, b); M.Stack(a, a, a); M.Stack(b, c, b);
+  ASSERT(L.LeastSquares(a, b, y) = L.Ok); ASSERT(Right(y, x));
+  M.Column(a, 0, e); M.SetColumn(a, columns - 1, e); ASSERT(L.LeastSquares(a, b, y) = L.Singular)
+END Tall;
+
+(* A product of whole triangular matrices with ones on the diagonals has a whole
+   inverse and the determinant 1. *)
+PROCEDURE Unimodular(n: INTEGER);
+VAR a, u, x, y, one: M.Matrix; i, j: INTEGER;
+BEGIN
+  M.Identity(n, a); M.Identity(n, u);
+  FOR i := 1 TO n - 1 DO FOR j := i - 3 TO i - 1 DO IF j >= 0 THEN M.Set(a, i, j, Random(1)); M.Set(u, j, i, Random(1)) END END END;
+  M.Multiply(a, u, a); ASSERT(L.Inverse(a, x) = L.Ok);
+  M.Identity(n, one); M.Multiply(a, x, y); ASSERT(Right(y, one)); ASSERT(L.Determinant(a) = 1.0)
+END Unimodular;
+
+PROCEDURE main(): INTEGER;
+BEGIN seed := 5; Square(60); Square(120); Square(200); Differences(99); Differences(199); Tall(60, 45); Tall(100, 80); Unimodular(24)
+RETURN 0
+END main;
+END Main.

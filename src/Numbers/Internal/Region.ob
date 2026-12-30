@@ -1,0 +1,75 @@
+MODULE Numbers.Internal.Region;
+(* One step of a search for a minimum, for Numbers.Minimum and Numbers.Fitting.
+   Not meant for clients. *)
+IMPORT Math, N := Numbers, M := Numbers.Matrix;
+
+CONST
+  MaxSize* = 64;                        (* unknowns *)  (* LIMITS.md#unknowns-of-a-search *)
+  (* STOPGAP: vectors are arrays of this fixed size, in Minimum and Fitting too. Grids
+     would replace them. *)
+  Infinity* = N.Infinity;
+
+TYPE List* = ARRAY MaxSize OF REAL;
+
+PROCEDURE Larger*(x, y: REAL): REAL;
+BEGIN IF y > x THEN x := y END
+RETURN x
+END Larger;
+
+PROCEDURE Length*(q: List; n: INTEGER): REAL;
+VAR i: INTEGER; most, sum: REAL;
+BEGIN
+  most := 0.0; FOR i := 0 TO n - 1 DO most := Larger(most, ABS(q[i])) END; sum := 0.0;
+  IF (most > 0.0) & Math.IsFinite(most) THEN FOR i := 0 TO n - 1 DO sum := sum + (q[i] / most) * (q[i] / most) END; most := most * Math.Sqrt(sum) END
+RETURN most
+END Length;
+
+(* The q within the radius where the sum of slope[k] q[k] + curve[k] q[k]^2 / 2
+   is least, and how far below 0 that is. A curve[k] may be 0 or negative, but
+   then the radius must be finite. *)
+PROCEDURE Step*(n: INTEGER; curve, slope: List; radius: REAL; VAR q: List): REAL;
+VAR k, turn, least: INTEGER; shift, low, high, middle, size, gain: REAL; full: BOOLEAN;
+
+  PROCEDURE Fill(more: REAL): REAL;             (* q for the shift, and its length *)
+  VAR k: INTEGER; d: REAL;
+  BEGIN
+    FOR k := 0 TO n - 1 DO
+      q[k] := 0.0; d := curve[k] + shift + more;
+      IF slope[k] # 0.0 THEN IF d > 0.0 THEN q[k] := -slope[k] / d ELSE q[k] := Infinity END END
+    END
+  RETURN Length(q, n)
+  END Fill;
+
+BEGIN
+  least := 0; FOR k := 1 TO n - 1 DO IF curve[k] < curve[least] THEN least := k END END;
+  shift := Larger(0.0, -curve[least]); full := curve[least] >= 0.0; size := Fill(0.0);
+  IF ~(size <= radius) THEN
+    high := Length(slope, n) / radius; low := 0.0; turn := 0;
+    WHILE turn < 100 DO                         (* where the length is the radius, from outside *)  (* LIMITS.md#turns-for-a-radius *)
+      IF low < 1.0E-3 * high THEN middle := 1.0E-3 * high ELSE middle := 0.5 * low + 0.5 * high END;
+      IF (middle < 1.0E-30 * (shift + ABS(curve[least]))) OR (high - low <= 1.0E-6 * high) THEN turn := 100
+      ELSIF Fill(middle) > radius THEN low := middle
+      ELSE high := middle
+      END;
+      INC(turn)
+    END;
+    size := Fill(high)
+  END;
+  IF ~full & (size < radius) THEN               (* downhill both ways along the least curve: the rest of the radius goes there *)
+    size := 0.0; FOR k := 0 TO n - 1 DO IF k # least THEN size := size + (q[k] / radius) * (q[k] / radius) END END;
+    middle := 0.0; IF size < 1.0 THEN middle := radius * Math.Sqrt(1.0 - size) END; IF slope[least] > 0.0 THEN middle := -middle END;
+    IF ABS(middle) > ABS(q[least]) THEN q[least] := middle END
+  END;
+  gain := 0.0; FOR k := 0 TO n - 1 DO gain := gain - q[k] * (slope[k] + 0.5 * curve[k] * q[k]) END
+RETURN gain
+END Step;
+
+(* "name = 1.5 +- 0.25", or "name = 1.5, error unknown" with an infinite error *)
+PROCEDURE Line*(name: STRING; x, error: REAL; what: STRING): STRING;
+VAR text: STRING;
+BEGIN
+  text := name + (" = " + M.Number(x)); IF Math.IsFinite(error) THEN text := text + (" +- " + M.Number(error)) ELSE text := text + (", " + what + " unknown") END
+RETURN text
+END Line;
+
+END Numbers.Internal.Region.

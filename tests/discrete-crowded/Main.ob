@@ -1,0 +1,136 @@
+(* What a caller gets when a formula is too large for a table. Most of these limits are beyond the memory of a
+   small computer, so a stand-in is tried as well: with the word "tables" the library must have been changed so that
+   a table of the proof checker holds 16,384 numbers (Rows = 1 in Numbers.Proof), and with "length" so that a
+   formula has at most 1000 (Numbers.Formula), and with "steps" so that a check of a proof has 60 steps or 1 (Numbers.Proof).
+   When all is right, the last line of such a part stops the program. With the library as it is there is nothing
+   to check, and one line says so. *)
+MODULE Main;
+IMPORT F := Numbers.Formula, Proof := Numbers.Proof, Cases := Numbers.Cases, Breaking := Numbers.Breaking, SAT := Numbers.SAT, List := Numbers.List,
+  Search, C := IO.Console, Files := IO.Files, IO, Process;
+
+VAR part: STRING; at: INTEGER; none: List.List;
+
+(* No model: all four clauses over x and x + 1, without the last one if there is to be one. *)
+PROCEDURE Square(VAR f: F.Formula; x: INTEGER; model: BOOLEAN);
+BEGIN F.Either(f, x, x + 1); F.Either(f, x, -(x + 1)); F.Either(f, -x, x + 1); IF ~model THEN F.Either(f, -x, -(x + 1)) END
+END Square;
+
+(* So many clauses that say nothing about the rest. *)
+PROCEDURE Fill(VAR f: F.Formula; clauses: INTEGER);
+VAR i: INTEGER;
+BEGIN FOR i := 1 TO clauses DO F.Either(f, 10 + i, 11 + i) END
+END Fill;
+
+(* The loop with Step, which must come to an end. *)
+PROCEDURE Loop(f: F.Formula; VAR run: Cases.Run): INTEGER;
+VAR limits: SAT.Limits; status, turns: INTEGER;
+BEGIN
+  SAT.Defaults(limits); Cases.Start(f, none, run); turns := 0;
+  REPEAT INC(turns); status := Cases.Step(run, limits, 1000000000); ASSERT(turns < 9) UNTIL status # Cases.Ok
+RETURN status
+END Loop;
+
+(* The checker refuses before it asks for a table, so this takes no memory. *)
+PROCEDURE Largest;
+VAR f: F.Formula; run: Cases.Run;
+BEGIN
+  F.Declare(f, 67108864); F.Require(f, 1); F.Require(f, -1); ASSERT(Proof.Check(f, "0\n", at) = Proof.TooLarge); ASSERT(at = 0);
+  Cases.Start(f, none, run); ASSERT(Cases.Resume(run, Cases.Record(run) + "case 0\n0\nend\n", at) = Cases.TooLarge); ASSERT(Cases.Finished(run) = 0)
+END Largest;
+
+PROCEDURE Skip(why: STRING);
+BEGIN ASSERT(C.PrintLine("Nothing was checked: " + why + ", and this part needs a small one.") = IO.Ok)
+END Skip;
+
+(* Has the library the small table? The size has no public name, but this formula has room in any other one. *)
+PROCEDURE IsSmall(): BOOLEAN;
+VAR f: F.Formula;
+BEGIN Square(f, 1, FALSE); F.Declare(f, 8192)
+RETURN Proof.Check(f, "1 0\n", at) = Proof.TooLarge
+END IsSmall;
+
+PROCEDURE Tables;
+VAR f, g, empty: F.Formula; run: Cases.Run; order: Breaking.Order; answer: SAT.Answer; record: STRING; small: BOOLEAN;
+BEGIN
+  small := IsSmall(); IF ~small THEN Skip("a table of the checker has its full size") ELSE
+    (* variables: 2 n + 2 numbers *)
+    Square(f, 1, FALSE); F.Declare(f, 8191); ASSERT(Proof.Check(f, "1 0\n", at) = Proof.Ok); ASSERT(Loop(f, run) = Cases.Unsatisfiable);
+    F.Declare(f, 8192); ASSERT(Proof.Check(f, "1 0\n", at) = Proof.TooLarge); ASSERT(Loop(f, run) = Cases.TooLarge); ASSERT(Cases.Open(run) = 1);
+    Breaking.Start(f, order); ASSERT(Breaking.Solve(order, answer) = SAT.Undecided); ASSERT(answer.reason = SAT.TooLarge);
+    Square(g, 1, TRUE); F.Declare(g, 8192); ASSERT(Loop(g, run) = Cases.Satisfiable);                                 (* a model needs no checker *)
+    (* clauses: 7 numbers for each with two literals, and one more *)
+    g := empty; Fill(g, 2336); Square(g, 1, FALSE); ASSERT(Proof.Check(g, "1 0\n", at) = Proof.Unfinished);              (* room for the formula alone *)
+    g := empty; Fill(g, 2337); Square(g, 1, FALSE); ASSERT(Proof.Check(g, "1 0\n", at) = Proof.TooLarge); ASSERT(Loop(g, run) = Cases.TooLarge);
+    g := empty; Fill(g, 2335); Square(g, 1, FALSE); ASSERT(Proof.Check(g, "1 0\n", at) = Proof.Ok); ASSERT(Loop(g, run) = Cases.Unsatisfiable);
+    record := Cases.Record(run); Cases.Start(g, none, run); ASSERT(Cases.Resume(run, record, at) = Cases.Ok)
+  END;
+  ASSERT(~small)                                       (* tables: all is right *)
+END Tables;
+
+(* A formula with this many literals and ends of clauses. *)
+PROCEDURE Long(length: INTEGER; model: BOOLEAN; VAR f: F.Formula);
+VAR new: F.Formula; clause: List.List;
+BEGIN
+  Square(new, 1, model); Fill(new, 300); WHILE F.Length(new) + List.Count(clause) + 1 < length DO List.Add(clause, 20 + List.Count(clause)) END;
+  F.Clause(new, clause); ASSERT(F.Length(new) = length); f := new
+END Long;
+
+PROCEDURE Length;
+VAR f: F.Formula; run, again: Cases.Run; split, path, table: List.List; order: Breaking.Order; limits: SAT.Limits; i: INTEGER; small: BOOLEAN;
+BEGIN
+  small := F.MaxLength = 1000; IF ~small THEN Skip("a formula can have its full length") ELSE
+    Long(F.MaxLength, FALSE, f);                         (* as long as can be *)
+    FOR i := 1 TO 3 DO List.Add(split, 200 + i) END; SAT.Defaults(limits); ASSERT(Loop(f, run) = Cases.TooLarge);
+    Cases.Start(f, split, run); ASSERT(Cases.NextWithin(run, limits) = Cases.TooLarge);                                (* no room for the literals of the case *)
+    (* each case adds a clause with 3 literals to what is left. The first two still fit, and the third does not *)
+    Long(F.MaxLength - 11, FALSE, f); Cases.Start(f, split, run);
+    ASSERT(Cases.NextWithin(run, limits) = Cases.Ok); ASSERT(Cases.NextWithin(run, limits) = Cases.Ok);
+    ASSERT(Cases.NextWithin(run, limits) = Cases.TooLarge); ASSERT(Cases.Finished(run) = 2);
+    Cases.Start(f, split, again); ASSERT(Cases.Resume(again, Cases.Record(run), at) = Cases.Ok); ASSERT(Cases.Finished(again) = 2);
+    Cases.Current(run, path); ASSERT(Cases.Resume(again, Cases.Record(run) + "case " + List.Format(path) + " 0\n1 0\n0\nend\n", at) = Cases.TooLarge); ASSERT(Cases.Finished(again) = 2);
+    (* two clauses with 3 numbers each for the order of three objects *)
+    FOR i := 401 TO 403 DO List.Add(table, i) END;
+    Long(F.MaxLength - 6, TRUE, f); F.Declare(f, 403); Breaking.Start(f, order); ASSERT(Breaking.Sort(order, table, 3, 0, at) = Breaking.Ok);
+    Long(F.MaxLength - 5, TRUE, f); F.Declare(f, 403); Breaking.Start(f, order); ASSERT(Breaking.Sort(order, table, 3, 0, at) = Breaking.TooLarge)
+  END;
+  ASSERT(~small)                                       (* length: all is right *)
+END Length;
+
+(* A checker with few steps. More conflicts do not help then, and nothing asks for them again and again. *)
+PROCEDURE Pigeons(holes: INTEGER; VAR f: F.Formula);
+VAR i, j: INTEGER; group: List.List;
+BEGIN
+  F.Declare(f, holes * (holes + 1));
+  FOR i := 0 TO holes DO List.Clear(group); FOR j := 1 TO holes DO List.Add(group, i * holes + j) END; F.Clause(f, group) END;
+  FOR j := 1 TO holes DO List.Clear(group); FOR i := 0 TO holes DO List.Add(group, i * holes + j) END; F.AtMostOne(f, group) END
+END Pigeons;
+
+PROCEDURE Steps;
+VAR f: F.Formula; run: Cases.Run; split, path: List.List; limits: SAT.Limits; bounds: Proof.Limits; small: BOOLEAN; turns, divided, why: INTEGER; record: STRING;
+BEGIN
+  Proof.Defaults(bounds); small := bounds.steps <= 60; IF ~small THEN Skip("the checker may take all its steps") ELSE
+    Pigeons(4, f); Cases.Busiest(f, 4, split); Cases.Start(f, split, run); SAT.Defaults(limits); turns := 0;
+    IF bounds.steps = 1 THEN                           (* too few for any case, so it is divided until no variable is left *)
+      WHILE Cases.Step(run, limits, 1000000000) = Cases.Ok DO INC(turns); ASSERT(turns < 99) END;
+      ASSERT(Cases.Step(run, limits, 1000000000) = Cases.Unfinished); Cases.Current(run, path); ASSERT((List.Count(path) = 20) & (turns = 16) & (Cases.Finished(run) = 0))
+    ELSE                                               (* enough for the cases, but not for the last question *)
+      WHILE Cases.Step(run, limits, 1000000000) = Cases.Ok DO INC(turns); ASSERT(turns < 99) END; divided := turns - Cases.Finished(run); ASSERT(divided > 0);
+      ASSERT(Cases.Step(run, limits, 1000000000) = Cases.LastUnfinished); ASSERT(limits.conflicts = 1000000); record := Cases.Record(run);
+      ASSERT(Search.Solve(f, split, "crowded.txt", limits, 1000000000, run) = Cases.LastUnfinished); ASSERT(Cases.Record(run) = record);
+      ASSERT(Search.Solve(f, split, "crowded.txt", limits, 1000000000, run) = Cases.LastUnfinished); ASSERT(Cases.Record(run) = record);
+      ASSERT(Files.Remove("crowded.txt", why) = IO.Ok)
+    END
+  END;
+  ASSERT(~small)                                       (* steps: all is right *)
+END Steps;
+
+PROCEDURE main(): INTEGER;
+BEGIN
+  IF Process.ArgumentCount() = 0 THEN Largest
+  ELSE
+    ASSERT(Process.Argument(0, part) = Process.Ok);
+    IF part = "tables" THEN Tables ELSIF part = "length" THEN Length ELSE ASSERT(part = "steps"); Steps END
+  END
+RETURN 0
+END main;
+END Main.

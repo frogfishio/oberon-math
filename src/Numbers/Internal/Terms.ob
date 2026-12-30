@@ -1,0 +1,868 @@
+MODULE Numbers.Internal.Terms;
+(* Internal to @oberon/math: polynomials with whole coefficients, as linked lists of terms with the highest first. NIL is 0. Lists
+   belong to whoever holds them and must be freed. When the budget of a run is
+   used up, stop is set: lists are still sound, but their values are wrong, and
+   the caller must free them and not use them. *)
+IMPORT Cell := Numbers.Internal.Cell, Numbers.Internal.Dense, Numbers.Internal.Modular;
+
+CONST
+  MaxVariables* = 4096;                                (* LIMITS.md#variables-of-a-polynomial *)
+  MaxDepth = 400;                                      (* LIMITS.md#common-divisors-inside-each-other *)
+  Near* = 8;                                           (* a term has room for the powers of so many variables. LIMITS.md#pages-of-a-table *)
+  MaxPower* = 1000000000;  (* LIMITS.md#power-of-a-variable *)
+  Lexicographic* = 0; GradedReverse* = 1;              (* order *)
+  Unproved* = 4; OutOfPower* = 5;                      (* stop, as in Modular: a result without its proof; a power above MaxPower *)
+  MaxHeuristicBits = 12000;                            (* a choice for speed: 13 pairs took the same time with 6,000 to 48,000, within a quarter. LIMITS.md#digits-of-a-guessed-divisor *)
+
+TYPE
+  Term* = POINTER TO Data;
+  (* The powers of Near more variables, from the first one on. The parts of a term are in the order of the variables, and one
+     that is not there stands for zeros. So a term takes memory for the variables that it has, not for all there are. *)
+  Wide = POINTER TO RECORD next: Wide; first: INTEGER; power: ARRAY Near OF INT32 END;
+  Data* = RECORD next*: Term; c*: Cell.Number; power*: ARRAY Near OF INT32; wide: Wide END;
+  Run* = RECORD (Modular.Run)
+    variables*, order*: INTEGER;
+    depth: INTEGER                                     (* the calls of GCD inside each other *)
+  END;
+
+  (* A number for each variable, 0 at first. *)
+  Places* = RECORD near: ARRAY 32 OF INTEGER; far: POINTER TO RECORD at: ARRAY MaxVariables OF INTEGER END END;  (* LIMITS.md#pages-of-a-table *)
+
+(* ---- Memory ---- *)
+
+(* A run without limits but memory. *)
+PROCEDURE Start*(variables, order: INTEGER; VAR r: Run);
+BEGIN r.steps := 4611686018427387904; r.terms := r.steps; r.stop := 0; r.p := 0; r.variables := variables; r.order := order  (* LIMITS.md#whole-numbers-in-64-bits *)
+END Start;
+
+PROCEDURE New*(VAR r: Run): Term;
+VAR t: Term;
+BEGIN
+  t := NIL;
+  IF r.stop = 0 THEN
+    IF r.terms <= 0 THEN r.stop := Modular.OutOfTerms ELSE Modular.Spend(r, 10); NEW(t); IF t = NIL THEN r.stop := Modular.OutOfMemory ELSE DEC(r.terms) END END
+  END
+RETURN t
+END New;
+
+PROCEDURE NewWide(VAR r: Run; first: INTEGER; next: Wide): Wide;       (* counts as a term *)
+VAR b: Wide;
+BEGIN
+  b := NIL;
+  IF r.stop = 0 THEN
+    IF r.terms <= 0 THEN r.stop := Modular.OutOfTerms ELSE Modular.Spend(r, 10); NEW(b); IF b = NIL THEN r.stop := Modular.OutOfMemory ELSE DEC(r.terms); b.first := first; b.next := next END END
+  END
+RETURN b
+END NewWide;
+
+PROCEDURE DropWide(VAR r: Run; t: Term);
+VAR b: Wide;
+BEGIN WHILE t.wide # NIL DO b := t.wide; t.wide := b.next; FREE(b); INC(r.terms) END
+END DropWide;
+
+PROCEDURE Drop(VAR r: Run; t: Term);
+BEGIN DropWide(r, t); FREE(t); INC(r.terms)
+END Drop;
+
+PROCEDURE Free*(VAR r: Run; VAR a: Term);
+VAR next: Term;
+BEGIN WHILE a # NIL DO next := a.next; Drop(r, a); a := next END
+END Free;
+
+(* ---- A number for each variable ---- *)
+
+(* Memory for so many variables. *)
+PROCEDURE Reserve*(VAR r: Run; VAR p: Places; count: INTEGER);
+BEGIN IF (count > LEN(p.near)) & (p.far = NIL) & (r.stop = 0) THEN NEW(p.far); IF p.far = NIL THEN r.stop := Modular.OutOfMemory END END
+END Reserve;
+
+PROCEDURE Release*(VAR p: Places);
+BEGIN IF p.far # NIL THEN FREE(p.far); p.far := NIL END
+END Release;
+
+PROCEDURE Get*(p: Places; v: INTEGER): INTEGER;        (* 0 without memory *)
+VAR value: INTEGER;
+BEGIN value := 0; IF v < LEN(p.near) THEN value := p.near[v] ELSIF p.far # NIL THEN value := p.far.at[v] END
+RETURN value
+END Get;
+
+PROCEDURE Set*(VAR p: Places; v, value: INTEGER);
+BEGIN IF v < LEN(p.near) THEN p.near[v] := value ELSIF p.far # NIL THEN p.far.at[v] := value END
+END Set;
+
+(* The numbers for the first count variables. Both have memory for them. *)
+PROCEDURE CopyPlaces*(from: Places; count: INTEGER; VAR to: Places);
+VAR v: INTEGER;
+BEGIN FOR v := 0 TO count - 1 DO Set(to, v, Get(from, v)) END
+END CopyPlaces;
+
+(* ---- Powers ---- *)
+
+PROCEDURE PowerOfWide(t: Term; v: INTEGER): INTEGER;
+VAR b: Wide; power: INTEGER;
+BEGIN b := t.wide; power := 0; WHILE (b # NIL) & (b.first + Near <= v) DO b := b.next END; IF b # NIL THEN IF b.first <= v THEN power := b.power[v MOD Near] END END
+RETURN power
+END PowerOfWide;
+
+(* The power of variable v. Of the first variables t.power has it too. *)
+PROCEDURE PowerAt*(t: Term; v: INTEGER): INTEGER;
+VAR power: INTEGER;
+BEGIN IF v < Near THEN power := t.power[v] ELSE power := PowerOfWide(t, v) END
+RETURN power
+END PowerAt;
+
+PROCEDURE SetPower*(VAR r: Run; t: Term; v, power: INTEGER);
+VAR b, last: Wide;
+BEGIN
+  IF v < Near THEN t.power[v] := power
+  ELSE
+    b := t.wide; last := NIL; WHILE (b # NIL) & (b.first + Near <= v) DO last := b; b := b.next END;
+    IF b # NIL THEN IF b.first > v THEN b := NIL END END;
+    IF (b = NIL) & (power # 0) THEN
+      IF last = NIL THEN b := NewWide(r, v - v MOD Near, t.wide); IF b # NIL THEN t.wide := b END ELSE b := NewWide(r, v - v MOD Near, last.next); IF b # NIL THEN last.next := b END END
+    END;
+    IF b # NIL THEN b.power[v MOD Near] := power END
+  END
+END SetPower;
+
+(* Take the next part of a or b, or of both if they are for the same variables. NIL stands for zeros. FALSE: both are at their end. *)
+PROCEDURE Meet(VAR a, b, x, y: Wide): BOOLEAN;
+VAR first: INTEGER;
+BEGIN
+  x := a; y := b;
+  IF x # NIL THEN first := x.first; IF y # NIL THEN IF y.first < first THEN x := NIL ELSIF y.first > first THEN y := NIL END END END;
+  IF x # NIL THEN a := x.next END; IF y # NIL THEN b := y.next END
+RETURN (x # NIL) OR (y # NIL)
+END Meet;
+
+PROCEDURE Of(b: Wide; i: INTEGER): INTEGER;
+VAR power: INTEGER;
+BEGIN power := 0; IF b # NIL THEN power := b.power[i] END
+RETURN power
+END Of;
+
+(* T is new, and gets j times the powers of a and k times those of b, which may be NIL for zeros. None is below 0. *)
+PROCEDURE MixWide(VAR r: Run; t, a: Term; j: INTEGER; b: Term; k: INTEGER);
+VAR u, v, x, y, last, new: Wide; i, power: INTEGER;
+BEGIN
+  u := a.wide; v := NIL; IF b # NIL THEN v := b.wide END; last := NIL;
+  WHILE (r.stop = 0) & Meet(u, v, x, y) DO
+    IF x # NIL THEN new := NewWide(r, x.first, NIL) ELSE new := NewWide(r, y.first, NIL) END;
+    IF new # NIL THEN
+      IF last = NIL THEN t.wide := new ELSE last.next := new END; last := new;
+      FOR i := 0 TO Near - 1 DO power := j * Of(x, i) + k * Of(y, i); IF power > MaxPower THEN r.stop := OutOfPower; power := 0 END; new.power[i] := power END
+    END
+  END
+END MixWide;
+
+PROCEDURE Mix*(VAR r: Run; t, a: Term; j: INTEGER; b: Term; k: INTEGER);
+VAR i, power: INTEGER;
+BEGIN
+  FOR i := 0 TO Near - 1 DO power := j * a.power[i] + k * b.power[i]; IF power > MaxPower THEN r.stop := OutOfPower; power := 0 END; t.power[i] := power END;
+  IF (a.wide # NIL) OR (b.wide # NIL) THEN MixWide(r, t, a, j, b, k) END
+END Mix;
+
+PROCEDURE CopyPowers(VAR r: Run; t, a: Term);          (* to t, which is new *)
+BEGIN t.power := a.power; IF a.wide # NIL THEN MixWide(r, t, a, 1, NIL, 0) END
+END CopyPowers;
+
+(* T gets the least powers that those of a and of b go into. Apart: no variable is in both. *)
+PROCEDURE Common*(VAR r: Run; t, a, b: Term; VAR apart: BOOLEAN);
+VAR u, v, x, y, last, new: Wide; i: INTEGER; all: BOOLEAN;
+BEGIN
+  DropWide(r, t); all := TRUE; u := a.wide; v := b.wide; last := NIL;
+  FOR i := 0 TO Near - 1 DO t.power[i] := a.power[i]; IF b.power[i] > a.power[i] THEN t.power[i] := b.power[i] END; all := all & ((a.power[i] = 0) OR (b.power[i] = 0)) END;
+  WHILE (r.stop = 0) & Meet(u, v, x, y) DO
+    IF x # NIL THEN new := NewWide(r, x.first, NIL) ELSE new := NewWide(r, y.first, NIL) END;
+    IF new # NIL THEN
+      IF last = NIL THEN t.wide := new ELSE last.next := new END; last := new;
+      FOR i := 0 TO Near - 1 DO new.power[i] := Of(x, i); IF Of(y, i) > Of(x, i) THEN new.power[i] := Of(y, i) END; all := all & ((Of(x, i) = 0) OR (Of(y, i) = 0)) END
+    END
+  END;
+  apart := all
+END Common;
+
+(* The powers of a and b go into those of common. Is that the least for both? *)
+PROCEDURE IsCommon*(a, b, common: Term): BOOLEAN;
+VAR u, v, x, y, z: Wide; i: INTEGER;
+BEGIN
+  i := 0; WHILE (i < Near) & ((a.power[i] = common.power[i]) OR (b.power[i] = common.power[i])) DO INC(i) END;
+  u := a.wide; v := b.wide; z := common.wide;
+  WHILE (i = Near) & (z # NIL) DO
+    WHILE (u # NIL) & (u.first < z.first) DO u := u.next END; WHILE (v # NIL) & (v.first < z.first) DO v := v.next END;
+    x := u; IF x # NIL THEN IF x.first > z.first THEN x := NIL END END; y := v; IF y # NIL THEN IF y.first > z.first THEN y := NIL END END;
+    i := 0; WHILE (i < Near) & ((Of(x, i) = z.power[i]) OR (Of(y, i) = z.power[i])) DO INC(i) END; z := z.next
+  END
+RETURN i = Near
+END IsCommon;
+
+(* The sum of all powers. *)
+PROCEDURE Total*(t: Term): INTEGER;
+VAR i, total: INTEGER; b: Wide;
+BEGIN
+  total := 0; FOR i := 0 TO Near - 1 DO total := total + t.power[i] END;
+  b := t.wide; WHILE b # NIL DO FOR i := 0 TO Near - 1 DO total := total + b.power[i] END; b := b.next END
+RETURN total
+END Total;
+
+(* The first variable after this one that has a power above 0, or FALSE. *)
+PROCEDURE NextIn*(t: Term; VAR v, power: INTEGER): BOOLEAN;
+VAR b: Wide; found: BOOLEAN;
+BEGIN
+  INC(v); found := FALSE; WHILE ~found & (v < Near) DO power := t.power[v]; found := power > 0; IF ~found THEN INC(v) END END;
+  IF ~found THEN
+    b := t.wide; WHILE (b # NIL) & (b.first + Near <= v) DO b := b.next END;
+    WHILE ~found & (b # NIL) DO
+      IF v < b.first THEN v := b.first END; WHILE ~found & (v < b.first + Near) DO power := b.power[v MOD Near]; found := power > 0; IF ~found THEN INC(v) END END; b := b.next
+    END
+  END
+RETURN found
+END NextIn;
+
+(* Every variable v becomes the one with the number that places has for it, and no two become the same. *)
+PROCEDURE Rename*(VAR r: Run; t: Term; places: Places);
+VAR old: Data; i: INTEGER; b: Wide;
+BEGIN
+  old.power := t.power; b := t.wide; t.wide := NIL; FOR i := 0 TO Near - 1 DO t.power[i] := 0 END;
+  FOR i := 0 TO Near - 1 DO IF old.power[i] # 0 THEN SetPower(r, t, Get(places, i), old.power[i]) END END;
+  WHILE b # NIL DO FOR i := 0 TO Near - 1 DO IF b.power[i] # 0 THEN SetPower(r, t, Get(places, b.first + i), b.power[i]) END END; old.wide := b; b := b.next; FREE(old.wide); INC(r.terms) END
+END Rename;
+
+(* ---- Order ---- *)
+
+PROCEDURE Compare*(VAR r: Run; a, b: Term): INTEGER;
+VAR i, near, order: INTEGER; u, v, x, y: Wide;
+BEGIN
+  order := 0; i := 0; near := r.variables; IF near > Near THEN near := Near END;
+  IF r.order = Lexicographic THEN
+    WHILE (i < near) & (order = 0) DO order := a.power[i] - b.power[i]; INC(i) END;
+    IF (order = 0) & (r.variables > Near) THEN u := a.wide; v := b.wide; WHILE (order = 0) & Meet(u, v, x, y) DO i := 0; WHILE (i < Near) & (order = 0) DO order := Of(x, i) - Of(y, i); INC(i) END END END
+  ELSE
+    order := Total(a) - Total(b);
+    IF (order = 0) & (r.variables > Near) THEN u := a.wide; v := b.wide; WHILE Meet(u, v, x, y) DO FOR i := 0 TO Near - 1 DO IF Of(x, i) # Of(y, i) THEN order := Of(y, i) - Of(x, i) END END END END;       (* the last one counts *)
+    i := near - 1; WHILE (i >= 0) & (order = 0) DO order := b.power[i] - a.power[i]; DEC(i) END
+  END
+RETURN order
+END Compare;
+
+(* a := a + b. B is used up. *)
+PROCEDURE Join*(VAR r: Run; VAR a: Term; b: Term);
+VAR last, at, next: Term; order: INTEGER;
+BEGIN
+  last := NIL; at := a;
+  WHILE b # NIL DO
+    IF at = NIL THEN order := -1 ELSE order := Compare(r, at, b) END; Modular.Spend(r, 1);
+    IF order > 0 THEN last := at; at := at.next
+    ELSIF order < 0 THEN
+      next := b.next; b.next := at; IF last = NIL THEN a := b ELSE last.next := b END; last := b; b := next
+    ELSE
+      Modular.Spend(r, Cell.Weight(b.c)); Cell.Add(at.c, b.c, at.c); next := b.next; Drop(r, b); b := next;
+      IF Cell.Sign(at.c) = 0 THEN next := at.next; IF last = NIL THEN a := next ELSE last.next := next END; Drop(r, at); at := next END
+    END
+  END
+END Join;
+
+(* Bring terms in any order into order. *)
+PROCEDURE Sort*(VAR r: Run; VAR a: Term);
+VAR slow, fast, other: Term;
+BEGIN
+  IF a # NIL THEN IF a.next # NIL THEN
+    slow := a; fast := a.next; WHILE fast # NIL DO fast := fast.next; IF fast # NIL THEN fast := fast.next; slow := slow.next END END;
+    other := slow.next; slow.next := NIL; Sort(r, a); Sort(r, other); Join(r, a, other)
+  END END
+END Sort;
+
+(* ---- Making lists ---- *)
+
+PROCEDURE FromCell*(VAR r: Run; c: Cell.Number): Term;
+VAR t: Term;
+BEGIN t := NIL; IF Cell.Sign(c) # 0 THEN t := New(r); IF t # NIL THEN t.c := c END END
+RETURN t
+END FromCell;
+
+PROCEDURE FromInteger*(VAR r: Run; value: INTEGER): Term;
+VAR c: Cell.Number;
+BEGIN Cell.FromInteger(value, c)
+RETURN FromCell(r, c)
+END FromInteger;
+
+(* The first count terms of a, times c and the powers of shift, which may be NIL for 1. *)
+PROCEDURE Scaled(VAR r: Run; a: Term; count: INTEGER; c: Cell.Number; shift: Term): Term;
+VAR first, last, t: Term; i, near, power: INTEGER; one: BOOLEAN;
+BEGIN
+  first := NIL; last := NIL; one := Cell.IsOne(c); near := r.variables; IF near > Near THEN near := Near END;
+  WHILE (a # NIL) & (count > 0) & (r.stop = 0) DO
+    t := New(r);
+    IF t # NIL THEN
+      IF one THEN t.c := a.c; Modular.Spend(r, 1) ELSE Cell.Multiply(a.c, c, t.c); Modular.Spend(r, Cell.Weight(t.c)) END;
+      IF last = NIL THEN first := t ELSE last.next := t END; last := t;
+      IF shift = NIL THEN CopyPowers(r, t, a)
+      ELSE
+        FOR i := 0 TO near - 1 DO power := a.power[i] + shift.power[i]; IF power > MaxPower THEN r.stop := OutOfPower; power := 0 END; t.power[i] := power END;
+        IF (a.wide # NIL) OR (shift.wide # NIL) THEN MixWide(r, t, a, 1, shift, 1) END
+      END
+    END;
+    a := a.next; DEC(count)
+  END
+RETURN first
+END Scaled;
+
+PROCEDURE Copy*(VAR r: Run; a: Term): Term;
+VAR one: Cell.Number;
+BEGIN Cell.FromInteger(1, one)
+RETURN Scaled(r, a, MaxPower, one, NIL)
+END Copy;
+
+(* a := a + c * shift * b *)
+PROCEDURE AddScaled*(VAR r: Run; VAR a: Term; b: Term; c: Cell.Number; shift: Term);
+BEGIN Join(r, a, Scaled(r, b, MaxPower, c, shift))
+END AddScaled;
+
+PROCEDURE AddTimes*(VAR r: Run; VAR a: Term; b: Term; factor: INTEGER);
+VAR c: Cell.Number;
+BEGIN Cell.FromInteger(factor, c); AddScaled(r, a, b, c, NIL)
+END AddTimes;
+
+PROCEDURE Count*(a: Term): INTEGER;
+VAR count: INTEGER;
+BEGIN count := 0; WHILE a # NIL DO INC(count); a := a.next END
+RETURN count
+END Count;
+
+(* The first count terms of a, times b. *)
+PROCEDURE Product(VAR r: Run; a: Term; count: INTEGER; b: Term): Term;
+VAR half, i: INTEGER; result, other: Term;
+BEGIN
+  result := NIL;
+  IF r.stop = 0 THEN
+    IF count = 1 THEN result := Scaled(r, b, MaxPower, a.c, a)
+    ELSIF count > 1 THEN
+      half := count DIV 2; result := Product(r, a, half, b); FOR i := 1 TO half DO a := a.next END; other := Product(r, a, count - half, b); Join(r, result, other)
+    END
+  END
+RETURN result
+END Product;
+
+PROCEDURE Multiply*(VAR r: Run; a, b: Term): Term;
+VAR m, n: INTEGER; result: Term;
+BEGIN
+  m := Count(a); n := Count(b); IF (m = 0) OR (n = 0) THEN result := NIL ELSIF m <= n THEN result := Product(r, a, m, b) ELSE result := Product(r, b, n, a) END
+RETURN result
+END Multiply;
+
+(* a := a * b *)
+PROCEDURE MultiplyBy*(VAR r: Run; VAR a: Term; b: Term);
+VAR new: Term;
+BEGIN new := Multiply(r, a, b); Free(r, a); a := new
+END MultiplyBy;
+
+(* x to the power of exponent. The cost is taken from the budget first. *)
+PROCEDURE PowerOf*(VAR r: Run; x: Cell.Number; exponent: INTEGER; VAR result: Cell.Number);
+VAR size: INTEGER;
+BEGIN
+  size := Cell.Bits(x); IF size <= 1 THEN size := 0 ELSE size := size DIV 64 + 1 END;
+  IF (size > 0) & (exponent > 1000000000 DIV size) THEN Modular.Spend(r, r.steps + 1)
+  ELSE size := size * exponent DIV 4; Modular.Spend(r, size * (size DIV 8 + 1))
+  END;
+  IF r.stop = 0 THEN Cell.Power(x, exponent, result) ELSE result := x END
+END PowerOf;
+
+PROCEDURE Power*(VAR r: Run; a: Term; exponent: INTEGER): Term;
+VAR result, square: Term;
+
+  (* (u + v)^exponent by the binomial theorem. Each coefficient comes from the one before it, and each division has no rest. *)
+  PROCEDURE OfTwo(u, v: Term): Term;
+  VAR first, last, t: Term; c, by: Cell.Number; k: INTEGER;
+  BEGIN
+    first := NIL; last := NIL; k := exponent; PowerOf(r, u.c, exponent, c);
+    WHILE (r.stop = 0) & (k >= 0) DO
+      t := New(r); Modular.Spend(r, 3 * Cell.Weight(c));
+      IF t # NIL THEN
+        t.c := c; IF last = NIL THEN first := t ELSE last.next := t END; last := t;
+        Mix(r, t, u, k, v, exponent - k);
+        Cell.FromInteger(k, by); Cell.Multiply(c, by, c); Cell.Multiply(c, v.c, c); Cell.FromInteger(exponent - k + 1, by); Cell.Multiply(by, u.c, by); Cell.Divide(c, by, c); DEC(k)
+      END
+    END
+  RETURN first
+  END OfTwo;
+
+BEGIN
+  IF (Count(a) = 2) & (exponent > 1) THEN result := OfTwo(a, a.next)
+  ELSE
+  result := FromInteger(r, 1); square := Copy(r, a);
+  IF Count(a) > 1 THEN WHILE (exponent > 0) & (r.stop = 0) DO MultiplyBy(r, result, a); DEC(exponent) END END;        (* less work than by squares *)
+  WHILE (exponent > 0) & (r.stop = 0) DO
+    IF ODD(exponent) THEN MultiplyBy(r, result, square) END; exponent := exponent DIV 2; IF exponent > 0 THEN MultiplyBy(r, square, square) END
+  END;
+  Free(r, square)
+  END
+RETURN result
+END Power;
+
+(* ---- Division ---- *)
+
+(* The powers of b go into those of a. *)
+PROCEDURE Divides*(VAR r: Run; b, a: Term): BOOLEAN;
+VAR i, near: INTEGER; u, v, x, y: Wide; good: BOOLEAN;
+BEGIN
+  i := 0; near := r.variables; IF near > Near THEN near := Near END; WHILE (i < near) & (b.power[i] <= a.power[i]) DO INC(i) END; good := i = near;
+  IF good & (b.wide # NIL) THEN u := b.wide; v := a.wide; WHILE good & Meet(u, v, x, y) DO FOR i := 0 TO Near - 1 DO good := good & (Of(x, i) <= Of(y, i)) END END END
+RETURN good
+END Divides;
+
+(* TRUE if b # 0 divides a, and then the quotient. *)
+PROCEDURE Divide*(VAR r: Run; a, b: Term; VAR quotient: Term): BOOLEAN;
+VAR rest, first, last, t: Term; good: BOOLEAN; left, minus: Cell.Number;
+BEGIN
+  first := NIL; last := NIL; rest := Copy(r, a); good := TRUE;
+  WHILE good & (rest # NIL) & (r.stop = 0) DO
+    good := Divides(r, b, rest);
+    IF good THEN
+      t := New(r);
+      IF t # NIL THEN
+        IF last = NIL THEN first := t ELSE last.next := t END; last := t; Mix(r, t, rest, 1, b, -1);
+        Cell.DivMod(rest.c, b.c, t.c, left); good := Cell.Sign(left) = 0;
+        IF good THEN minus := t.c; Cell.Negate(minus); AddScaled(r, rest, b, minus, t) END
+      END
+    END
+  END;
+  good := good & (r.stop = 0); Free(r, rest); IF good THEN quotient := first ELSE Free(r, first); quotient := NIL END
+RETURN good
+END Divide;
+
+(* a := a DIV b, which must have no remainder. *)
+PROCEDURE DivideBy*(VAR r: Run; VAR a: Term; b: Term);
+VAR new: Term; good: BOOLEAN;
+BEGIN IF r.stop = 0 THEN good := Divide(r, a, b, new); ASSERT(good OR (r.stop # 0)); Free(r, a); a := new END
+END DivideBy;
+
+(* The greatest common divisor of the coefficients; 1 if the run is stopped, for that divides them. *)
+PROCEDURE Content*(VAR r: Run; a: Term; VAR content: Cell.Number);
+VAR g: Cell.Number;
+BEGIN
+  Cell.FromInteger(0, g); WHILE (a # NIL) & ~Cell.IsOne(g) & (r.stop = 0) DO Modular.Spend(r, Cell.CommonWeight(g, a.c)); Cell.GCD(g, a.c, g); a := a.next END; IF r.stop # 0 THEN Cell.FromInteger(1, g) END; content := g
+END Content;
+
+(* Divide the coefficients by c, which goes into all of them. *)
+PROCEDURE Shrink*(a: Term; c: Cell.Number);
+BEGIN IF ~Cell.IsOne(c) THEN WHILE a # NIL DO Cell.Divide(a.c, c, a.c); a := a.next END END
+END Shrink;
+
+PROCEDURE Grow*(VAR r: Run; a: Term; c: Cell.Number);
+BEGIN IF ~Cell.IsOne(c) THEN WHILE a # NIL DO Cell.Multiply(a.c, c, a.c); Modular.Spend(r, Cell.Weight(a.c)); a := a.next END END
+END Grow;
+
+PROCEDURE Negate*(a: Term);
+BEGIN WHILE a # NIL DO Cell.Negate(a.c); a := a.next END
+END Negate;
+
+(* Coefficients without a common divisor, and the first above 0. *)
+PROCEDURE MakePrimitive*(VAR r: Run; a: Term);
+VAR c: Cell.Number;
+BEGIN IF a # NIL THEN Content(r, a, c); IF Cell.Sign(a.c) < 0 THEN Cell.Negate(c) END; Shrink(a, c) END
+END MakePrimitive;
+
+(* ---- By one variable ---- *)
+
+PROCEDURE Degree*(a: Term; v: INTEGER): INTEGER;       (* 0 for 0 too *)
+VAR degree, power: INTEGER;
+BEGIN
+  degree := 0;
+  IF v < Near THEN WHILE a # NIL DO IF a.power[v] > degree THEN degree := a.power[v] END; a := a.next END
+  ELSE WHILE a # NIL DO power := PowerOfWide(a, v); IF power > degree THEN degree := power END; a := a.next END
+  END
+RETURN degree
+END Degree;
+
+(* What stands at this power of v. *)
+PROCEDURE Coefficient*(VAR r: Run; a: Term; v, power: INTEGER): Term;
+VAR first, last, t: Term;
+BEGIN
+  first := NIL; last := NIL;
+  WHILE (a # NIL) & (r.stop = 0) DO
+    IF PowerAt(a, v) = power THEN t := New(r); IF t # NIL THEN t.c := a.c; CopyPowers(r, t, a); SetPower(r, t, v, 0); IF last = NIL THEN first := t ELSE last.next := t END; last := t END END;
+    Modular.Spend(r, 1); a := a.next
+  END;
+  IF r.order # Lexicographic THEN Sort(r, first) END
+RETURN first
+END Coefficient;
+
+(* The highest power of v in a that is below this one, or -1. *)
+PROCEDURE NextPower*(a: Term; v, below: INTEGER): INTEGER;
+VAR best: INTEGER;
+BEGIN best := -1; WHILE a # NIL DO IF (PowerAt(a, v) < below) & (PowerAt(a, v) > best) THEN best := PowerAt(a, v) END; a := a.next END
+RETURN best
+END NextPower;
+
+PROCEDURE Derivative*(VAR r: Run; a: Term; v: INTEGER): Term;
+VAR first, t: Term; c: Cell.Number;
+BEGIN
+  first := NIL;
+  WHILE (a # NIL) & (r.stop = 0) DO
+    IF PowerAt(a, v) > 0 THEN
+      t := New(r); IF t # NIL THEN Cell.FromInteger(PowerAt(a, v), c); Cell.Multiply(a.c, c, t.c); CopyPowers(r, t, a); SetPower(r, t, v, PowerAt(a, v) - 1); t.next := first; first := t END
+    END;
+    a := a.next
+  END;
+  Sort(r, first)
+RETURN first
+END Derivative;
+
+PROCEDURE ShiftBy*(VAR r: Run; a: Term; v, power: INTEGER);         (* times v^power *)
+VAR new: INTEGER;
+BEGIN WHILE a # NIL DO new := PowerAt(a, v) + power; IF new > MaxPower THEN r.stop := OutOfPower; new := 0 END; SetPower(r, a, v, new); a := a.next END
+END ShiftBy;
+
+(* a := what is left of lc(b)^(n + 1) a after division by b, by powers of v, where n is
+   the difference of the degrees. The order must be lexicographic, no variable
+   before v may occur, and the degree of a must not be below that of b. *)
+PROCEDURE PseudoRemainder*(VAR r: Run; VAR a: Term; b: Term; v: INTEGER);
+VAR lead, top, factor: Term; db, left: INTEGER; minus: Cell.Number;
+BEGIN
+  IF r.stop = 0 THEN
+    db := PowerAt(b, v); left := PowerAt(a, v) - db + 1; lead := Coefficient(r, b, v, db); Cell.FromInteger(-1, minus);
+    WHILE (r.stop = 0) & (a # NIL) & (left > 0) DO
+      IF PowerAt(a, v) < db THEN factor := Power(r, lead, left); MultiplyBy(r, a, factor); Free(r, factor); left := 0
+      ELSE
+        top := Coefficient(r, a, v, PowerAt(a, v)); ShiftBy(r, top, v, PowerAt(a, v) - db); MultiplyBy(r, a, lead);
+        factor := Multiply(r, top, b); AddScaled(r, a, factor, minus, NIL); Free(r, factor); Free(r, top); DEC(left)
+      END
+    END;
+    Free(r, lead)
+  END
+END PseudoRemainder;
+
+(* The resultant by v, which is as in PseudoRemainder. Collins' subresultants. *)
+PROCEDURE Resultant*(VAR r: Run; a, b: Term; v: INTEGER): Term;
+VAR x, y, g, h, t, u, result: Term; dx, dy, delta: INTEGER; minus: BOOLEAN;
+BEGIN
+  result := NIL;
+  IF (a # NIL) & (b # NIL) THEN
+    x := Copy(r, a); y := Copy(r, b); g := FromInteger(r, 1); h := FromInteger(r, 1); minus := FALSE;
+    IF r.stop = 0 THEN IF PowerAt(x, v) < PowerAt(y, v) THEN minus := ODD(PowerAt(x, v)) & ODD(PowerAt(y, v)); t := x; x := y; y := t END END;
+    dy := 1; IF r.stop = 0 THEN dy := PowerAt(y, v) END;
+    WHILE (r.stop = 0) & (y # NIL) & (dy > 0) DO
+      dx := PowerAt(x, v); delta := dx - dy; IF ODD(dx) & ODD(dy) THEN minus := ~minus END;
+      PseudoRemainder(r, x, y, v); t := x; x := y; y := t;                     (* the remainder is y now *)
+      IF y # NIL THEN t := Power(r, h, delta); MultiplyBy(r, t, g); DivideBy(r, y, t); Free(r, t) END;
+      IF r.stop = 0 THEN
+        Free(r, g); g := Coefficient(r, x, v, PowerAt(x, v));
+        IF delta > 0 THEN t := Power(r, g, delta); u := Power(r, h, delta - 1); DivideBy(r, t, u); Free(r, u); Free(r, h); h := t END;
+        IF y # NIL THEN dy := PowerAt(y, v) END
+      END
+    END;
+    IF (r.stop = 0) & (y # NIL) THEN
+      dx := PowerAt(x, v); result := Power(r, y, dx); IF dx > 0 THEN t := Power(r, h, dx - 1); DivideBy(r, result, t); Free(r, t) END; IF minus THEN Negate(result) END
+    END;
+    Free(r, x); Free(r, y); Free(r, g); Free(r, h)
+  END
+RETURN result
+END Resultant;
+
+(* ---- Values ---- *)
+
+(* Put a number for v. *)
+PROCEDURE Evaluate*(VAR r: Run; a: Term; v: INTEGER; x: Cell.Number): Term;
+VAR first, t: Term; power: Cell.Number; at: INTEGER;
+BEGIN
+  first := NIL; at := 0; Cell.FromInteger(1, power);
+  WHILE (a # NIL) & (r.stop = 0) DO
+    IF PowerAt(a, v) # at THEN at := PowerAt(a, v); PowerOf(r, x, at, power) END;
+    t := New(r); IF t # NIL THEN Cell.Multiply(a.c, power, t.c); Modular.Spend(r, Cell.Weight(t.c)); CopyPowers(r, t, a); SetPower(r, t, v, 0); IF Cell.Sign(t.c) = 0 THEN Drop(r, t) ELSE t.next := first; first := t END END;
+    a := a.next
+  END;
+  Sort(r, first)
+RETURN first
+END Evaluate;
+
+(* The remainder by r.p when every variable but v gets its number from x. *)
+PROCEDURE Image*(VAR r: Run; a: Term; v: INTEGER; x: Places): Modular.Poly;
+VAR new: Modular.Poly; i, c: INTEGER; b: Wide;
+
+  PROCEDURE Put(variable, power: INTEGER);
+  BEGIN IF (variable # v) & (power > 0) THEN c := c * Modular.PowerOf(Get(x, variable), power, r.p) MOD r.p END
+  END Put;
+
+BEGIN
+  new := NIL; IF r.stop = 0 THEN new := Modular.New(r, Degree(a, v)) END;
+  WHILE (a # NIL) & (r.stop = 0) DO
+    c := Cell.Residue(a.c, r.p); Modular.Spend(r, r.variables);
+    FOR i := 0 TO Near - 1 DO Put(i, a.power[i]) END; b := a.wide; WHILE b # NIL DO FOR i := 0 TO Near - 1 DO Put(b.first + i, b.power[i]) END; b := b.next END;
+    Modular.Set(new, PowerAt(a, v), (Modular.Get(new, PowerAt(a, v)) + c) MOD r.p); a := a.next
+  END
+RETURN new
+END Image;
+
+(* ---- The greatest common divisor ---- *)
+
+(* Prove that only numbers divide both a and b. A common divisor with v in it
+   would still have it by a prime and with numbers for the other variables, if
+   the first coefficient by v of a is not 0 then. FALSE means nothing. *)
+PROCEDURE Coprime*(VAR r: Run; a, b: Term): BOOLEAN;
+VAR v, i, tries, degree: INTEGER; proved, all: BOOLEAN; x: Places; f, g, h: Modular.Poly;
+BEGIN
+  Reserve(r, x, r.variables); all := (a # NIL) & (b # NIL); v := 0; r.p := 1000000000; r.seed := 12345;
+  WHILE all & (r.stop = 0) & (v < r.variables) DO
+    degree := Degree(a, v);
+    IF (degree > 0) & (Degree(b, v) > 0) THEN
+      proved := FALSE; tries := 0;
+      WHILE ~proved & (tries < 12) & (r.stop = 0) & (degree <= Modular.MaxDegree) & (Degree(b, v) <= Modular.MaxDegree) DO  (* LIMITS.md#tries-that-only-cost-time *)
+        r.p := Modular.NextPrime(r.p); INC(tries); FOR i := 0 TO r.variables - 1 DO r.seed := (r.seed * 48271 + 11) MOD 2147483647; Set(x, i, r.seed MOD r.p) END;
+        f := Image(r, a, v, x); g := Image(r, b, v, x); h := NIL;
+        IF r.stop = 0 THEN IF f.degree = degree THEN h := Modular.GCD(r, f, g); IF r.stop = 0 THEN proved := h.degree = 0 END END END;
+        Modular.Free(f); Modular.Free(g); Modular.Free(h)
+      END;
+      all := proved
+    END;
+    INC(v)
+  END;
+  Release(x)
+RETURN all & (r.stop = 0)
+END Coprime;
+
+(* The lowest and the highest power of each variable in a, which is not 0. *)
+PROCEDURE Span*(VAR r: Run; a: Term; VAR low, high: Places);
+VAR seen: Places; t: Term; b: Wide; i, v, terms: INTEGER;
+
+  PROCEDURE Look(v, power: INTEGER);                   (* power is above 0 *)
+  BEGIN
+    IF Get(seen, v) = 0 THEN Set(low, v, power) ELSIF power < Get(low, v) THEN Set(low, v, power) END;
+    IF power > Get(high, v) THEN Set(high, v, power) END; Set(seen, v, Get(seen, v) + 1)
+  END Look;
+
+BEGIN
+  Reserve(r, seen, r.variables); Reserve(r, low, r.variables); Reserve(r, high, r.variables); t := a; terms := 0;
+  WHILE t # NIL DO
+    INC(terms); FOR i := 0 TO Near - 1 DO IF t.power[i] > 0 THEN Look(i, t.power[i]) END END;
+    b := t.wide; WHILE b # NIL DO FOR i := 0 TO Near - 1 DO IF b.power[i] > 0 THEN Look(b.first + i, b.power[i]) END END; b := b.next END; t := t.next
+  END;
+  FOR v := 0 TO r.variables - 1 DO IF Get(seen, v) < terms THEN Set(low, v, 0) END END; Release(seen)
+END Span;
+
+PROCEDURE Largest(a: Term; VAR size: Cell.Number);
+VAR x: Cell.Number;
+BEGIN
+  Cell.FromInteger(0, size);
+  WHILE a # NIL DO x := a.c; IF Cell.Sign(x) < 0 THEN Cell.Negate(x) END; IF Cell.Order(x, size) > 0 THEN size := x END; a := a.next END
+END Largest;
+
+(* The polynomial in v that has small coefficients and is g at v = x: its
+   coefficients are the digits of g to the base x, from -x/2 to x/2. *)
+PROCEDURE Digits(VAR r: Run; g: Term; v: INTEGER; x: Cell.Number): Term;
+VAR result, rest, first, last, t, before, next, digits: Term; power: INTEGER; half, two, one, digit, unused: Cell.Number;
+BEGIN
+  result := NIL; rest := Copy(r, g); power := 0; Cell.FromInteger(2, two); Cell.FromInteger(1, one); Cell.DivMod(x, two, half, unused);
+  WHILE (rest # NIL) & (r.stop = 0) DO
+    first := NIL; last := NIL; t := rest; before := NIL;
+    WHILE t # NIL DO
+      Cell.DivMod(t.c, x, t.c, digit); Modular.Spend(r, Cell.Weight(t.c));
+      IF Cell.Order(digit, half) > 0 THEN Cell.Subtract(digit, x, digit); Cell.Add(t.c, one, t.c) END;
+      IF Cell.Sign(digit) # 0 THEN
+        digits := New(r); IF digits # NIL THEN digits.c := digit; CopyPowers(r, digits, t); SetPower(r, digits, v, power); IF last = NIL THEN first := digits ELSE last.next := digits END; last := digits END
+      END;
+      next := t.next; IF Cell.Sign(t.c) = 0 THEN IF before = NIL THEN rest := next ELSE before.next := next END; Drop(r, t) ELSE before := t END; t := next
+    END;
+    Join(r, result, first); INC(power)
+  END;
+  Free(r, rest)
+RETURN result
+END Digits;
+
+PROCEDURE IsConstant*(VAR r: Run; a: Term): BOOLEAN;
+VAR constant: BOOLEAN;
+BEGIN constant := TRUE; IF a # NIL THEN constant := a.next = NIL; IF constant THEN constant := Total(a) = 0 END END
+RETURN constant
+END IsConstant;
+
+(* G divides x and y, and only numbers divide both quotients. *)
+PROCEDURE IsGCD(VAR r: Run; x, y, g: Term): BOOLEAN;
+VAR p, q: Term; good: BOOLEAN;
+BEGIN
+  p := NIL; q := NIL; good := g # NIL; IF good THEN good := Divide(r, x, g, p) END; IF good THEN good := Divide(r, y, g, q) END;
+  IF good THEN good := Coprime(r, p, q) END; Free(r, p); Free(r, q)
+RETURN good
+END IsGCD;
+
+(* The greatest common divisor of x and y, which have only v and no whole number
+   as a factor, put together from what it is by several primes, or NIL. By a
+   prime that does not divide the first coefficient of y, its degree can only be too high: a
+   common divisor of that degree is the greatest. *)
+PROCEDURE ByPrimes(VAR r: Run; x, y: Term; v: INTEGER): Term;
+VAR a, b, h: Dense.Poly; c: ARRAY Dense.Size OF Cell.Number; lead, m, one, p, t: Cell.Number; found, new, quotient: Term; i, top, factor, inverse, seen, digit: INTEGER; done, changed, high, good: BOOLEAN;
+
+  PROCEDURE Image(a: Term; VAR f: Dense.Poly): BOOLEAN;
+  VAR i: INTEGER;
+  BEGIN
+    f.degree := PowerAt(a, v); FOR i := 0 TO f.degree DO f.c[i] := 0 END; Modular.Spend(r, f.degree + 1);
+    WHILE a # NIL DO f.c[PowerAt(a, v)] := Cell.Residue(a.c, r.p); a := a.next END
+  RETURN f.c[f.degree] # 0
+  END Image;
+
+  (* f := a by b, which has a lower degree. The powers between two terms of a are
+     jumped over, so a may be of any degree. *)
+  PROCEDURE Remainder(a: Term; b: Dense.Poly; VAR f: Dense.Poly);
+  VAR power, all: Dense.Poly; i, gap, bit: INTEGER;
+  BEGIN
+    f.degree := -1;
+    WHILE (a # NIL) & (r.stop = 0) DO
+      IF f.degree < 0 THEN f.c[0] := 0; f.degree := 0 END; f.c[0] := (f.c[0] + Cell.Residue(a.c, r.p)) MOD r.p; Dense.Trim(f, f.degree);
+      gap := PowerAt(a, v); a := a.next; IF a # NIL THEN DEC(gap, PowerAt(a, v)) END; Modular.Spend(r, 1);
+      IF f.degree < 0 THEN                             (* nothing to multiply *)
+      ELSIF gap <= Dense.Size THEN
+        FOR i := f.degree TO 0 BY -1 DO f.c[i + gap] := f.c[i] END; FOR i := 0 TO gap - 1 DO f.c[i] := 0 END; INC(f.degree, gap); Dense.Rest(r, f, b)
+      ELSE
+        power.degree := 0; power.c[0] := 1; bit := 1; WHILE bit <= gap DIV 2 DO bit := 2 * bit END;  (* LIMITS.md#counts-of-the-method *)
+        WHILE bit > 0 DO
+          Dense.Product(r, power, power, all); Dense.Rest(r, all, b);
+          IF (all.degree >= 0) & (gap DIV bit MOD 2 = 1) THEN FOR i := all.degree TO 0 BY -1 DO all.c[i + 1] := all.c[i] END; all.c[0] := 0; INC(all.degree); Dense.Rest(r, all, b) END;
+          Dense.Copy(all, power); bit := bit DIV 2
+        END;
+        Dense.Product(r, f, power, all); Dense.Rest(r, all, b); Dense.Copy(all, f)
+      END
+    END
+  END Remainder;
+
+BEGIN
+  IF PowerAt(x, v) < PowerAt(y, v) THEN new := x; x := y; y := new END; high := PowerAt(x, v) >= Dense.Size;
+  found := NIL; done := PowerAt(y, v) >= Dense.Size; Cell.GCD(x.c, y.c, lead); Cell.FromInteger(1, one); m := one; top := Dense.Size; r.p := 60000000;
+  WHILE ~done & (r.stop = 0) DO
+    r.p := Modular.NextPrime(r.p); IF r.p > Dense.MaxPrime THEN r.stop := Unproved END;
+    IF r.stop = 0 THEN
+      good := Image(y, b); IF good THEN IF high THEN Remainder(x, b, a) ELSE good := Image(x, a) END END;
+      IF good & (r.stop = 0) THEN
+        Dense.GCD(r, a, b, h);
+        IF h.degree < top THEN top := h.degree; m := one; FOR i := 0 TO top DO Cell.FromInteger(0, c[i]) END END;
+        IF h.degree = top THEN
+          changed := FALSE; factor := Cell.Residue(lead, r.p); inverse := Modular.Inverse(Cell.Residue(m, r.p), r.p); Modular.Spend(r, (top + 1) * Cell.Weight(m));
+          FOR i := 0 TO top DO                         (* c[i] := what is c[i] by m and h by p, from -m p / 2 to m p / 2 *)
+            digit := (h.c[i] * factor - Cell.Residue(c[i], r.p)) MOD r.p * inverse MOD r.p; IF 2 * digit > r.p THEN digit := digit - r.p END;  (* LIMITS.md#counts-of-the-method *)
+            IF digit # 0 THEN changed := TRUE; Cell.FromInteger(digit, t); Cell.Multiply(m, t, t); Cell.Add(c[i], t, c[i]) END
+          END;
+          Cell.FromInteger(r.p, p); Cell.Multiply(m, p, m);
+          IF ~changed OR (top = 0) THEN
+            found := NIL; FOR i := 0 TO top DO IF Cell.Sign(c[i]) # 0 THEN new := FromCell(r, c[i]); IF new # NIL THEN SetPower(r, new, v, i); new.next := found; found := new END END END; MakePrimitive(r, found);
+            done := r.stop = 0; IF done THEN done := Divide(r, x, found, quotient); Free(r, quotient) END; IF done THEN done := Divide(r, y, found, quotient); Free(r, quotient) END; IF ~done THEN Free(r, found) END
+          END
+        END
+      END
+    END
+  END
+RETURN found
+END ByPrimes;
+
+(* Both terms have the same powers of the first count variables. *)
+PROCEDURE SameStart(a, b: Term; count: INTEGER): BOOLEAN;
+VAR i, k, x, y: INTEGER; same: BOOLEAN;
+BEGIN
+  i := -1; k := -1;
+  REPEAT
+    IF ~NextIn(a, i, x) OR (i > count) THEN i := count END; IF ~NextIn(b, k, y) OR (k > count) THEN k := count END;
+    same := (i = k) & ((i = count) OR (x = y))
+  UNTIL ~same OR (i = count)
+RETURN same
+END SameStart;
+
+(* STOPGAP: variables are taken out one after the other, and each time the numbers get twice as long or the terms many more. The sparse interpolation of
+   Zippel takes them out together. *)
+(* The greatest common divisor, with the first coefficient above 0, and 0 only
+   for two zeros. It was proved to be the greatest: see Coprime. The order must
+   be lexicographic. *)
+PROCEDURE GCD*(VAR r: Run; a, b: Term): Term;
+VAR x, y, g: Term; cx, cy: Cell.Number; v, lx, ly, only: INTEGER; low, high, lowest, highest, keep: Places;
+
+  (* The greatest common divisor of g and all coefficients of a by v. G is used up. *)
+  PROCEDURE WithCoefficients(a: Term; v: INTEGER; g: Term): Term;
+  VAR power: INTEGER; c, new: Term;
+  BEGIN
+    power := NextPower(a, v, MaxPower + 1);
+    WHILE (power >= 0) & (r.stop = 0) DO
+      c := Coefficient(r, a, v, power); new := GCD(r, g, c); Free(r, c); Free(r, g); g := new; power := NextPower(a, v, power);
+      IF r.stop = 0 THEN IF IsConstant(r, g) & Cell.IsOne(g.c) THEN power := -1 END END
+    END
+  RETURN g
+  END WithCoefficients;
+
+  (* The greatest common divisor of g and all coefficients of a by those variables
+     that only a has: other tells where g has any. Both are used up. *)
+  PROCEDURE WithOthers(VAR a: Term; own, other: Places; g: Term): Term;
+  VAR new, rest, t: Term; i, power, count, next: INTEGER; to, back: Places;
+  BEGIN
+    Reserve(r, to, r.variables); Reserve(r, back, r.variables); count := 0;
+    FOR i := 0 TO r.variables - 1 DO IF (Get(own, i) > 0) & (Get(other, i) = 0) THEN Set(to, i, count); INC(count) END END; next := count;
+    FOR i := 0 TO r.variables - 1 DO IF (Get(own, i) = 0) OR (Get(other, i) > 0) THEN Set(to, i, next); Set(back, next, i); INC(next) END END;
+    t := a; WHILE t # NIL DO Rename(r, t, to); t := t.next END; Sort(r, a);        (* now they are the first ones, and what belongs together stands together *)
+    WHILE (a # NIL) & (r.stop = 0) DO
+      t := a; WHILE (t.next # NIL) & SameStart(a, t.next, count) DO t := t.next END; rest := t.next; t.next := NIL;
+      t := a; WHILE t # NIL DO i := -1; WHILE NextIn(t, i, power) & (i < count) DO SetPower(r, t, i, 0) END; Rename(r, t, back); t := t.next END;
+      new := GCD(r, g, a); Free(r, a); Free(r, g); g := new; a := rest;
+      IF r.stop = 0 THEN IF IsConstant(r, g) & Cell.IsOne(g.c) THEN Free(r, a) END END
+    END;
+    Free(r, a); Release(to); Release(back)
+  RETURN g
+  END WithOthers;
+
+  (* Put a large number for v, take the greatest common divisor of the values, and read a
+     polynomial back from its digits. When it works it is quick. *)
+  PROCEDURE Guess(v: INTEGER): Term;
+  VAR p, q, h, found: Term; at, size, factor, by, unused: Cell.Number; tries, degree: INTEGER;
+  BEGIN
+    found := NIL; tries := 0; Largest(x, at); Largest(y, size); IF Cell.Order(size, at) < 0 THEN at := size END;
+    Cell.FromInteger(2, factor); Cell.Multiply(at, factor, at); Cell.FromInteger(29, factor); Cell.Add(at, factor, at);
+    degree := Degree(x, v); IF Degree(y, v) > degree THEN degree := Degree(y, v) END; Cell.FromInteger(73794, factor); Cell.FromInteger(27011, by);
+    WHILE (found = NIL) & (tries < 5) & (r.stop = 0) & (degree * Cell.Bits(at) < MaxHeuristicBits) DO  (* LIMITS.md#tries-that-only-cost-time *)
+      p := Evaluate(r, x, v, at); q := Evaluate(r, y, v, at); h := NIL; IF r.stop = 0 THEN h := GCD(r, p, q) END; Free(r, p); Free(r, q);
+      IF r.stop = 0 THEN found := Digits(r, h, v, at); MakePrimitive(r, found); IF ~IsGCD(r, x, y, found) THEN Free(r, found) END END; Free(r, h);
+      INC(tries); Cell.Multiply(at, factor, at); Cell.DivMod(at, by, at, unused)
+    END
+  RETURN found
+  END Guess;
+
+  (* Euclid's algorithm, where every remainder is divided by the greatest common divisor
+     of its coefficients by v. *)
+  PROCEDURE Remainders(v: INTEGER): Term;
+  VAR p, q, c, d, t: Term;
+  BEGIN
+    p := Copy(r, x); q := Copy(r, y); c := WithCoefficients(p, v, NIL); d := WithCoefficients(q, v, NIL); DivideBy(r, p, c); DivideBy(r, q, d); t := GCD(r, c, d); Free(r, c); Free(r, d); c := t;
+    IF r.stop = 0 THEN IF PowerAt(p, v) < PowerAt(q, v) THEN t := p; p := q; q := t END END;
+    WHILE (r.stop = 0) & (q # NIL) DO
+      IF PowerAt(q, v) = 0 THEN Free(r, p); p := FromInteger(r, 1); Free(r, q)
+      ELSE PseudoRemainder(r, p, q, v); IF p # NIL THEN d := WithCoefficients(p, v, NIL); DivideBy(r, p, d); Free(r, d) END; t := p; p := q; q := t
+      END
+    END;
+    Free(r, q); MultiplyBy(r, p, c); Free(r, c); MakePrimitive(r, p)
+  RETURN p
+  END Remainders;
+
+BEGIN
+  g := NIL;
+  INC(r.depth); IF (r.stop = 0) & (r.depth > MaxDepth) THEN r.stop := Modular.OutOfSteps END;
+  IF r.stop = 0 THEN
+    x := Copy(r, a); y := Copy(r, b);
+    IF (x = NIL) OR (y = NIL) THEN Join(r, x, y); g := x; IF g # NIL THEN IF Cell.Sign(g.c) < 0 THEN Negate(g) END END
+    ELSE
+      Reserve(r, keep, r.variables); Modular.Spend(r, r.variables DIV Near + Count(x) + Count(y));
+      Content(r, x, cx); Content(r, y, cy); Shrink(x, cx); Shrink(y, cy); Cell.GCD(cx, cy, cx);
+      Span(r, x, low, high); Span(r, y, lowest, highest); only := 0;
+      FOR v := 0 TO r.variables - 1 DO                 (* powers of a variable that divide everything *)
+        lx := Get(low, v); ly := Get(lowest, v); IF lx > 0 THEN ShiftBy(r, x, v, -lx); Set(high, v, Get(high, v) - lx) END; IF ly > 0 THEN ShiftBy(r, y, v, -ly); Set(highest, v, Get(highest, v) - ly) END;
+        IF ly < lx THEN lx := ly END; Set(keep, v, lx);
+        IF (Get(high, v) > 0) & (Get(highest, v) = 0) THEN only := 1 ELSIF (Get(high, v) = 0) & (Get(highest, v) > 0) & (only = 0) THEN only := 2 END
+      END;
+      IF r.stop # 0 THEN                               (* nothing more *)
+      ELSIF IsConstant(r, x) OR IsConstant(r, y) THEN g := FromInteger(r, 1)
+      ELSIF only = 1 THEN g := WithOthers(x, high, highest, y); y := NIL
+      ELSIF only = 2 THEN g := WithOthers(y, highest, high, x); x := NIL
+      ELSE
+        v := 0; WHILE Get(high, v) = 0 DO INC(v) END; lx := v + 1; WHILE (lx < r.variables) & (Get(high, ORD(lx < r.variables) * lx) = 0) DO INC(lx) END;
+        IF lx = r.variables THEN g := ByPrimes(r, x, y, v) END;            (* v is the only variable *)
+        IF (g = NIL) & (r.stop = 0) THEN g := Guess(v) END;
+        IF (g = NIL) & (r.stop = 0) THEN g := Remainders(v); IF r.stop = 0 THEN IF ~IsGCD(r, x, y, g) & (r.stop = 0) THEN IF (Degree(x, v) > Modular.MaxDegree) & (Degree(y, v) > Modular.MaxDegree) THEN r.stop := Modular.OutOfSteps ELSE r.stop := Unproved END END END END
+      END;
+      Free(r, x); Free(r, y); IF r.stop = 0 THEN IF Cell.Sign(g.c) < 0 THEN Negate(g) END; Grow(r, g, cx); FOR v := 0 TO r.variables - 1 DO IF Get(keep, v) > 0 THEN ShiftBy(r, g, v, Get(keep, v)) END END END;
+      Release(keep); Release(low); Release(high); Release(lowest); Release(highest)
+    END
+  END;
+  DEC(r.depth)
+RETURN g
+END GCD;
+END Numbers.Internal.Terms.

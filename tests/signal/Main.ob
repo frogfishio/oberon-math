@@ -1,0 +1,990 @@
+MODULE Main;
+(* The values are rows of a table, which tests/rows/Rows.ob describes. A filter is the second list:
+   its kind, its order, both edges, the rate and the ripple. Kind 5 is a list of taps, which follow. *)
+IMPORT G := Numbers.Signal, M := Numbers.Matrix, Z := Numbers.Complex, N := Numbers, Math, Random, Rows;
+
+VAR errorAt: INTEGER; g: Random.State; made: ARRAY 32 OF REAL; last: G.Filter; kept: M.Matrix;      (* the filter of the rows before, and its list *)
+
+PROCEDURE Unit(): REAL;      (* from 0 to 1 *)
+VAR k: INTEGER;
+BEGIN ASSERT(Random.Below(g, 1000000007, k)) RETURN FLT(k) / 1000000007.0 END Unit;
+
+PROCEDURE UpTo(most: INTEGER): INTEGER;
+VAR k: INTEGER;
+BEGIN ASSERT(Random.Below(g, most + 1, k)) RETURN k END UpTo;
+
+PROCEDURE Vector(x: Rows.List; from, count: INTEGER; VAR v: M.Matrix);
+VAR i: INTEGER;
+BEGIN M.Zero(count, 1, v); FOR i := 0 TO count - 1 DO M.SetItem(v, i, x[from + i]) END END Vector;
+
+PROCEDURE Make(VAR f: G.Filter);
+VAR s: INTEGER; d: G.Design; v: M.Matrix; low, high, rate: REAL; order, i: INTEGER; same: BOOLEAN;
+BEGIN
+  same := M.Rows(kept) > 0; i := 0; WHILE same & (i < 32) DO same := made[i] = Rows.second[i]; INC(i) END;
+  IF ~same THEN
+    order := FLOOR(Rows.second[1]); low := Rows.second[2]; high := Rows.second[3]; rate := Rows.second[4];
+    CASE FLOOR(Rows.second[0]) OF
+      0: s := G.LowPass(order, low, rate, last) | 1: s := G.HighPass(order, low, rate, last) | 2: s := G.BandPass(order, low, high, rate, last) | 3: s := G.BandStop(order, low, high, rate, last)
+    | 4: d.order := order; d.edge := low; d.rate := rate; d.ripple := Rows.second[5]; s := G.ChebyshevLow(d, last)
+    | 5: Vector(Rows.second, 6, order, v); s := G.FromTaps(v, rate, last)
+    END;
+    ASSERT(s = G.Ok); FOR i := 0 TO 31 DO made[i] := Rows.second[i] END; M.Zero(1, 1, kept)
+  END;
+  f := last
+END Make;
+
+PROCEDURE Respond(part: INTEGER; frequency: REAL): REAL;
+VAR f: G.Filter; z: Z.Complex; x: REAL;
+BEGIN Make(f); ASSERT(G.Response(f, frequency, z) = G.Ok); IF part = 0 THEN x := z.re ELSIF part = 1 THEN x := z.im ELSE x := Z.Abs(z) END
+RETURN x
+END Respond;
+
+PROCEDURE Filtered(both, count, at: INTEGER): REAL;
+VAR f: G.Filter; x, y: G.Recording;
+BEGIN
+  Make(f); x.rate := f.rate; Vector(Rows.first, 0, count, x.samples);
+  IF both = 1 THEN ASSERT(G.ApplyBothWays(f, x, y) = G.Ok) ELSE ASSERT(G.Apply(f, x, y) = G.Ok) END; ASSERT((M.Rows(y.samples) = count) & (y.rate = x.rate))
+RETURN M.Item(y.samples, at)
+END Filtered;
+
+PROCEDURE Lag(m, n, lag: INTEGER): REAL;
+VAR x, y: G.Recording; r: M.Matrix;
+BEGIN
+  x.rate := 1.0; y.rate := 1.0; Vector(Rows.first, 0, m, x.samples); Vector(Rows.second, 0, n, y.samples); ASSERT(G.Correlate(x, y, r) = G.Ok); ASSERT(M.Rows(r) = m + n - 1)
+RETURN M.Item(r, lag + m - 1)
+END Lag;
+
+PROCEDURE Later(m, n: INTEGER; rate: REAL): REAL;
+VAR x, y: G.Recording; d: REAL;
+BEGIN x.rate := rate; y.rate := rate; Vector(Rows.first, 0, m, x.samples); Vector(Rows.second, 0, n, y.samples); ASSERT(G.Delay(x, y, d) = G.Ok)
+RETURN d
+END Later;
+
+PROCEDURE Density(window, count, k: INTEGER): REAL;
+VAR x: G.Recording; s: G.Spectrum; length: INTEGER;
+BEGIN
+  length := FLOOR(Rows.second[1]); x.rate := Rows.second[0]; Vector(Rows.first, 0, count, x.samples); ASSERT(G.PowerInParts(x, -window, length, s) = G.Ok);
+  ASSERT((s.step = x.rate / FLT(length)) & (M.Rows(s.density) = length DIV 2 + 1))
+RETURN M.Item(s.density, k)
+END Density;
+
+PROCEDURE Sampled(count, k: INTEGER): REAL;
+VAR x, y: G.Recording;
+BEGIN x.rate := Rows.second[0]; Vector(Rows.first, 0, count, x.samples); ASSERT(G.Resample(x, Rows.second[1], y) = G.Ok); ASSERT(y.rate = Rows.second[1])
+RETURN M.Item(y.samples, k)
+END Sampled;
+
+PROCEDURE Eval(f, x, y, z: INTEGER): INTEGER;
+VAR a, c: REAL; r: INTEGER;
+BEGIN
+  a := Rows.Real(x); c := Rows.Real(z); r := 0;
+  CASE f OF
+    0: r := Rows.Word(Respond(0, a))
+  | 1: r := Rows.Word(Respond(1, a))
+  | 2: r := Rows.Word(Respond(2, a))
+  | 3: r := Rows.Word(Filtered(0, x, y))
+  | 4: r := Rows.Word(Filtered(1, x, y))
+  | 5: r := Rows.Word(Lag(x, y, z))
+  | 6: r := Rows.Word(Later(x, y, c))
+  | 7: r := Rows.Word(Density(1, x, y))
+  | 8: r := Rows.Word(Density(2, x, y))
+  | 9: r := Rows.Word(Density(3, x, y))
+  | 10: r := Rows.Word(Density(4, x, y))
+  | 11: r := Rows.Word(Sampled(x, y))
+  END
+RETURN r END Eval;
+
+(* ---- What no table says ---- *)
+
+PROCEDURE Noise(rows, columns: INTEGER; VAR x: G.Recording);
+VAR i, k: INTEGER;
+BEGIN M.Zero(rows, columns, x.samples); FOR i := 0 TO rows - 1 DO FOR k := 0 TO columns - 1 DO M.Set(x.samples, i, k, Unit() - 0.3) END END END Noise;
+
+PROCEDURE Wave(count: INTEGER; frequency, rate: REAL; VAR x: G.Recording);
+VAR i: INTEGER;
+BEGIN x.rate := rate; M.Zero(count, 1, x.samples); FOR i := 0 TO count - 1 DO M.SetItem(x.samples, i, Math.Sin(2.0 * N.Pi * frequency * FLT(i) / rate + 0.3)) END END Wave;
+
+(* The largest size of x - y from sample "from" on to as many before the end. *)
+PROCEDURE Apart(x, y: M.Matrix; from: INTEGER): REAL;
+VAR i: INTEGER; d: REAL;
+BEGIN d := 0.0; FOR i := from TO M.Rows(x) - 1 - from DO IF ~(ABS(M.Item(x, i) - M.Item(y, i)) <= d) THEN d := ABS(M.Item(x, i) - M.Item(y, i)) END END RETURN d END Apart;
+
+(* Pieces of any length, also of none, give the bits of the whole. *)
+PROCEDURE Pieces(f: G.Filter; rows, columns, most: INTEGER);
+VAR x, y, part, out: G.Recording; all: M.Matrix; s: G.Stream; at, n: INTEGER;
+BEGIN
+  x.rate := f.rate; Noise(rows, columns, x); ASSERT(G.Apply(f, x, y) = G.Ok); G.Start(f, s); at := 0; M.Zero(0, columns, all); part.rate := f.rate;
+  WHILE at < rows DO
+    n := Math.Min(rows - at, UpTo(most)); M.TakeRows(x.samples, at, n, part.samples); ASSERT(G.Feed(s, part, out) = G.Ok); M.Stack(all, out.samples, all); INC(at, n)
+  END;
+  ASSERT(M.Equal(all, y.samples))
+END Pieces;
+
+PROCEDURE Streams;
+VAR f: G.Filter; d: G.Design; s: G.Stream; x, y, z, bad: G.Recording;
+BEGIN
+  ASSERT(G.BandPass(4, 40.0, 60.0, 1000.0, f) = G.Ok); Pieces(f, 300, 2, 40); Pieces(f, 300, 1, 1);
+  ASSERT(G.HighPass(3, 0.001, 1000.0, f) = G.Ok); Pieces(f, 300, 3, 200);
+  d.rate := 1000.0; d.edge := 100.0; d.width := 50.0; d.attenuation := 60.0; ASSERT(G.FirLow(d, f) = G.Ok); Pieces(f, 300, 2, 40); Pieces(f, 300, 1, 1);
+  (* A piece that is refused does not count. *)
+  x.rate := 1000.0; Noise(20, 1, x); G.Start(f, s); ASSERT(G.Feed(s, x, y) = G.Ok); bad := x; M.SetItem(bad.samples, 7, N.NaN); z.rate := 5.0;
+  ASSERT(G.Feed(s, bad, z) = G.NotFinite); bad.rate := 999.0; ASSERT(G.Feed(s, bad, z) = G.RatesDiffer); ASSERT((z.rate = 5.0) & (M.Rows(z.samples) = 0));
+  ASSERT(G.Feed(s, x, y) = G.Ok); M.Stack(x.samples, x.samples, x.samples); ASSERT(G.Apply(f, x, z) = G.Ok); M.TakeRows(z.samples, 20, 20, z.samples); ASSERT(M.Equal(y.samples, z.samples))
+END Streams;
+
+(* A design without feedback keeps what it promises, also between the frequencies that it measured. *)
+PROCEDURE Taps;
+VAR d: G.Design; f: G.Filter; i, k: INTEGER; z: Z.Complex; limit, x: REAL;
+BEGIN
+  d.rate := 1000.0; d.edge := 100.0; d.width := 80.0;
+  FOR k := 0 TO 2 DO
+    d.attenuation := 40.0 + 100.0 * FLT(k); ASSERT(G.FirLow(d, f) = G.Ok); limit := Math.Exp(-2.302585092994046 * d.attenuation / 20.0) * 1.000001;
+    FOR i := 0 TO 60 DO
+      x := 60.0 * Unit(); IF i = 0 THEN x := 60.0 END; ASSERT(G.Response(f, x, z) = G.Ok); ASSERT(ABS(Z.Abs(z) - 1.0) <= limit);
+      x := 140.0 + 360.0 * Unit(); IF i = 0 THEN x := 140.0 END; ASSERT(G.Response(f, x, z) = G.Ok); ASSERT(Z.Abs(z) <= limit)
+    END
+  END;
+  d.attenuation := 390.0; ASSERT(G.FirLow(d, f) = G.Unsound); d.attenuation := 100.0; d.width := 0.001; ASSERT(G.FirLow(d, f) = G.TooLarge)
+END Taps;
+
+PROCEDURE Ends;
+VAR f: G.Filter; x, y: G.Recording; i: INTEGER;
+BEGIN
+  ASSERT(G.LowPass(4, 40.0, 1000.0, f) = G.Ok); x.rate := 1000.0; M.Zero(200, 1, x.samples); FOR i := 0 TO 199 DO M.SetItem(x.samples, i, 0.1) END;
+  ASSERT(G.ApplyBothWays(f, x, y) = G.Ok); ASSERT(M.Equal(x.samples, y.samples));          (* a constant stays *)
+  Wave(1000, 5.0, 1000.0, x); ASSERT(G.ApplyBothWays(f, x, y) = G.Ok); ASSERT(Apart(x.samples, y.samples, 200) < 1.0E-6);      (* and is not delayed *)
+  M.Zero(1, 1, x.samples); M.SetItem(x.samples, 0, 2.5); ASSERT(G.ApplyBothWays(f, x, y) = G.Ok); ASSERT(M.Item(y.samples, 0) = 2.5);
+  M.Zero(0, 1, x.samples); ASSERT(G.ApplyBothWays(f, x, y) = G.Ok); ASSERT(M.Rows(y.samples) = 0)
+END Ends;
+
+PROCEDURE Rates;
+VAR x, y, z: G.Recording; i: INTEGER;
+BEGIN
+  (* There and back: a wave below 0.9 of the lower half rate returns. *)
+  Wave(1000, 370.0, 1000.0, x); ASSERT(G.Resample(x, 900.0, y) = G.Ok); ASSERT(M.Rows(y.samples) = 900); ASSERT(G.Resample(y, 1000.0, z) = G.Ok);
+  ASSERT(M.Rows(z.samples) = 1000); ASSERT(Apart(x.samples, z.samples, 200) < 4.0E-6);
+  Wave(900, 370.0, 900.0, z); ASSERT(Apart(y.samples, z.samples, 100) < 2.0E-6);
+  (* One above the new half rate is gone, and does not come back as another one. *)
+  Wave(1000, 260.0, 1000.0, x); ASSERT(G.Resample(x, 500.0, y) = G.Ok); M.Zero(500, 1, z.samples); ASSERT(Apart(y.samples, z.samples, 100) < 1.0E-6);
+  Wave(1200, 330.0, 1000.0, x); ASSERT(G.Resample(x, 314.15926, y) = G.Ok); ASSERT(M.Rows(y.samples) = 377); M.Zero(377, 1, z.samples); ASSERT(Apart(y.samples, z.samples, 100) < 1.0E-6);
+  (* A constant stays, the same rate changes nothing, and lengths are rounded up. *)
+  FOR i := 0 TO M.Rows(x.samples) - 1 DO M.SetItem(x.samples, i, 0.7) END; ASSERT(G.Resample(x, 441.0, y) = G.Ok); FOR i := 0 TO M.Rows(y.samples) - 1 DO ASSERT(M.Item(y.samples, i) = 0.7) END;
+  Wave(7, 1.0, 10.0, x); ASSERT(G.Resample(x, 10.0, y) = G.Ok); ASSERT(M.Equal(x.samples, y.samples)); ASSERT(G.Resample(x, 5.0, y) = G.Ok); ASSERT(M.Rows(y.samples) = 4);
+  ASSERT(G.Resample(x, 1.0, y) = G.TooFew); ASSERT(G.Resample(x, 0.0, y) = G.InvalidRange); ASSERT(G.Resample(x, 1.0E+300, y) = G.TooLarge); ASSERT(M.Rows(y.samples) = 4)
+END Rates;
+
+PROCEDURE Whole(s: G.Spectrum): REAL;      (* the sum of all densities *)
+VAR sum: REAL; i: INTEGER;
+BEGIN sum := 0.0; FOR i := 0 TO M.Rows(s.density) - 1 DO sum := sum + M.Item(s.density, i) END RETURN sum END Whole;
+
+PROCEDURE Spectra;
+VAR x: G.Recording; s: G.Spectrum; i, best: INTEGER; sum, all: REAL;
+BEGIN
+  (* 900 samples have parts of 128, the largest power of two up to 200. *)
+  Wave(900, 125.0, 1000.0, x); ASSERT(G.Power(x, s) = G.Ok); ASSERT((s.step = 7.8125) & (M.Rows(s.density) = 65)); best := 0; sum := 0.0;
+  FOR i := 0 TO M.Rows(s.density) - 1 DO sum := sum + s.step * M.Item(s.density, i); IF M.Item(s.density, i) > M.Item(s.density, best) THEN best := i END END;
+  ASSERT(best = 16); ASSERT(ABS(sum - 0.5) < 1.0E-12);                    (* the mean square of a wave of size 1 *)
+  Noise(1800, 1, x); ASSERT(G.Power(x, s) = G.Ok); sum := 0.0; all := 0.0;
+  FOR i := 0 TO M.Rows(s.density) - 1 DO sum := sum + s.step * M.Item(s.density, i) END; FOR i := 0 TO 1799 DO all := all + (M.Item(x.samples, i) - 0.2) * (M.Item(x.samples, i) - 0.2) / 1800.0 END;
+  ASSERT(ABS(sum - all) < 0.1 * all);
+  FOR i := 9 TO 80 DO      (* the length, on both sides of each step *)
+    Noise(i, 1, x); x.rate := 1.0; ASSERT(G.Power(x, s) = G.Ok); best := 2; IF i >= 72 THEN best := 16 ELSIF i >= 36 THEN best := 8 ELSIF i >= 18 THEN best := 4 END;
+    ASSERT(s.step = 1.0 / FLT(best)); ASSERT(M.Rows(s.density) = best DIV 2 + 1)
+  END;
+  (* A wave with whole turns in a part: all of its mean square is there, whatever the length. *)
+  FOR i := 6 TO 12 DO
+    Wave(9 * LSL(1, i) DIV 2, 1.0, 8.0, x); ASSERT(G.Power(x, s) = G.Ok); ASSERT(s.step = 8.0 / FLT(LSL(1, i))); ASSERT(ABS(s.step * Whole(s) - 0.5) < 1.0E-12)
+  END;
+  (* Noise against the definition, worked out with 60 digits in a separate program: 14 parts of 128 *)
+  M.Zero(1000, 1, x.samples); x.rate := 1000.0; FOR i := 0 TO 999 DO M.SetItem(x.samples, i, FLT((i * 7919 + i * i) MOD 1009 - 504)) END;
+  ASSERT(G.Power(x, s) = G.Ok); ASSERT(M.Rows(s.density) = 65); ASSERT(N.IsNear(M.Item(s.density, 0), 34.8805703591962130, 1.0E-13, 0.0)); ASSERT(N.IsNear(M.Item(s.density, 1), 115.049820084426774, 1.0E-13, 0.0));
+  ASSERT(N.IsNear(M.Item(s.density, 17), 187.813681638020320, 1.0E-13, 0.0)); ASSERT(N.IsNear(M.Item(s.density, 40), 85.2409262647338054, 1.0E-13, 0.0)); ASSERT(N.IsNear(M.Item(s.density, 64), 19.0322538456537186, 1.0E-13, 0.0));
+  Noise(8, 1, x); ASSERT(G.Power(x, s) = G.TooFew); ASSERT(G.PowerInParts(x, 4, G.Hann, s) = G.InvalidRange); ASSERT(G.PowerInParts(x, G.Hann, 9, s) = G.TooFew)
+END Spectra;
+
+PROCEDURE Statuses;
+VAR f: G.Filter; d, e: G.Design; x, y: G.Recording; v, r: M.Matrix; z: Z.Complex; t: REAL;
+BEGIN
+  ASSERT(G.LowPass(0, 1.0, 10.0, f) = G.InvalidRange); ASSERT(G.LowPass(2, 5.0, 10.0, f) = G.InvalidRange); ASSERT(G.LowPass(2, 10.0, 1.0, f) = G.InvalidRange); ASSERT(G.HighPass(2, 0.0, 1.0, f) = G.InvalidRange);
+  ASSERT(G.BandPass(2, 3.0, 2.0, 10.0, f) = G.InvalidRange); ASSERT(G.BandStop(2, 3.0, 3.0, 10.0, f) = G.InvalidRange); ASSERT(G.LowPass(2, N.NaN, 1.0, f) = G.InvalidRange); ASSERT(G.LowPass(2, 1.0, N.Infinity, f) = G.InvalidRange);
+  ASSERT(G.LowPass(4, 1.0E-12, 1.0, f) = G.Unsound); ASSERT(G.LowPass(4, 1.0E-200, 1.0, f) = G.Unsound); ASSERT(G.LowPass(40, 1.0E-6, 1.0, f) = G.Ok);
+  d.order := 3; d.rate := 10.0; d.edge := 1.0; d.ripple := 1.0; ASSERT(G.ChebyshevLow(d, f) = G.Ok); ASSERT(G.FirLow(d, f) = G.InvalidRange);
+  e := d; e.width := 0.5; ASSERT(G.ChebyshevLow(e, f) = G.InvalidRange); e := d; e.attenuation := 40.0; ASSERT(G.ChebyshevLow(e, f) = G.InvalidRange); e := d; e.ripple := 0.0; ASSERT(G.ChebyshevLow(e, f) = G.InvalidRange); e := d; e.order := 0; ASSERT(G.ChebyshevLow(e, f) = G.InvalidRange);
+  e.ripple := 0.0; e.width := 0.5; e.attenuation := 40.0; ASSERT(G.FirLow(e, f) = G.Ok); d := e; d.order := 3; ASSERT(G.FirLow(d, f) = G.InvalidRange); d := e; d.ripple := 1.0; ASSERT(G.FirLow(d, f) = G.InvalidRange); d := e; d.width := 0.0; ASSERT(G.FirLow(d, f) = G.InvalidRange); d := e; d.attenuation := 0.0; ASSERT(G.FirLow(d, f) = G.InvalidRange); d := e; d.width := 3.0; ASSERT(G.FirLow(d, f) = G.InvalidRange);
+  (* y[n] = x[n] + 0.5 y[n-1], and three that do not die away *)
+  ASSERT(M.Parse("2 0 0 2 -1 0", v, errorAt) = M.Ok); ASSERT(G.FromSections(v, 10.0, f) = G.Ok); ASSERT(G.Response(f, 0.0, z) = G.Ok); ASSERT((z.re = 2.0) & (z.im = 0.0)); ASSERT(G.Response(f, 5.1, z) = G.InvalidRange); ASSERT(G.Response(f, -1.0, z) = G.InvalidRange);
+  ASSERT(M.Parse("1 0 0 1 -1 0", v, errorAt) = M.Ok); ASSERT(G.FromSections(v, 10.0, f) = G.Unsound); ASSERT(M.Parse("1 0 0 1 0 1", v, errorAt) = M.Ok); ASSERT(G.FromSections(v, 10.0, f) = G.Unsound); ASSERT(M.Parse("1 0 0 0 0 0", v, errorAt) = M.Ok); ASSERT(G.FromSections(v, 10.0, f) = G.Unsound);
+  x.rate := 9.0; Noise(5, 1, x); ASSERT(G.Apply(f, x, y) = G.RatesDiffer); ASSERT(G.ApplyBothWays(f, x, y) = G.RatesDiffer); y := x; y.rate := 8.0; ASSERT(G.Correlate(x, y, r) = G.RatesDiffer); ASSERT(G.Delay(x, y, t) = G.RatesDiffer);
+  y.rate := 9.0; M.Zero(4, 1, y.samples); ASSERT(G.Delay(x, y, t) = G.Undefined); M.Zero(0, 1, y.samples); ASSERT(G.Delay(x, y, t) = G.TooFew);
+  x.rate := 10.0; M.SetItem(x.samples, 2, 1.0E+308); ASSERT(G.Apply(f, x, x) = G.TooLarge); M.SetItem(x.samples, 2, N.Infinity); ASSERT(G.Apply(f, x, x) = G.NotFinite); ASSERT(G.Resample(x, 20.0, y) = G.NotFinite);
+  (* The examples of Correlate and Delay *)
+  x.rate := 10.0; y.rate := 10.0; ASSERT(M.Parse("1; 0; 0; 0", x.samples, errorAt) = M.Ok); ASSERT(M.Parse("0; 0; 1; 0", y.samples, errorAt) = M.Ok); ASSERT(G.Correlate(x, y, r) = G.Ok); ASSERT(M.Item(r, 5) = 1.0); ASSERT(M.Norm(r) = 1.0);
+  ASSERT(G.Delay(x, y, t) = G.Ok); ASSERT(ABS(t - 0.2036) < 0.0001); ASSERT(G.Delay(y, x, t) = G.Ok); ASSERT(ABS(t + 0.2036) < 0.0001);
+  ASSERT(G.Describe(G.RatesDiffer) # G.Describe(G.Unsound)); ASSERT(G.Describe(G.TooFew) = "There are too few values or points.")
+END Statuses;
+
+PROCEDURE main(): INTEGER;
+BEGIN Random.Seed(g, 4711); Statuses; Streams; Taps; Ends; Rates; Spectra;
+  Rows.Check("""
+Response
+second 0 3ff0000000000000 4044000000000000 0 408f400000000000 0
+near 0 0 0 0 3ff0000000000000 0 0.51
+near 2 0 0 0 3ff0000000000000 0 1.5
+near 0 4028000000000000 0 0 3fed618a96c8f50e 3c384986d780d871 0.51
+near 1 4028000000000000 0 0 bfd18b45c86d4639 3c7538162a4b31d4 0.51
+near 2 4028000000000000 0 0 3feea99d9f64c72a 3c895be3c3d0abc6 1.5
+near 0 4044000000000000 0 0 3fe0000000000000 9e59404fbd800000 0.51
+near 1 4044000000000000 0 0 bfe0000000000000 9e123b07a3000000 0.51
+near 2 4044000000000000 0 0 3fe6a09e667f3bcd bc8bdd3413b26456 1.5
+near 0 4044000000000000 0 0 3fe0000000000000 9e59404fbd800000 0.51
+near 1 4044000000000000 0 0 bfe0000000000000 9e123b07a3000000 0.51
+near 2 4044000000000000 0 0 3fe6a09e667f3bcd bc8bdd3413b26456 1.5
+near 0 4044000000000000 0 0 3fe0000000000000 9e59404fbd800000 0.51
+near 1 4044000000000000 0 0 bfe0000000000000 9e123b07a3000000 0.51
+near 2 4044000000000000 0 0 3fe6a09e667f3bcd bc8bdd3413b26456 1.5
+near 0 406c000000000000 0 0 3f9632c801906264 3c131978c093e771 0.51
+near 1 406c000000000000 0 0 bfc2a40287895c86 3c69e265c0691a3a 0.51
+near 2 406c000000000000 0 0 3fc2d8972188a385 3c58ef0574d1bdf7 1.5
+near 0 407f400000000000 0 0 0 0 0.51
+near 2 407f400000000000 0 0 0 0 1.5
+second 0 4010000000000000 4044000000000000 0 408f400000000000 0
+near 0 0 0 0 3ff0000000000000 0 0.51
+near 2 0 0 0 3ff0000000000000 0 1.5
+near 0 4028000000000000 0 0 3fe6839798a97b7d bc871af622fecea8 0.51
+near 1 4028000000000000 0 0 bfe6bd23000899cd bc8a3057ba6ac9f8 0.51
+near 2 4028000000000000 0 0 3fefffbdcd8158c9 3c61e34b6b26ce60 1.5
+near 0 4044000000000000 0 0 bfe6a09e667f3bcd 3c8bdd3413b26456 0.51
+small 1 4044000000000000 0 0 3af357c299a88ea7
+near 2 4044000000000000 0 0 3fe6a09e667f3bcd bc8bdd3413b26456 1.5
+near 0 4044000000000000 0 0 bfe6a09e667f3bcd 3c8bdd3413b26456 0.51
+small 1 4044000000000000 0 0 3af357c299a88ea7
+near 2 4044000000000000 0 0 3fe6a09e667f3bcd bc8bdd3413b26456 1.5
+near 0 4044000000000000 0 0 bfe6a09e667f3bcd 3c8bdd3413b26456 0.51
+small 1 4044000000000000 0 0 3af357c299a88ea7
+near 2 4044000000000000 0 0 3fe6a09e667f3bcd bc8bdd3413b26456 1.5
+near 0 406c000000000000 0 0 3f3dc265be65c4cc 3bdad079d1b93bbe 0.51
+near 1 406c000000000000 0 0 3f287a862b30d3e4 bbc83b5abb98901b 0.51
+near 2 406c000000000000 0 0 3f4016c706a17a7c 3be50b349549acb3 1.5
+near 0 407f400000000000 0 0 0 0 0.51
+near 2 407f400000000000 0 0 0 0 1.5
+second 0 401c000000000000 4072c00000000000 0 408f400000000000 0
+near 0 0 0 0 3ff0000000000000 0 0.51
+near 2 0 0 0 3ff0000000000000 0 1.5
+near 0 4056800000000000 0 0 3fe2846625ed6e72 3c82bd6dd89ab51d 0.51
+near 1 4056800000000000 0 0 bfea1920f4a121f8 bc651df7d06280db 0.51
+near 2 4056800000000000 0 0 3fefffffffe80c47 3c8db13c0f88a12e 1.5
+near 0 4072c00000000000 0 0 3fe0000000000000 1e3a13a82fc00000 0.51
+near 1 4072c00000000000 0 0 3fe0000000000000 9e57463a3fb00000 0.51
+near 2 4072c00000000000 0 0 3fe6a09e667f3bcd bc8bdd3413b26456 1.5
+near 0 4072c00000000000 0 0 3fe0000000000000 1e3a13a82fc00000 0.51
+near 1 4072c00000000000 0 0 3fe0000000000000 9e57463a3fb00000 0.51
+near 2 4072c00000000000 0 0 3fe6a09e667f3bcd bc8bdd3413b26456 1.5
+near 0 4072c00000000000 0 0 3fe0000000000000 1e3a13a82fc00000 0.51
+near 1 4072c00000000000 0 0 3fe0000000000000 9e57463a3fb00000 0.51
+near 2 4072c00000000000 0 0 3fe6a09e667f3bcd bc8bdd3413b26456 1.5
+near 0 4077c00000000000 0 0 bf8052be4f558f83 bbf227387db05bcc 0.51
+near 1 4077c00000000000 0 0 bf883e33ed5d2037 bc2ea46bc976ca7e 0.51
+near 2 4077c00000000000 0 0 3f8d39e6c8d5f4a0 bc29c63b1920bcd0 1.5
+near 0 407f400000000000 0 0 0 0 0.51
+near 2 407f400000000000 0 0 0 0 1.5
+second 0 4000000000000000 3eb0c6f7a0b5ed8d 0 3ff0000000000000 0
+near 0 0 0 0 3ff0000000000000 0 0.51
+near 2 0 0 0 3ff0000000000000 0 1.5
+near 0 3e9421f5f40d8376 0 0 3fece2d26acf0c8b 3c824255a60fd2d7 0.51
+near 1 3e9421f5f40d8376 0 0 bfdaef4a67e01380 bc6c438cbd576557 0.51
+near 2 3e9421f5f40d8376 0 0 3fefdf05c94f7b7f 3c864277e21b9913 1.5
+small 0 3eb0c6f7a0b5ed8d 0 0 3bfd83c94fb6d2ac
+near 1 3eb0c6f7a0b5ed8d 0 0 bfe6a09e667f3bcd 3c8bdd3413b26456 0.51
+near 2 3eb0c6f7a0b5ed8d 0 0 3fe6a09e667f3bcd bc8bdd3413b26456 1.5
+small 0 3eb0c6f7a0b5ed8d 0 0 3bfd83c94fb6d2ac
+near 1 3eb0c6f7a0b5ed8d 0 0 bfe6a09e667f3bcd 3c8bdd3413b26456 0.51
+near 2 3eb0c6f7a0b5ed8d 0 0 3fe6a09e667f3bcd bc8bdd3413b26456 1.5
+small 0 3eb0c6f7a0b5ed8d 0 0 3bfd83c94fb6d2ac
+near 1 3eb0c6f7a0b5ed8d 0 0 bfe6a09e667f3bcd 3c8bdd3413b26456 0.51
+near 2 3eb0c6f7a0b5ed8d 0 0 3fe6a09e667f3bcd bc8bdd3413b26456 1.5
+near 0 3fc9999ea217169e 0 0 bdb48ec3f2e3b4b9 ba3487f341069091 0.51
+near 1 3fc9999ea217169e 0 0 bca07a306a547e02 b94ca8bfd050320d 0.51
+near 2 3fc9999ea217169e 0 0 3db48ec3f2e55b57 3a541cd337f96326 1.5
+near 0 3fe0000000000000 0 0 0 0 0.51
+near 2 3fe0000000000000 0 0 0 0 1.5
+second 0 4020000000000000 3eb0c6f7a0b5ed8d 0 3ff0000000000000 0
+near 0 0 0 0 3ff0000000000000 0 0.51
+near 2 0 0 0 3ff0000000000000 0 1.5
+near 0 3e9421f5f40d8376 0 0 3f909e100f4d4b74 3c290e636991b793 0.51
+near 1 3e9421f5f40d8376 0 0 bfeffeebd696cc94 3c8f803505df9bf0 0.51
+near 2 3e9421f5f40d8376 0 0 3feffffffed82f68 3c8978edc86cb94d 1.5
+near 0 3eb0c6f7a0b5ed8d 0 0 3fe6a09e667f3bcd bc8bdd3413b26456 0.51
+small 1 3eb0c6f7a0b5ed8d 0 0 3bfd83c94fb6d2ac
+near 2 3eb0c6f7a0b5ed8d 0 0 3fe6a09e667f3bcd bc8bdd3413b26456 1.5
+near 0 3eb0c6f7a0b5ed8d 0 0 3fe6a09e667f3bcd bc8bdd3413b26456 0.51
+small 1 3eb0c6f7a0b5ed8d 0 0 3bfd83c94fb6d2ac
+near 2 3eb0c6f7a0b5ed8d 0 0 3fe6a09e667f3bcd bc8bdd3413b26456 1.5
+near 0 3eb0c6f7a0b5ed8d 0 0 3fe6a09e667f3bcd bc8bdd3413b26456 0.51
+small 1 3eb0c6f7a0b5ed8d 0 0 3bfd83c94fb6d2ac
+near 2 3eb0c6f7a0b5ed8d 0 0 3fe6a09e667f3bcd bc8bdd3413b26456 1.5
+near 0 3fc9999ea217169e 0 0 3705cd707ab6bfaa 3382dc11097333ea 0.51
+near 1 3fc9999ea217169e 0 0 360fab52eef78e79 b2903c6efaa4cdf1 0.51
+near 2 3fc9999ea217169e 0 0 3705cd707acdbfd0 33aa53fdb50599fa 1.5
+near 0 3fe0000000000000 0 0 0 0 0.51
+near 2 3fe0000000000000 0 0 0 0 1.5
+second 0 4010000000000000 3fdffe5c91d14e3c 0 3ff0000000000000 0
+near 0 0 0 0 3ff0000000000000 0 0.51
+near 2 0 0 0 3ff0000000000000 0 1.5
+near 0 3fc332378ab0c88a 0 0 3fefffffd10e11f3 3c8b40bd449d5e23 0.51
+near 1 3fc332378ab0c88a 0 0 bf3b6815936b49dd 3bda7d9f914db646 0.51
+near 2 3fc332378ab0c88a 0 0 3ff0000000000000 b99173ed619894e1 1.5
+near 0 3fdffe5c91d14e3c 0 0 bfe6a09e667f3bcd 3c8bdd3413b26456 0.51
+small 1 3fdffe5c91d14e3c 0 0 3af357c299a88ea7
+near 2 3fdffe5c91d14e3c 0 0 3fe6a09e667f3bcd bc8bdd3413b26456 1.5
+near 0 3fdffe5c91d14e3c 0 0 bfe6a09e667f3bcd 3c8bdd3413b26456 0.51
+small 1 3fdffe5c91d14e3c 0 0 3af357c299a88ea7
+near 2 3fdffe5c91d14e3c 0 0 3fe6a09e667f3bcd bc8bdd3413b26456 1.5
+near 0 3fdffe5c91d14e3c 0 0 bfe6a09e667f3bcd 3c8bdd3413b26456 0.51
+small 1 3fdffe5c91d14e3c 0 0 3af357c299a88ea7
+near 2 3fdffe5c91d14e3c 0 0 3fe6a09e667f3bcd bc8bdd3413b26456 1.5
+near 0 3fdfff04577d9557 0 0 bf89fa3e6d5cc2ea 3c290866f3f60d54 0.51
+near 1 3fdfff04577d9557 0 0 3fc05ef36b8fbb2f 3c100f55786af6ce 0.51
+near 2 3fdfff04577d9557 0 0 3fc07382d8d0b6a1 bc4ac2bc4d595bd1 1.5
+near 0 3fe0000000000000 0 0 0 0 0.51
+near 2 3fe0000000000000 0 0 0 0 1.5
+second 3ff0000000000000 3ff0000000000000 4044000000000000 0 408f400000000000 0
+near 0 0 0 0 0 0 0.51
+near 2 0 0 0 0 0 1.5
+near 0 4028000000000000 0 0 3fb4f3ab49b85790 bc384986d780d871 0.51
+near 1 4028000000000000 0 0 3fd18b45c86d4639 bc7538162a4b31d4 0.51
+near 2 4028000000000000 0 0 3fd24f2c3ae04c6c bc37b09985850b52 1.5
+near 0 4044000000000000 0 0 3fe0000000000000 9e5930ee59a00000 0.51
+near 1 4044000000000000 0 0 3fe0000000000000 9df9000df0000000 0.51
+near 2 4044000000000000 0 0 3fe6a09e667f3bcd bc8bdd3413b26456 1.5
+near 0 4044000000000000 0 0 3fe0000000000000 9e5930ee59a00000 0.51
+near 1 4044000000000000 0 0 3fe0000000000000 9df9000df0000000 0.51
+near 2 4044000000000000 0 0 3fe6a09e667f3bcd bc8bdd3413b26456 1.5
+near 0 4044000000000000 0 0 3fe0000000000000 9e5930ee59a00000 0.51
+near 1 4044000000000000 0 0 3fe0000000000000 9df9000df0000000 0.51
+near 2 4044000000000000 0 0 3fe6a09e667f3bcd bc8bdd3413b26456 1.5
+near 0 406c000000000000 0 0 3fef4e69bff37ced bc704c65e3024f9e 0.51
+near 1 406c000000000000 0 0 3fc2a40287895c86 bc69e265c0691a3a 0.51
+near 2 406c000000000000 0 0 3fefa6b854540574 bc8dec7df0833e28 1.5
+near 0 407f400000000000 0 0 3ff0000000000000 0 0.51
+near 2 407f400000000000 0 0 3ff0000000000000 0 1.5
+second 3ff0000000000000 4014000000000000 4044000000000000 0 408f400000000000 0
+near 0 0 0 0 0 0 0.51
+near 2 0 0 0 0 0 1.5
+near 0 4028000000000000 0 0 3f601d2cb3068ce8 bbeb52c0402ed7d8 0.51
+near 1 4028000000000000 0 0 3f55b9cad4c57321 3bf47d56ddcac63c 0.51
+near 2 4028000000000000 0 0 3f636efb787e702b 3bd7358c91deaccf 1.5
+near 0 4044000000000000 0 0 bfe0000000000000 1e60023ef4100000 0.51
+near 1 4044000000000000 0 0 bfe0000000000000 1e34309726800000 0.51
+near 2 4044000000000000 0 0 3fe6a09e667f3bcd bc8bdd3413b26456 1.5
+near 0 4044000000000000 0 0 bfe0000000000000 1e60023ef4100000 0.51
+near 1 4044000000000000 0 0 bfe0000000000000 1e34309726800000 0.51
+near 2 4044000000000000 0 0 3fe6a09e667f3bcd bc8bdd3413b26456 1.5
+near 0 4044000000000000 0 0 bfe0000000000000 1e60023ef4100000 0.51
+near 1 4044000000000000 0 0 bfe0000000000000 1e34309726800000 0.51
+near 2 4044000000000000 0 0 3fe6a09e667f3bcd bc8bdd3413b26456 1.5
+near 0 406c000000000000 0 0 3fec568e0c162448 3c89b1f8e172ac14 0.51
+near 1 406c000000000000 0 0 3fddba98def0b0ce bc7ce81b6471b7ee 0.51
+near 2 406c000000000000 0 0 3feffffffe90e835 bc76cc9f92332bf7 1.5
+near 0 407f400000000000 0 0 3ff0000000000000 0 0.51
+near 2 407f400000000000 0 0 3ff0000000000000 0 1.5
+second 3ff0000000000000 4000000000000000 3eb0c6f7a0b5ed8d 0 3ff0000000000000 0
+near 0 0 0 0 0 0 0.51
+near 2 0 0 0 0 0 1.5
+near 0 3e9421f5f40d8376 0 0 bfb4cc4594948a5a 3c49df4aaa2e2fdc 0.51
+near 1 3e9421f5f40d8376 0 0 3fa3649bf8de46b0 3c4673e7539e12db 0.51
+near 2 3e9421f5f40d8376 0 0 3fb6f27f0bd23cba 3c4c1a49f620170e 1.5
+small 0 3eb0c6f7a0b5ed8d 0 0 3bfd83c94fb6d2ac
+near 1 3eb0c6f7a0b5ed8d 0 0 3fe6a09e667f3bcd bc8bdd3413b26456 0.51
+near 2 3eb0c6f7a0b5ed8d 0 0 3fe6a09e667f3bcd bc8bdd3413b26456 1.5
+small 0 3eb0c6f7a0b5ed8d 0 0 3bfd83c94fb6d2ac
+near 1 3eb0c6f7a0b5ed8d 0 0 3fe6a09e667f3bcd bc8bdd3413b26456 0.51
+near 2 3eb0c6f7a0b5ed8d 0 0 3fe6a09e667f3bcd bc8bdd3413b26456 1.5
+small 0 3eb0c6f7a0b5ed8d 0 0 3bfd83c94fb6d2ac
+near 1 3eb0c6f7a0b5ed8d 0 0 3fe6a09e667f3bcd bc8bdd3413b26456 0.51
+near 2 3eb0c6f7a0b5ed8d 0 0 3fe6a09e667f3bcd bc8bdd3413b26456 1.5
+near 0 3fc9999ea217169e 0 0 3feffffffffd6e28 bc8f97380fac62f4 0.51
+near 1 3fc9999ea217169e 0 0 3ed9a60441bf25e6 bb542215c39a28ea 0.51
+near 2 3fc9999ea217169e 0 0 3ff0000000000000 bb6a69e3beb48a6e 1.5
+near 0 3fe0000000000000 0 0 3ff0000000000000 0 0.51
+near 2 3fe0000000000000 0 0 3ff0000000000000 0 1.5
+second 3ff0000000000000 4018000000000000 3fdccccccccccccd 0 3ff0000000000000 0
+near 0 0 0 0 0 0 0.51
+near 2 0 0 0 0 0 1.5
+near 0 3fc147ae147ae148 0 0 be81455e1673b535 bb15a64c593fed6b 0.51
+near 1 3fc147ae147ae148 0 0 3e639a2eb6a69004 3b0a5c836439c442 0.51
+near 2 3fc147ae147ae148 0 0 3e81f3e897c4fc79 3b28cafaf1e64073 1.5
+small 0 3fdccccccccccccd 0 0 3af357c299a88ea7
+near 1 3fdccccccccccccd 0 0 bfe6a09e667f3bcd 3c8bdd3413b26456 0.51
+near 2 3fdccccccccccccd 0 0 3fe6a09e667f3bcd bc8bdd3413b26456 1.5
+small 0 3fdccccccccccccd 0 0 3af357c299a88ea7
+near 1 3fdccccccccccccd 0 0 bfe6a09e667f3bcd 3c8bdd3413b26456 0.51
+near 2 3fdccccccccccccd 0 0 3fe6a09e667f3bcd bc8bdd3413b26456 1.5
+small 0 3fdccccccccccccd 0 0 3af357c299a88ea7
+near 1 3fdccccccccccccd 0 0 bfe6a09e667f3bcd 3c8bdd3413b26456 0.51
+near 2 3fdccccccccccccd 0 0 3fe6a09e667f3bcd bc8bdd3413b26456 1.5
+near 0 3fde147ae147ae15 0 0 bfe82bad50d8b40b bc591a7ebefb1d96 0.51
+near 1 3fde147ae147ae15 0 0 3fe4ebcff306be0d 3c7560cd56fa181b 0.51
+near 2 3fde147ae147ae15 0 0 3feff7a589e7bc9f 3c81c4a4000cf869 1.5
+near 0 3fe0000000000000 0 0 3ff0000000000000 0 0.51
+near 2 3fe0000000000000 0 0 3ff0000000000000 0 1.5
+second 4000000000000000 3ff0000000000000 4044000000000000 404e000000000000 408f400000000000 0
+near 0 0 0 0 0 0 0.51
+near 2 0 0 0 0 0 1.5
+near 0 4028000000000000 0 0 3f87410418c5925a 3c16811abeea3ab1 0.51
+near 1 4028000000000000 0 0 3fbb1f95ef29e035 bc42640a24da4be4 0.51
+near 2 4028000000000000 0 0 3fbb4758508c183a bc51aab01e146f62 1.5
+near 0 4044000000000000 0 0 3fe0000000000000 9e5930ee59a00000 0.51
+near 1 4044000000000000 0 0 3fe0000000000000 9df9000df0000000 0.51
+near 2 4044000000000000 0 0 3fe6a09e667f3bcd bc8bdd3413b26456 1.5
+near 0 4049000000000000 0 0 3fefb4136ee966b9 bc865fbc2913d77d 0.51
+near 1 4049000000000000 0 0 bfb887e6c872fe88 bc23a6a7dd89deca 0.51
+near 2 4049000000000000 0 0 3fefd9f3181ebda1 bc67bf49c65f6e85 1.5
+near 0 404e000000000000 0 0 3fe0000000000000 9e59404fbd800000 0.51
+near 1 404e000000000000 0 0 bfe0000000000000 9e123b07a3000000 0.51
+near 2 404e000000000000 0 0 3fe6a09e667f3bcd bc8bdd3413b26456 1.5
+near 0 406d800000000000 0 0 3f756289095ebd3a bc1d75e43d96b876 0.51
+near 1 406d800000000000 0 0 bfb272fd28bcc7a7 bc5ea9f6295d8d3c 0.51
+near 2 406d800000000000 0 0 3fb27f5dd7c328a8 bc349d17009c7326 1.5
+near 0 407f400000000000 0 0 0 0 0.51
+near 2 407f400000000000 0 0 0 0 1.5
+second 4000000000000000 4010000000000000 4044000000000000 404e000000000000 408f400000000000 0
+near 0 0 0 0 0 0 0.51
+near 2 0 0 0 0 0 1.5
+near 0 4028000000000000 0 0 3f209cf3032114c9 3bc4e0af51285018 0.51
+near 1 4028000000000000 0 0 bf0324d518bd79c0 3baed5b54b2c4732 0.51
+near 2 4028000000000000 0 0 3f2149e9ea4bb365 3bbe510446dc849a 1.5
+near 0 4044000000000000 0 0 bfe6a09e667f3bcd 3c8bdd3413b26456 0.51
+small 1 4044000000000000 0 0 3af357c299a88ea7
+near 2 4044000000000000 0 0 3fe6a09e667f3bcd bc8bdd3413b26456 1.5
+near 0 4049000000000000 0 0 3feefb1221ba8541 bc8fbcf477d6661e 0.51
+near 1 4049000000000000 0 0 bfd0062f2eb23e05 bc23baa0da507771 0.51
+near 2 4049000000000000 0 0 3feffffffdf1b946 bc7a57b522131f97 1.5
+near 0 404e000000000000 0 0 bfe6a09e667f3bcd 3c8bdd3413b26456 0.51
+small 1 404e000000000000 0 0 3af357c299a88ea7
+near 2 404e000000000000 0 0 3fe6a09e667f3bcd bc8bdd3413b26456 1.5
+near 0 406d800000000000 0 0 3efc5dbdfb20d39b bb907cfb2bbf3fab 0.51
+near 1 406d800000000000 0 0 3ed5c1a248c75f0e bb704dc6b1b1d393 0.51
+near 2 406d800000000000 0 0 3efce20807d7614f 3b8281e6886422bf 1.5
+near 0 407f400000000000 0 0 0 0 0.51
+near 2 407f400000000000 0 0 0 0 1.5
+second 4000000000000000 4008000000000000 3fb999999999999a 3fb9a027525460aa 3ff0000000000000 0
+near 0 0 0 0 0 0 0.51
+near 2 0 0 0 0 0 1.5
+near 0 3f9eb851eb851eb8 0 0 bd1ddfa62e90920e 39b5191dfff11322 0.51
+near 1 3f9eb851eb851eb8 0 0 bdc57d771a1a155e 3a2255583fa874f1 0.51
+near 2 3f9eb851eb851eb8 0 0 3dc57d776d283f99 ba3f2b110c2426ca 1.5
+near 0 3fb999999999999a 0 0 bfe0000000000000 1e1035d1d9000000 0.51
+near 1 3fb999999999999a 0 0 3fe0000000000000 9e592a0307500000 0.51
+near 2 3fb999999999999a 0 0 3fe6a09e667f3bcd bc8bdd3413b26456 1.5
+near 0 3fb99ce075f6fd22 0 0 3fefffffcde05047 3c8bc32daaf39572 0.51
+near 1 3fb99ce075f6fd22 0 0 bf3c51bae15211fc 3ba82421f99aec0d 0.51
+near 2 3fb99ce075f6fd22 0 0 3ff0000000000000 bb4ebea9cdbc615b 1.5
+near 0 3fb9a027525460aa 0 0 bfe0000000000000 9e00392ed0000000 0.51
+near 1 3fb9a027525460aa 0 0 bfe0000000000000 1e57a95857300000 0.51
+near 2 3fb9a027525460aa 0 0 3fe6a09e667f3bcd bc8bdd3413b26456 1.5
+near 0 3fd0a4d2b2bfdb4d 0 0 bd22d149606780b0 b9ca73b3c9279616 0.51
+near 1 3fd0a4d2b2bfdb4d 0 0 3dc98df16bd05205 3a57053da0dbd2f0 0.51
+near 2 3fd0a4d2b2bfdb4d 0 0 3dc98df1daaabc72 3a6d2317a0e5821f 1.5
+near 0 3fe0000000000000 0 0 0 0 0.51
+near 2 3fe0000000000000 0 0 0 0 1.5
+second 4000000000000000 4014000000000000 3f1a36e2eb1c432d 3fd999999999999a 3ff0000000000000 0
+near 0 0 0 0 0 0 0.51
+near 2 0 0 0 0 0 1.5
+near 0 3eff75104d551d69 0 0 3f608d0cda6ced70 bc0fabacec52d199 0.51
+near 1 3eff75104d551d69 0 0 3f56166f1a145859 bbf55a7c50cff968 0.51
+near 2 3eff75104d551d69 0 0 3f63e5b276d07313 3bfb21edc9ce9a09 1.5
+near 0 3f1a36e2eb1c432d 0 0 bfe0000000000000 1e60023ef4100000 0.51
+near 1 3f1a36e2eb1c432d 0 0 bfe0000000000000 1e34309726800000 0.51
+near 2 3f1a36e2eb1c432d 0 0 3fe6a09e667f3bcd bc8bdd3413b26456 1.5
+near 0 3fc99b3d07c84b5e 0 0 3fe70227f07f6889 bc69c9aee48d4892 0.51
+near 1 3fc99b3d07c84b5e 0 0 bfe63d685b2b7928 bc88bae6020fafb1 0.51
+near 2 3fc99b3d07c84b5e 0 0 3fefffff71b95d7a bc8d5157e55fd92e 1.5
+near 0 3fd999999999999a 0 0 bfe0000000000000 1e58a9f736c00000 0.51
+near 1 3fd999999999999a 0 0 3fe0000000000000 1e248af875800000 0.51
+near 2 3fd999999999999a 0 0 3fe6a09e667f3bcd bc8bdd3413b26456 1.5
+near 0 3fdc28f5c28f5c29 0 0 3fb02adea709fc07 bc5eac1e4798891d 0.51
+near 1 3fdc28f5c28f5c29 0 0 3f9ddb78b088687e 3c2936caf635c883 0.51
+near 2 3fdc28f5c28f5c29 0 0 3fb1ceb0c1bdeec6 3c48a4d029ef0727 1.5
+near 0 3fe0000000000000 0 0 0 0 0.51
+near 2 3fe0000000000000 0 0 0 0 1.5
+second 4008000000000000 3ff0000000000000 4048800000000000 4049800000000000 408f400000000000 0
+near 0 0 0 0 3ff0000000000000 0 0.51
+near 2 0 0 0 3ff0000000000000 0 1.5
+near 0 402d666666666666 0 0 3feffe9ef9b4d0df 3c8e20c49c6644b8 0.51
+near 1 402d666666666666 0 0 bf8a91c0de5f227a bc106872e8b13d6d 0.51
+near 2 402d666666666666 0 0 3fefff4f7af38b97 bc86f20c7d3fd3ba 1.5
+near 0 4048800000000000 0 0 3fe0000000000000 9e59404fbd800000 0.51
+near 1 4048800000000000 0 0 bfe0000000000000 9e123b07a3000000 0.51
+near 2 4048800000000000 0 0 3fe6a09e667f3bcd bc8bdd3413b26456 1.5
+near 0 4049800000000000 0 0 3fe0000000000000 9e5930ee59a00000 0.51
+near 1 4049800000000000 0 0 3fe0000000000000 9df9000df0000000 0.51
+near 2 4049800000000000 0 0 3fe6a09e667f3bcd bc8bdd3413b26456 1.5
+near 0 406cd33333333334 0 0 3fefff8973d3b7be 3c7247b78c3ec113 0.51
+near 1 406cd33333333334 0 0 3f7ecb7f8e39cccb bc113e5dc347f187 0.51
+near 2 406cd33333333334 0 0 3fefffc4b9b2f5f4 bc7890bcf1ee9ff5 1.5
+near 0 407f400000000000 0 0 3ff0000000000000 0 0.51
+near 2 407f400000000000 0 0 3ff0000000000000 0 1.5
+second 4008000000000000 4010000000000000 4044000000000000 404e000000000000 408f400000000000 0
+near 0 0 0 0 3ff0000000000000 0 0.51
+near 2 0 0 0 3ff0000000000000 0 1.5
+near 0 4028000000000000 0 0 3feebfdb65d83273 3c80e35c96b303a6 0.51
+near 1 4028000000000000 0 0 bfd1b7847db08d1f bc7e5be91e3813ff 0.51
+near 2 4028000000000000 0 0 3feffffffb54665e 3c7d8db0b56ca8e9 1.5
+near 0 4044000000000000 0 0 bfe6a09e667f3bcd 3c8bdd3413b26456 0.51
+small 1 4044000000000000 0 0 3af357c299a88ea7
+near 2 4044000000000000 0 0 3fe6a09e667f3bcd bc8bdd3413b26456 1.5
+near 0 404e000000000000 0 0 bfe6a09e667f3bcd 3c8bdd3413b26456 0.51
+small 1 404e000000000000 0 0 3af357c299a88ea7
+near 2 404e000000000000 0 0 3fe6a09e667f3bcd bc8bdd3413b26456 1.5
+near 0 406d800000000000 0 0 3fef6d6f1a8918d2 3c74b587c2ab1434 0.51
+near 1 406d800000000000 0 0 3fc81ab66009236b bc5c888bd840ea8a 0.51
+near 2 406d800000000000 0 0 3fefffffffcbdc6b bc7f3eed69c24fb9 1.5
+near 0 407f400000000000 0 0 3ff0000000000000 0 0.51
+near 2 407f400000000000 0 0 3ff0000000000000 0 1.5
+second 4008000000000000 4008000000000000 3fb999999999999a 3fb9a027525460aa 3ff0000000000000 0
+near 0 0 0 0 3ff0000000000000 0 0.51
+near 2 0 0 0 3ff0000000000000 0 1.5
+near 0 3f9eb851eb851eb8 0 0 3fefffff845369e6 3c7677c67f30d4a2 0.51
+near 1 3f9eb851eb851eb8 0 0 bf463de509fe08da bba4e0db2eefb462 0.51
+near 2 3f9eb851eb851eb8 0 0 3ff0000000000000 bb8cdd315c0ea673 1.5
+near 0 3fb999999999999a 0 0 bfe0000000000000 9e00392ed0000000 0.51
+near 1 3fb999999999999a 0 0 bfe0000000000000 1e57a95857300000 0.51
+near 2 3fb999999999999a 0 0 3fe6a09e667f3bcd bc8bdd3413b26456 1.5
+near 0 3fb9a027525460aa 0 0 bfe0000000000000 1e1035d1d9000000 0.51
+near 1 3fb9a027525460aa 0 0 3fe0000000000000 9e592a0307500000 0.51
+near 2 3fb9a027525460aa 0 0 3fe6a09e667f3bcd bc8bdd3413b26456 1.5
+near 0 3fd0a4d2b2bfdb4d 0 0 3fefffff752fc7ea bc840c9026a11f88 0.51
+near 1 3fd0a4d2b2bfdb4d 0 0 3f47905624d64607 bbe0e64eb2179105 0.51
+near 2 3fd0a4d2b2bfdb4d 0 0 3ff0000000000000 bb94683f8825b291 1.5
+near 0 3fe0000000000000 0 0 3ff0000000000000 0 0.51
+near 2 3fe0000000000000 0 0 3ff0000000000000 0 1.5
+second 4010000000000000 3ff0000000000000 4044000000000000 0 408f400000000000 4008000000000000
+near 0 0 0 0 3ff0000000000000 0 0.51
+near 2 0 0 0 3ff0000000000000 0 1.5
+near 0 4028000000000000 0 0 3fed64757da19ddf 3c6de2ce7e911367 0.51
+near 1 4028000000000000 0 0 bfd1825bde54f409 3c753042088602ce 0.51
+near 2 4028000000000000 0 0 3feeab23532b9819 bc8bb39c3d6dab39 1.5
+near 0 4044000000000000 0 0 3fe009b9cf334252 3c87b06318c4819c 0.51
+near 1 4044000000000000 0 0 bfdffffa1688888a bc7c51471c74e7ef 0.51
+near 2 4044000000000000 0 0 3fe6a77deae8ab8a 3c129f3f0113c39c 1.5
+near 0 4044000000000000 0 0 3fe009b9cf334252 3c87b06318c4819c 0.51
+near 1 4044000000000000 0 0 bfdffffa1688888a bc7c51471c74e7ef 0.51
+near 2 4044000000000000 0 0 3fe6a77deae8ab8a 3c129f3f0113c39c 1.5
+near 0 4044000000000000 0 0 3fe009b9cf334252 3c87b06318c4819c 0.51
+near 1 4044000000000000 0 0 bfdffffa1688888a bc7c51471c74e7ef 0.51
+near 2 4044000000000000 0 0 3fe6a77deae8ab8a 3c129f3f0113c39c 1.5
+near 0 406c000000000000 0 0 3f964d3e56a2824d bc2269715a1e4a3f 0.51
+near 1 406c000000000000 0 0 bfc2aedc5caf7ab8 bc484a6dc0635566 0.51
+near 2 406c000000000000 0 0 3fc2e3cf70e29fea 3c57cb3a4cde8d36 1.5
+near 0 407f400000000000 0 0 0 0 0.51
+near 2 407f400000000000 0 0 0 0 1.5
+second 4010000000000000 4000000000000000 4044000000000000 0 408f400000000000 3fe0000000000000
+near 0 0 0 0 3fee35bf27a298b9 bc64b1ed0c33282c 0.51
+near 2 0 0 0 3fee35bf27a298b9 bc64b1ed0c33282c 1.5
+near 0 4028000000000000 0 0 3fed7992eb8f83bb 3c6428d64d8874af 0.51
+near 1 4028000000000000 0 0 bfd19513dbcc94ea 3c539d823fd5dd44 0.51
+near 2 4028000000000000 0 0 3feec20bf04831c7 bc85d8061dff8ef5 1.5
+near 0 4044000000000000 0 0 3fd492065d1e6181 bc7f43ca18e4a74e 0.51
+near 1 4044000000000000 0 0 bfec67bb58070a88 3c89abc5fd8bc88b 0.51
+near 2 4044000000000000 0 0 3fee35bf27a298b9 bc64b1ed0c33282c 1.5
+near 0 4044000000000000 0 0 3fd492065d1e6181 bc7f43ca18e4a74e 0.51
+near 1 4044000000000000 0 0 bfec67bb58070a88 3c89abc5fd8bc88b 0.51
+near 2 4044000000000000 0 0 3fee35bf27a298b9 bc64b1ed0c33282c 1.5
+near 0 4044000000000000 0 0 3fd492065d1e6181 bc7f43ca18e4a74e 0.51
+near 1 4044000000000000 0 0 bfec67bb58070a88 3c89abc5fd8bc88b 0.51
+near 2 4044000000000000 0 0 3fee35bf27a298b9 bc64b1ed0c33282c 1.5
+near 0 406c000000000000 0 0 bfa007e2db558ed3 3c393a7de2de8fb9 0.51
+near 1 406c000000000000 0 0 bf7c29712bf579cd bbf9b0e035678ce8 0.51
+near 2 406c000000000000 0 0 3fa069aacf3feb5f bc4677ca9f0cb78c 1.5
+near 0 407f400000000000 0 0 0 0 0.51
+near 2 407f400000000000 0 0 0 0 1.5
+second 4010000000000000 4014000000000000 4044000000000000 0 408f400000000000 3fe0000000000000
+near 0 0 0 0 3ff0000000000000 0 0.51
+near 2 0 0 0 3ff0000000000000 0 1.5
+near 0 4028000000000000 0 0 3fd6cda7a3d91a33 bc5b5258182a25d9 0.51
+near 1 4028000000000000 0 0 bfebfb28e719fba4 bc85ea6666903ce2 0.51
+near 2 4028000000000000 0 0 3fee370316136480 3c6f55b485b86783 1.5
+near 0 4044000000000000 0 0 3fcaad3635cb2218 3c6194920dbe0d3b 0.51
+near 1 4044000000000000 0 0 3fed76f0d2dec564 bc7ecf4a95dea063 0.51
+near 2 4044000000000000 0 0 3fee35bf27a298b9 bc64b1ed0c33282c 1.5
+near 0 4044000000000000 0 0 3fcaad3635cb2218 3c6194920dbe0d3b 0.51
+near 1 4044000000000000 0 0 3fed76f0d2dec564 bc7ecf4a95dea063 0.51
+near 2 4044000000000000 0 0 3fee35bf27a298b9 bc64b1ed0c33282c 1.5
+near 0 4044000000000000 0 0 3fcaad3635cb2218 3c6194920dbe0d3b 0.51
+near 1 4044000000000000 0 0 3fed76f0d2dec564 bc7ecf4a95dea063 0.51
+near 2 4044000000000000 0 0 3fee35bf27a298b9 bc64b1ed0c33282c 1.5
+near 0 406c000000000000 0 0 3ec3bf2843d7c708 3b6cc5de0a195c5f 0.51
+near 1 406c000000000000 0 0 beebc42ac3dfbe92 3b25b70fecdfb8ee 0.51
+near 2 406c000000000000 0 0 3eec33a3d987399e 3b82461f4820ed1f 1.5
+near 0 407f400000000000 0 0 0 0 0.51
+near 2 407f400000000000 0 0 0 0 1.5
+second 4010000000000000 4020000000000000 3ee4f8b588e368f1 0 3ff0000000000000 3eb0c6f7a0b5ed8d
+near 0 0 0 0 3fefffffc230c1b3 3c3d72ea6d4a57eb 0.51
+near 2 0 0 0 3fefffffc230c1b3 3c3d72ea6d4a57eb 1.5
+near 0 3ec92a737110e454 0 0 3fe00a6d49ce9966 bc801d1d6339f31c 0.51
+near 1 3ec92a737110e454 0 0 bfebb0730376b2d1 bc64105a2cf4f217 0.51
+near 2 3ec92a737110e454 0 0 3fefffffdc16e116 3c7595463f4bd390 1.5
+near 0 3ee4f8b588e368f1 0 0 bfeb99be9d24dfdb bc4151397768d1b2 0.51
+near 1 3ee4f8b588e368f1 0 0 3fe0315f03ef0117 bc81c36fab092b99 0.51
+near 2 3ee4f8b588e368f1 0 0 3fefffffc230c1b3 3c3d72ea6d4a57eb 1.5
+near 0 3ee4f8b588e368f1 0 0 bfeb99be9d24dfdb bc4151397768d1b2 0.51
+near 1 3ee4f8b588e368f1 0 0 3fe0315f03ef0117 bc81c36fab092b99 0.51
+near 2 3ee4f8b588e368f1 0 0 3fefffffc230c1b3 3c3d72ea6d4a57eb 1.5
+near 0 3ee4f8b588e368f1 0 0 bfeb99be9d24dfdb bc4151397768d1b2 0.51
+near 1 3ee4f8b588e368f1 0 0 3fe0315f03ef0117 bc81c36fab092b99 0.51
+near 2 3ee4f8b588e368f1 0 0 3fefffffc230c1b3 3c3d72ea6d4a57eb 1.5
+near 0 3fc999cbee807bbc 0 0 38f0865539788888 b594f654dc7732cf 0.51
+near 1 3fc999cbee807bbc 0 0 38329d7f097581af 34c7a5da6f35d1ec 0.51
+near 2 3fc999cbee807bbc 0 0 38f0865543f4b6bb 35787fe634c0758d 1.5
+near 0 3fe0000000000000 0 0 0 0 0.51
+near 2 3fe0000000000000 0 0 0 0 1.5
+second 4010000000000000 4018000000000000 3fd3333333333333 0 3ff0000000000000 4044000000000000
+near 0 0 0 0 3f847ae147ae147b bc0eb851eb851eb8 0.51
+near 2 0 0 0 3f847ae147ae147b bc0eb851eb851eb8 1.5
+near 0 3fb70a3d70a3d70a 0 0 3fa19bb9d80f356a bc3c4e84bc894940 0.51
+near 1 3fb70a3d70a3d70a 0 0 bf51cd1df4e58ed8 bbdf272f2c006a3d 0.51
+near 2 3fb70a3d70a3d70a 0 0 3fa19df994de5241 bc23650bad2d178a 1.5
+near 0 3fd3333333333333 0 0 bf8479b815d91efb 3c21e6b8b2f7bc6d 0.51
+near 1 3fd3333333333333 0 0 bf2b94d72d38de70 bbb7ec4f02d9ab45 0.51
+near 2 3fd3333333333333 0 0 3f847ae147ae147b bc0eb851eb851eb8 1.5
+near 0 3fd3333333333333 0 0 bf8479b815d91efb 3c21e6b8b2f7bc6d 0.51
+near 1 3fd3333333333333 0 0 bf2b94d72d38de70 bbb7ec4f02d9ab45 0.51
+near 2 3fd3333333333333 0 0 3f847ae147ae147b bc0eb851eb851eb8 1.5
+near 0 3fd3333333333333 0 0 bf8479b815d91efb 3c21e6b8b2f7bc6d 0.51
+near 1 3fd3333333333333 0 0 bf2b94d72d38de70 bbb7ec4f02d9ab45 0.51
+near 2 3fd3333333333333 0 0 3f847ae147ae147b bc0eb851eb851eb8 1.5
+near 0 3fd851eb851eb852 0 0 beec72ff7ab159f3 bb74a24eb3f08e7e 0.51
+near 1 3fd851eb851eb852 0 0 be6cc2f435718103 baec084353c9cc48 0.51
+near 2 3fd851eb851eb852 0 0 3eec730e04927687 3b8a3b5d2f3182c2 1.5
+near 0 3fe0000000000000 0 0 0 0 0.51
+near 2 3fe0000000000000 0 0 0 0 1.5
+Filtered
+first bfe9390a3b800000 3fc67e82fc000000 3fee37461d000000 bfce88b89a000000 bfed7be99c800000 3fd0732e92000000 bfecbaa6f7800000 bfeee1016f000000
+more 3fba15852c000000 3fd7f4d4c7000000 3fe702c05d000000 3fefce10fc000000 3fe894eac1800000 3fe7958f70000000 3fae1b1718000000 3fd6c3549f000000
+more 3fe4a0c450000000 3fe5f8b636800000 bfe441e20d000000 3fda628012000000 3fd3134733000000 bfe7f8a611000000 3fb13662a4000000 bfdc8b38fb000000
+more bfe7ce79fd000000 3fe2141bbe800000 3fed9baf2e800000 3fee9d5bba800000 bfe6bc7095800000 bfe5f09fdd000000 3fd260ecbd000000 bfcc00fa26000000
+more bfe70fc3fb000000 3fd48a7feb000000 3fe7a74267000000 3fd6641b09000000 3fb718d528000000 bfeb92be70800000 3fe52d07ad800000 bfea34fdc0000000
+second 0 3ff0000000000000 4044000000000000 0 408f400000000000 0
+near 3 28 0 0 bfb6a1c9137821e2 bc53a4decdeeae28 0.51
+near 3 28 1 0 bfc19213b54bb316 bc3093ade5a496be 0.51
+near 3 28 7 0 bfd58435905d39da 3c672bd094b06549 0.51
+near 3 28 27 0 bf8ffea26b4654d9 bc07c57417604f8a 0.51
+second 0 4010000000000000 4044000000000000 0 408f400000000000 0
+near 3 28 0 0 bf22edb434c7241e bbb47b057f500af0 0.51
+near 3 28 1 0 bf50d959c6fd7410 bbefb677ce2968e3 0.51
+near 3 28 7 0 bf988903f10443d1 3c2f5159203b77d4 0.51
+near 3 28 27 0 bfabfe13bbfd28e9 3c423c89019898ad 0.51
+second 0 401c000000000000 4072c00000000000 0 408f400000000000 0
+near 3 28 0 0 bfa2493e818d477b bc31d90c316329d9 0.51
+near 3 28 1 0 bfc8a15c677429a7 3c6ddd90f8a5c9d0 0.51
+near 3 28 7 0 bfe7abb75323550f bc8e5ea3d580b9b1 0.51
+near 3 28 27 0 bfe0b2bf1e090e08 bc5f5edcc706f5f1 0.51
+second 0 4000000000000000 3eb0c6f7a0b5ed8d 0 3ff0000000000000 0
+near 3 28 0 0 bda11b5d6af5da09 3a4ceaf93c873d1a 0.51
+near 3 28 1 0 bdc027414e56bbee ba6aa0388e50091c 0.51
+near 3 28 7 0 bde62a3266617825 3a6595a868402ae2 0.51
+near 3 28 27 0 3e20dc6617415db2 babc5c4bffd84d39 0.51
+second 0 4020000000000000 3eb0c6f7a0b5ed8d 0 3ff0000000000000 0
+near 3 28 0 0 b6c5592f3cdc94d0 335edd672efa0b28 0.51
+near 3 28 1 0 b7050d0498f2f27c b3a26ade8daf5cd0 0.51
+near 3 28 7 0 b7c131ef031b201a b42e9983ec91dfb4 0.51
+near 3 28 27 0 b8c97ebbc7905c26 354eab0258cb0268 0.51
+second 0 4010000000000000 3fdffe5c91d14e3c 0 3ff0000000000000 0
+near 3 28 0 0 bfe933bdc701810b 3c6e07a582c35b09 0.51
+near 3 28 1 0 3fc64f6a15d89d0c 3c6cfd5d3e2a27af 0.51
+near 3 28 7 0 bfeef371ce594c11 bc34864d456d58d0 0.51
+near 3 28 27 0 bfea3df79393cb44 3c8dd46157948001 0.51
+second 3ff0000000000000 3ff0000000000000 4044000000000000 0 408f400000000000 0
+near 3 28 0 0 bfe664d11910fbc4 3c82749bd9bdd5c5 0.51
+near 3 28 1 0 3fd4084b58a5d98b 3c3093ade5a496be 0.51
+near 3 28 7 0 bfe41ee6a6d16313 bc672bd094b06549 0.51
+near 3 28 27 0 bfe9b5033652e6ad 3c8917c574176050 0.51
+second 3ff0000000000000 4014000000000000 4044000000000000 0 408f400000000000 0
+near 3 28 0 0 bfe0c5dad36ecf47 3c7510cd32a97b62 0.51
+near 3 28 1 0 3fe15ef376435777 bc877ab8d4ae38d9 0.51
+near 3 28 7 0 bfbe95b6d8da834f bc31f3c1b46e6dd8 0.51
+near 3 28 27 0 bfe5dbb4aa8fdfad bc87c8a2efe81e74 0.51
+second 3ff0000000000000 4000000000000000 3eb0c6f7a0b5ed8d 0 3ff0000000000000 0
+near 3 28 0 0 bfe93902e36a6e9b bc7ad533dcf8178b 0.51
+near 3 28 1 0 3fc67eb72ff20d81 3c6720a2c178e3d4 0.51
+near 3 28 7 0 bfeee0dd11f5339c bc7202457627321a 0.51
+near 3 28 27 0 bfea352c59e146c1 3c8f3013e0b396e8 0.51
+second 3ff0000000000000 4018000000000000 3fdccccccccccccd 0 3ff0000000000000 0
+near 3 28 0 0 bedc5aa8a7c85654 3b75f8923bf7d093 0.51
+near 3 28 1 0 3f1382e7d215a3ba 3bb53ed14757e280 0.51
+near 3 28 7 0 3f91df1a4cb05ffa bc218002830c8b27 0.51
+near 3 28 27 0 3faa4b09f7f72649 3c3c046040146a9c 0.51
+second 4000000000000000 3ff0000000000000 4044000000000000 404e000000000000 408f400000000000 0
+near 3 28 0 0 bfa7e325d94b6cb7 bc43d932f73a30d0 0.51
+near 3 28 1 0 bfb2c0b9777c4e80 bc5e45a915b8a7e4 0.51
+near 3 28 7 0 bfc3d23cdad32a1d 3c3b86f1d5b56277 0.51
+near 3 28 27 0 bf9f6a4e1a3cd245 bc34a9dfd8b737bc 0.51
+second 4000000000000000 4010000000000000 4044000000000000 404e000000000000 408f400000000000 0
+near 3 28 0 0 bee5f97cff2197e6 bb80420b12c95c84 0.51
+near 3 28 1 0 bf1377fc2e9d65c7 bb6119d690f1f9de 0.51
+near 3 28 7 0 bf2eac918f7aee5d bba55c41b984d347 0.51
+near 3 28 27 0 3f8068a649723503 3c2511465d96cdc7 0.51
+second 4000000000000000 4008000000000000 3fb999999999999a 3fb9a027525460aa 3ff0000000000000 0
+near 3 28 0 0 bdbadaccf6b5ba73 ba32798bd098d383 0.51
+near 3 28 1 0 bddf13e6fbb78298 ba6c0b69db8913eb 0.51
+near 3 28 7 0 bdf2e5bf18e0cc80 ba9e05e049279e10 0.51
+near 3 28 27 0 be2870f5a07c8ec2 3ac50ab1ec908e08 0.51
+second 4000000000000000 4014000000000000 3f1a36e2eb1c432d 3fd999999999999a 3ff0000000000000 0
+near 3 28 0 0 bfd1d8c1fa13ecf6 bc72134f40bdb86b 0.51
+near 3 28 1 0 bfe00f3c4621d08e 3c8deac90b89f7d4 0.51
+near 3 28 7 0 bfed82b45630db2f 3c8d68f501c0b3d7 0.51
+near 3 28 27 0 3fc34276374d6d1f bc480dbfe1604657 0.51
+second 4008000000000000 3ff0000000000000 4048800000000000 4049800000000000 408f400000000000 0
+near 3 28 0 0 bfe910b8d41bea41 3c85c938a213ea42 0.51
+near 3 28 1 0 3fc78b67436c7125 bc6e8ebff2908cf9 0.51
+near 3 28 7 0 bfee58c7d4fd7df7 bc776426873b65d3 0.51
+near 3 28 27 0 bfe9b92bfa00100e bc554293c5012f35 0.51
+second 4008000000000000 4010000000000000 4044000000000000 404e000000000000 408f400000000000 0
+near 3 28 0 0 bfe566a38ec294d2 bc81639fa35472db 0.51
+near 3 28 1 0 3fd6eea63189abc6 bc708505155da326 0.51
+near 3 28 7 0 bfe24e130643df39 bc880e285e9914cb 0.51
+near 3 28 27 0 bfea860785a4db8b bc847b50df66d7a7 0.51
+second 4008000000000000 4008000000000000 3fb999999999999a 3fb9a027525460aa 3ff0000000000000 0
+near 3 28 0 0 bfe934fbf25a69a3 bc803104867b4dec 0.51
+near 3 28 1 0 3fc695214da1db9c 3c598ef049f4459c 0.51
+near 3 28 7 0 bfeed1a128bb4415 3c848fc504fb4965 0.51
+near 3 28 27 0 bfea24e2aed08c4b bc61c54597670bde 0.51
+second 4010000000000000 3ff0000000000000 4044000000000000 0 408f400000000000 4008000000000000
+near 3 28 0 0 bfb6ae02c8d94c33 bc51182b57817d09 0.51
+near 3 28 1 0 bfc19a31b9fd2492 3c6ab2ea69765708 0.51
+near 3 28 7 0 bfd58d8520d4ad3c 3c65be3052dddd23 0.51
+near 3 28 27 0 bf901cca95c8b796 bc0aa0201ad2d6da 0.51
+second 4010000000000000 4000000000000000 4044000000000000 0 408f400000000000 3fe0000000000000
+near 3 28 0 0 bf8e9ebdd74b4ab8 3bfa29c7466de7cd 0.51
+near 3 28 1 0 bfaa02313f801909 3c0d837b14e99c3a 0.51
+near 3 28 7 0 bfc228c54c9188db bc6259411379661f 0.51
+near 3 28 27 0 3fa56af182d9abde bc1e411edd3b6024 0.51
+second 4010000000000000 4014000000000000 4044000000000000 0 408f400000000000 3fe0000000000000
+near 3 28 0 0 bed01a7f5e927bbf 3b50842da5d3ed77 0.51
+near 3 28 1 0 bf02ef8ac54d582b 3ba3ad2f679fab67 0.51
+near 3 28 7 0 bf744ef2ae433240 3c1e07a36b48686e 0.51
+near 3 28 27 0 3fc2485314d54572 bc6849ad29999db0 0.51
+second 4010000000000000 4020000000000000 3ee4f8b588e368f1 0 3ff0000000000000 3eb0c6f7a0b5ed8d
+near 3 28 0 0 b8b02ea42f70e84a 353609b68e75d66b 0.51
+near 3 28 1 0 b8efe99f7efe109b b57eb8f9490fb8c8 0.51
+near 3 28 7 0 b9aa0fd6e278ca6d b64eff4acf1e7329 0.51
+near 3 28 27 0 bab34ae14af1d53d 37441095495a98f8 0.51
+second 4010000000000000 4018000000000000 3fd3333333333333 0 3ff0000000000000 4044000000000000
+near 3 28 0 0 bf31f6f594c768d6 bbd64cfcb01dc077 0.51
+near 3 28 1 0 bf5ea17588d96e52 bbfda8238de431aa 0.51
+near 3 28 7 0 bf8c1d1a9a153c67 3bfc00dec663ecfe 0.51
+near 3 28 27 0 bf3dd6609a69d167 3bd280ae0152d00c 0.51
+second 4014000000000000 4022000000000000 0 0 408f400000000000 0 bf925e8eab333330 3fb31a8f8f333334
+more 3fc6a1f3ee99999a 3fc39ad4fc99999a 3fd3f367ac4ccccd 3fe28cd5a8a66666 3fd326b9bfcccccd 3fe1856a84266666 3fbdfd9fc3333334
+near 3 28 0 0 3f8cf53b872ab3ee 3bc645a800000000 0.51
+near 3 28 1 0 bfafbacf59dad6be bc0eaeb280000000 0.51
+near 3 28 8 0 bfd5441f5b610a1d bc4ea2b510000000 0.51
+near 3 28 14 0 3fedfb1e9360b02d bc680fd88c000000 0.51
+near 3 28 27 0 3fc1c790b9db200b bc58fda0fc000000 0.51
+first e97079cdbbf63222 694d63092b4d8860 6973bcc24984ad10 e953f1f60956403c e973425f63ffee1b 69557d92b18aedaa e972c4220dbf4dcd e9742ba120c1f38b
+more 694109d2d4e9a882 695f4c0deb24a2e0 696e0fcbe809f6cd 6974c67ad92e7160 69700e98cd12e27b 696ecf97315f5a21 6933aa595d1737b4 695dbcf13489ac46
+more 696af2e67daf750e 696cb43ca849ff5c e96a76f133f4c2e2 69613c1b939960dd 6958eb9cf1eef18b e96f510aab2e7196 69367c9736e63817 e962a526c9262a38
+more e96f19f27452ab95 69679e4110b987e6 69735720522058e1 6973ff71073e6785 e96db3f0a1ad8104 e96ca9abe92f37eb 6958029bcf79a012 e9524ad92320f9d2
+more e96e20cc65f81399 695ad5cf616a4ac1 696ee6b689689fba 695d4089d5c91397 693e2ca4d445d7f4 e97202d7bd167692 696baa2498ee92ad e9711e617844bd77
+second 0 4010000000000000 4044000000000000 0 408f400000000000 0
+near 3 28 27 0 e93248f42f518fc4 e5dec8323b0da669 0.51
+first 96634e8b69f4a470 164137db10f0662e 166720f82a20eaeb 96475f502e7db15a 9666918db6342593 16492ee71aaf1186 9665fd9f51c9b41d 9667a2e4000b76d3
+more 1633f74fb0eb567c 16525660f80e25c4 16619d14270e6f5b 16685859513b7558 1662d0eaa5475e25 16620d7422dbc838 16270b656c93efb3 16516c887ecc8145
+more 165f9454d86e2ab6 1660d17043b76086 965f0312dbcf8a12 1654323c58c0f27a 164d33d0c682c415 9662594d090ef228 162a59bd65fbed89 9655d9513ad216dc
+more 966239052bfb01e9 165bad2d07ccf89a 1666a9df8ead97c2 16676f1c2763ab9d 9661674236521745 9660cb3f83ab9d8e 164c22c630ba8858 96456f7f4c90aca9
+more 9661a70a5735bab8 164f723e1b05096b 16621b005d94a848 165123a4a8d7bc1d 1631adfb15fb51ae 96651b1e821c315b 16603587bbe7fe4a 96640f669a5d2e86
+near 3 28 27 0 96256d47048fee1e 1283f7aa4864ef09 0.51
+Filtered both ways
+first bfe9390a3b800000 3fc67e82fc000000 3fee37461d000000 bfce88b89a000000 bfed7be99c800000 3fd0732e92000000 bfecbaa6f7800000 bfeee1016f000000
+more 3fba15852c000000 3fd7f4d4c7000000 3fe702c05d000000 3fefce10fc000000 3fe894eac1800000 3fe7958f70000000 3fae1b1718000000 3fd6c3549f000000
+more 3fe4a0c450000000 3fe5f8b636800000 bfe441e20d000000 3fda628012000000
+second 0 4010000000000000 4044000000000000 0 408f400000000000 0
+near 4 14 0 0 bfe949fc1719174e bc5ceba371fde9f0 0.51
+near 4 14 9 0 3fcc79b7d55fb967 3c658fed5200ff80 0.51
+near 4 14 13 0 3fddf0fc18748bc9 bc7862f8aa2f1fad 0.51
+second 0 401c000000000000 4072c00000000000 0 408f400000000000 0
+near 4 14 0 0 bfe93587f58a0fbd 3c8702bd2ab0d629 0.51
+near 4 14 9 0 3fe30565ed31bf5e 3c8476edf37abde5 0.51
+near 4 14 13 0 3fdad33c00c260e8 bc744859c90b6335 0.51
+second 0 4020000000000000 3eb0c6f7a0b5ed8d 0 3ff0000000000000 0
+near 4 14 0 0 bfffd1aa40000000 391e96b2f4973f44 0.51
+near 4 14 9 0 bfffd1aa40000000 391e96b2f4973f44 0.51
+near 4 14 13 0 bfffd1aa40000000 391e96b2f4973f44 0.51
+second 3ff0000000000000 4014000000000000 4044000000000000 0 408f400000000000 0
+near 4 14 0 0 bfa16fabcc448e6d bc4594b576983db9 0.51
+near 4 14 9 0 3fc4e1853e457054 bc6d9d10ff0bf52e 0.51
+near 4 14 13 0 3f86730f38377513 3c2cf5974e49f5af 0.51
+second 3ff0000000000000 4000000000000000 3eb0c6f7a0b5ed8d 0 3ff0000000000000 0
+near 4 14 0 0 c00332a7b3652bfd bc92b567dc07fa0a 0.51
+near 4 14 9 0 bff3ccc30373e425 3c8cdcd0c88240ab 0.51
+near 4 14 13 0 bff332a7ac8206c1 bc8cb785097a1554 0.51
+second 4000000000000000 4010000000000000 4044000000000000 404e000000000000 408f400000000000 0
+near 4 14 0 0 3fa05c47e0df3723 bc454c3b43757ce3 0.51
+near 4 14 9 0 bf91e7f9c5cd0d48 3c2eed322c7f2446 0.51
+near 4 14 13 0 3f758b883136511a 3c14315b5233814b 0.51
+second 4008000000000000 4010000000000000 4044000000000000 404e000000000000 408f400000000000 0
+near 4 14 0 0 bfe81dddd8748e46 bc6e8ffc5fc64e65 0.51
+near 4 14 9 0 3fd83fa91a3b8818 3c65f602fa14cd1d 0.51
+near 4 14 13 0 3fd976d8eca20ed9 3c65b028069c091d 0.51
+second 4010000000000000 4000000000000000 4044000000000000 0 408f400000000000 3fe0000000000000
+near 4 14 0 0 bfe68d98af6efafa bc8d2e851a87f86f 0.51
+near 4 14 9 0 3fd1a9e2e96c3252 3c5bf7e6a8b17b84 0.51
+near 4 14 13 0 3fd6fc31f73aa918 3c3fec64479a9289 0.51
+second 4010000000000000 4014000000000000 4044000000000000 0 408f400000000000 3fe0000000000000
+near 4 14 0 0 bfe9266df6d1c97f bc8b467fd127df88 0.51
+near 4 14 9 0 3fc692ebfd0ac951 bc5f7195bd75ab2b 0.51
+near 4 14 13 0 3fda1d1f89fad6b7 bc4f59d9987c4637 0.51
+second 4010000000000000 4020000000000000 3ee4f8b588e368f1 0 3ff0000000000000 3eb0c6f7a0b5ed8d
+near 4 14 0 0 bfffd1a9c51482f3 3c9cbb13ab3abb38 0.51
+near 4 14 9 0 bfffd1a9c51482f3 3c9cbb13ab3abb38 0.51
+near 4 14 13 0 bfffd1a9c51482f3 3c9cbb13ab3abb38 0.51
+second 4014000000000000 4022000000000000 0 0 408f400000000000 0 bf925e8eab333330 3fb31a8f8f333334
+more 3fc6a1f3ee99999a 3fc39ad4fc99999a 3fd3f367ac4ccccd 3fe28cd5a8a66666 3fd326b9bfcccccd 3fe1856a84266666 3fbdfd9fc3333334
+near 4 14 0 0 c00fb248b3050120 bca44768d2e6c498 0.51
+near 4 14 1 0 c0074afefa1994c3 3c92ba0f0ca8c287 0.51
+near 4 14 8 0 3fc7d25f3b270b5f 3c201fa3d9ab3538 0.51
+near 4 14 13 0 4000940b75cb8cb1 bca9412ab4595cdc 0.51
+Correlated
+first bfe9390a3b800000 3fc67e82fc000000 3fee37461d000000 bfce88b89a000000 bfed7be99c800000 3fd0732e92000000 bfecbaa6f7800000 bfeee1016f000000
+second 3fed8ce0a8000000 3ffb5684afc00000 3fed8aaee3800000 3fe8e6ee99000000 3ff01be412e00000 4005892d62e00000 4004f51674800000 3ff2ca6fe5a00000
+more 4004a09f39300000 4002a70e94a00000 40020665ff700000 3ff8f554fa000000
+near 5 8 c fffffffffffffff9 bfec83da7c04f087 3c80000000000000 0.51
+near 5 8 c fffffffffffffffa c003d29360aae025 3ca5c00000000000 0.51
+near 5 8 c fffffffffffffffb c0017fea367edd1a bc90c00000000000 0.51
+near 5 8 c fffffffffffffffc bfffdcd8c935f595 bc5c000000000000 0.51
+near 5 8 c fffffffffffffffd c009d1db65d2ff43 3ca8000000000000 0.51
+near 5 8 c fffffffffffffffe c00d808e6256493c 3cae700000000000 0.51
+near 5 8 c ffffffffffffffff c00ec7b7084f7d50 3c5c000000000000 0.51
+near 5 8 c 0 c00bb314eab2c8e9 3c6b000000000000 0.51
+near 5 8 c 1 c018284dd670bd2f 3cb7200000000000 0.51
+near 5 8 c 2 c01bd603110f9b4c 3cbe780000000000 0.51
+near 5 8 c 3 c009a669ae6e5027 bcadd00000000000 0.51
+near 5 8 c 4 c00b73c3e0f7fca5 bca4600000000000 0.51
+near 5 8 c 5 c0108c7dc3f72a98 bcb6180000000000 0.51
+near 5 8 c 6 bffa7af77033d0d6 3c86c00000000000 0.51
+near 5 8 c 7 bfcf73c8f5333222 3c68000000000000 0.51
+near 5 8 c 8 3fc0ff2c4c5349fe bc38000000000000 0.51
+near 5 8 c 9 3f9fdaad9675efca bc40000000000000 0.51
+near 5 8 c a bff8076c0c9924c0 3c91e00000000000 0.51
+near 5 8 c b bff3ac275dc00821 3c84000000000000 0.51
+Delayed
+first 3ef870fd3bd5ac1f 3f329c1bbaa8db88 3f644e51f113d4d6 3f8fc07c015b9489 3fb1c9aade9d7a11 3fcc8f87724b5c1d 3fe06de9bcee72de 3feb1660d7a223b1
+more 3ff0000000000000 3feb1660d7a223b1 3fe06de9bcee72de 3fcc8f87724b5c1d 3fb1c9aade9d7a11 3f8fc07c015b9489 3f644e51f113d4d6 3f329c1bbaa8db88
+more 3ef870fd3bd5ac1f 3eb7003974e945df 3e6f04e08994f94a 3e1df96613843be7
+second 3e03a8730a184d9b 3e567b961884588d 3ea26ca9dfe9ab47 3ee5a32dd1677784 3f223520dfec3914 3f55f4d94e33707f 3f82f8c635e3ac61 3fa77df0aa2cee0d
+more 3fc4d7df618adf52 3fda807c7f71ed68 3fe82511edf23404 3fef8609796fd127 3fed7d93742f6ebb 3fe3c4a1d3066979 3fd2fd4bfff278b3 3fba242289adf5c8
+more 3f99c90a65435a56 3f723978065060a3 3f427573b303e923 3f0acaeeeab40b0c
+near 6 14 14 4024000000000000 3fd470daac4651f9 bc3d36cc1d27b49b 4
+near 6 14 14 40e5888000000000 3f12fc43f680b429 3bb38577eca90ef1 4
+first 3ef870fd3bd5ac1f 3f329c1bbaa8db88 3f644e51f113d4d6 3f8fc07c015b9489 3fb1c9aade9d7a11 3fcc8f87724b5c1d 3fe06de9bcee72de 3feb1660d7a223b1
+more 3ff0000000000000 3feb1660d7a223b1 3fe06de9bcee72de 3fcc8f87724b5c1d 3fb1c9aade9d7a11 3f8fc07c015b9489 3f644e51f113d4d6 3f329c1bbaa8db88
+more 3ef870fd3bd5ac1f 3eb7003974e945df 3e6f04e08994f94a 3e1df96613843be7
+second 3f55f4d94e33707f 3f82f8c635e3ac61 3fa77df0aa2cee0d 3fc4d7df618adf52 3fda807c7f71ed68 3fe82511edf23404 3fef8609796fd127 3fed7d93742f6ebb
+more 3fe3c4a1d3066979 3fd2fd4bfff278b3 3fba242289adf5c8 3f99c90a65435a56 3f723978065060a3 3f427573b303e923 3f0acaeeeab40b0c 3ecbdd89b77ce35a
+more 3e84c40b3455f5ca 3e362d3d8d837f5d 3de0f8505d58a26d 3d829bfbde0a375b
+near 6 14 14 4024000000000000 bfc49c0c4e963ff0 3c472db9d625b3b5 4
+near 6 14 14 40e5888000000000 bf03246245f908a6 bb95dc22e7e621ce 4
+first 3ef870fd3bd5ac1f 3f329c1bbaa8db88 3f644e51f113d4d6 3f8fc07c015b9489 3fb1c9aade9d7a11 3fcc8f87724b5c1d 3fe06de9bcee72de 3feb1660d7a223b1
+more 3ff0000000000000 3feb1660d7a223b1 3fe06de9bcee72de 3fcc8f87724b5c1d 3fb1c9aade9d7a11 3f8fc07c015b9489 3f644e51f113d4d6 3f329c1bbaa8db88
+more 3ef870fd3bd5ac1f 3eb7003974e945df 3e6f04e08994f94a 3e1df96613843be7
+second 3ee5a32dd1677784 3f223520dfec3914 3f55f4d94e33707f 3f82f8c635e3ac61 3fa77df0aa2cee0d 3fc4d7df618adf52 3fda807c7f71ed68 3fe82511edf23404
+more 3fef8609796fd127 3fed7d93742f6ebb 3fe3c4a1d3066979 3fd2fd4bfff278b3 3fba242289adf5c8 3f99c90a65435a56 3f723978065060a3 3f427573b303e923
+more 3f0acaeeeab40b0c 3ecbdd89b77ce35a 3e84c40b3455f5ca 3e362d3d8d837f5d
+near 6 14 14 4024000000000000 3f98febb4c66e2cd 3c2c7910068c6a46 4
+near 6 14 14 40e5888000000000 3ed737215d99f55e bb59d311b73b409f 4
+Density
+first bfe9390a3b800000 3fc67e82fc000000 3fee37461d000000 bfce88b89a000000 bfed7be99c800000 3fd0732e92000000 bfecbaa6f7800000 bfeee1016f000000
+more 3fba15852c000000 3fd7f4d4c7000000 3fe702c05d000000 3fefce10fc000000 3fe894eac1800000 3fe7958f70000000 3fae1b1718000000 3fd6c3549f000000
+more 3fe4a0c450000000 3fe5f8b636800000 bfe441e20d000000 3fda628012000000 3fd3134733000000 bfe7f8a611000000 3fb13662a4000000 bfdc8b38fb000000
+more bfe7ce79fd000000 3fe2141bbe800000 3fed9baf2e800000 3fee9d5bba800000 bfe6bc7095800000 bfe5f09fdd000000 3fd260ecbd000000 bfcc00fa26000000
+more bfe70fc3fb000000 3fd48a7feb000000 3fe7a74267000000 3fd6641b09000000 3fb718d528000000 bfeb92be70800000 3fe52d07ad800000 bfea34fdc0000000
+second 408f400000000000 4030000000000000
+near 7 28 0 0 3ef36723a2164426 3b75397db197e632 1476
+near 7 28 1 0 3f52f9881657b7da bbfe96fbdcdaec23 24
+near 7 28 4 0 3f5051253b3af022 bbcabbfe5ba19a59 24
+near 7 28 8 0 3f105d9f89cc4830 bba99bd2fc187c7a 369
+second 408f400000000000 4022000000000000
+near 7 28 0 0 3f1be6869f58a39d 3b83d2b2a8078dea 369
+near 7 28 1 0 3f4a46938e577859 3bdeebe880f9f8d5 47
+near 7 28 2 0 3f47417825c0ae14 3be199807b161cc3 47
+near 7 28 4 0 3f30e86574c3b18a 3bd9805827ffd4c7 93
+second 408f400000000000 4030000000000000
+small 8 28 0 0 39b4484bfeebc2a0
+near 8 28 1 0 3f5166c8567e96c4 bbf08d4d8faa28a7 24
+near 8 28 4 0 3f5099ee94a324aa 3bf516872b020c4a 24
+near 8 28 8 0 3f107850069ac29e 3b8374bc6a7ef9db 369
+second 408f400000000000 4022000000000000
+small 8 28 0 0 39b4484bfeebc2a0
+near 8 28 1 0 3f545ee4f3f5fb62 bbf6d535ff73e954 24
+near 8 28 2 0 3f4c1019fdc2b0f5 bbdd0d795ab9b2af 47
+near 8 28 4 0 3f3944d4798613ff bbd6ce26cdb15d98 93
+second 408f400000000000 4030000000000000
+near 9 28 0 0 3eeefe6c746bb775 bb6f6ab40ffdc4fc 2952
+near 9 28 1 0 3f5324b34311b21f bbe300224f5808f8 24
+near 9 28 4 0 3f508b4e7355c8c6 3bdc492ca7d53af7 24
+near 9 28 8 0 3f0f0c43e21bd9d2 3ba2f0575e324c2b 738
+second 408f400000000000 4022000000000000
+near 9 28 0 0 3f1648acb6ab28e1 bbbfe7ba4638d60d 369
+near 9 28 1 0 3f4c6a45821ebf9c 3be3d21bfea1a554 47
+near 9 28 2 0 3f47e66930de20ba bbe35e9d0ab8e3e1 47
+near 9 28 4 0 3f30e754038e4fed 3bbb46cc3db828e2 93
+second 408f400000000000 4030000000000000
+near 10 28 0 0 3efb334d5ef6f37d 3b7c2fdfe2e3fba0 1476
+near 10 28 1 0 3f50974b716364d5 bbea72f5fa1a42e4 24
+near 10 28 4 0 3f4ef2fba6b3f1db bbe90adeef80e5f8 47
+near 10 28 8 0 3f10ec41237e6ab6 bbb090d1c4a6c7be 369
+second 408f400000000000 4022000000000000
+near 10 28 0 0 3f21f1661dd6f656 bbccaf74b5f5f1a2 185
+near 10 28 1 0 3f4560d3461fd256 bbca3c28ce9f2f53 47
+near 10 28 2 0 3f461096fea7ce6c bbc35b180b4ef359 47
+near 10 28 4 0 3f330412bb67ef7a 3bd98b117b23a1a4 93
+Another rate
+first bfe9390a3b800000 3fc67e82fc000000 3fee37461d000000 bfce88b89a000000 bfed7be99c800000 3fd0732e92000000 bfecbaa6f7800000 bfeee1016f000000
+more 3fba15852c000000 3fd7f4d4c7000000 3fe702c05d000000 3fefce10fc000000 3fe894eac1800000 3fe7958f70000000 3fae1b1718000000 3fd6c3549f000000
+more 3fe4a0c450000000 3fe5f8b636800000 bfe441e20d000000 3fda628012000000 3fd3134733000000 bfe7f8a611000000 3fb13662a4000000 bfdc8b38fb000000
+more bfe7ce79fd000000 3fe2141bbe800000 3fed9baf2e800000 3fee9d5bba800000 bfe6bc7095800000 bfe5f09fdd000000 3fd260ecbd000000 bfcc00fa26000000
+more bfe70fc3fb000000 3fd48a7feb000000 3fe7a74267000000 3fd6641b09000000 3fb718d528000000 bfeb92be70800000 3fe52d07ad800000 bfea34fdc0000000
+second 3ff0000000000000 4000000000000000
+near 11 28 0 0 bfe9390a3b800000 31189bfc01000000 28
+near 11 28 1 0 bfd6f3c81be06e9c 3c6725c88dafff73 55
+near 11 28 28 0 3fd788c6f4018647 3c669392127e3ade 55
+near 11 28 4f 0 c001937e81fddb16 bca83d284a2dde91 7
+second 4000000000000000 3ff0000000000000
+near 11 28 0 0 bfe9390a3b800000 311b0b5630300000 28
+near 11 28 1 0 3fe10bdf2945b23b 3c813ada7c890356 28
+near 11 28 a 0 3fbedd7d04790b22 3c5b99b1853dcef0 217
+near 11 28 13 0 bfdde75e35160608 bc77948de96bff43 55
+second 40e7700000000000 40e5888000000000
+near 11 28 0 0 bfe9390a3b800000 31089fc652a00000 28
+near 11 28 1 0 3fd178fe24d08a9d bc663d92cd864474 55
+near 11 28 12 0 3fe8ce57bfa780a1 bc6c416c63a261dd 28
+near 11 28 24 0 bff5d63da77c0e18 3c9151c4e5e229ac 14
+second 40e5888000000000 40e7700000000000
+near 11 28 0 0 bfe9390a3b800000 31189bfc01000000 28
+near 11 28 1 0 3fb357282f0c41bb 3c366935b41e56a0 217
+near 11 28 16 0 3f876b16b59f5f23 bbfeb285a845028a 1730
+near 11 28 2b 0 c001a905c14746cc bca526cd6fc5ebb3 7
+second 3ff0000000000000 3fd3333333333333
+near 11 28 0 0 bfe9390a3b800000 3110a6a8cf500000 28
+near 11 28 1 0 3fc251d4ecab9bc5 bc6add8ba943c4c1 109
+near 11 28 6 0 bfc4233736a6cf24 bc5498a115c83f79 109
+near 11 28 b 0 bf71db4d88b50d31 bbe83a3804ccfdcf 6918
+second 4008000000000000 4024000000000000
+near 11 28 0 0 bfe9390a3b800000 31189bfc01000000 28
+near 11 28 1 0 bfe13d8c5190e84f 3c8968a21df1875d 28
+near 11 28 43 0 3fca5b46c6e0f832 3c497d65781163e2 109
+near 11 28 85 0 c0032aa9675c0a0a 3c9ae7b66d2f3955 7
+second 3ff0000000000000 400d99999999999a
+near 11 28 0 0 bfe9390a3b800000 31189bfc01000000 28
+near 11 28 1 0 bfe20eddc1d9d794 bc7547bf80adfbf6 28
+near 11 28 4a 0 3fd788c6f4018662 bc6e361fa6719ce1 55
+near 11 28 93 0 c0036f40e39e4825 3caf152a54dfede5 7
+second 3ff0000000000000 3fa999999999999a
+near 11 28 0 0 bfe9390a3b800000 310139fcebc00000 28
+near 11 28 1 0 3fd7db6c409dd8a7 bc7047c4d45e0312 55
+near 11 28 1 0 3fd7db6c409dd8a7 bc7047c4d45e0312 55
+near 11 28 1 0 3fd7db6c409dd8a7 bc7047c4d45e0312 55
+"""::raw, Eval, 627)
+RETURN 0
+END main;
+END Main.

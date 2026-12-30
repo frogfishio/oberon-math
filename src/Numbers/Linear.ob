@@ -1,0 +1,558 @@
+(** Linear equations, least squares and the usual factorizations, on the plain
+   matrices of Numbers.Matrix. The statuses are those of Numbers.Matrix.
+
+   Solve, Inverse and LeastSquares do more than factorize. They compute an
+   approximate inverse, check that it inverts the matrix, and then correct the
+   answer with residuals of about 32 digits until it no longer changes. So Ok
+   means that the matrix was shown to have a single answer, and that the answer
+   is right to about the last place. If the check fails the status is Singular,
+   and Condition tells how close to singular the matrix is. *)
+MODULE Numbers.Linear;
+IMPORT Math, Grid := Numbers.Internal.Grid, N := Numbers, M := Numbers.Matrix, Store := Numbers.Internal.Store, Mistake := Numbers.Internal.Mistake, Lines := Numbers.Internal.Lines;
+
+CONST
+  (** The result is there, with the accuracy that the call promises. *)
+  Ok* = M.Ok;
+  (** An element of the answer passes the largest REAL. *)
+  TooLarge* = M.TooLarge;
+  (** An operand holds a NaN or an infinity. *)
+  NotFinite* = M.NotFinite;
+  (** The matrix is singular, or too close to it for a reliable answer. `Condition` says how close. Spectrum.MinimumNorm has an answer for any matrix. *)
+  Singular* = M.Singular;
+  (** Cholesky: the matrix is not symmetric to the last bit. *)
+  NotSymmetric* = M.NotSymmetric;
+  (** Cholesky: the matrix is not positive definite. *)
+  NotPositive* = M.NotPositive;
+  (** The system refuses the memory that the work would take. Nothing was changed. On macOS this cannot always be told before. *)
+  NoMemory* = M.NoMemory;
+
+  Unit = 1.1102230246251565E-16;        (* 2^-53. LIMITS.md#form-of-a-real *)
+  Fine = 8.673617379884035E-19;         (* 2^-60 *)  (* LIMITS.md#digits-of-a-dense-answer *)
+  Enough = 9.094947017729282E-13;       (* 2^-40 *)  (* LIMITS.md#digits-of-a-dense-answer *)
+  Slight = 1.0587911840678754E-22;      (* 2^-73, a millionth of the last digit *)  (* LIMITS.md#digits-of-a-dense-answer *)
+  Last = 1.9721522630525295E-31;        (* 2^-102, below the 2^-100 of docs/LINEAR.md. LIMITS.md#parts-too-small-to-count *)
+  Vast = 8.452712498170644E+270;        (* 2^900. LIMITS.md#staying-inside-the-reals *)
+  MaxSteps = 100;                       (* each step at least halves the error. LIMITS.md#steps-of-a-correction *)
+  Infinity = N.Infinity;
+
+TYPE
+  (** A matrix that is ready to solve for many right-hand sides: `Prepare` makes it, and `SolveWith` uses it. A plain value of about twice the size
+      of the matrix. *)
+  Solver* = RECORD
+    square: BOOLEAN;
+    a: M.Matrix;                        (* the matrix, scaled by powers of two *)
+    inverse: M.Matrix;                  (* approximate, of a *)
+    rowShift, columnShift: M.Matrix;    (* the powers *)
+    lost: BOOLEAN                       (* the scaling lost digits *)
+  END;
+
+(* ---- Householder reflections, also for Numbers.Spectrum. The lines of g and v
+   are columns. ---- *)
+
+(** a = q * r for m rows and n columns. With s the smaller of m and n, q is m by s with orthonormal columns and r is s by n, zero below its
+    diagonal, which holds no negative number. Each element of q * r is within 4 * m * 2^-53 of its column of a.
+
+    TooLarge if an element of r passes the largest REAL. On failure q and r stay as they were. *)
+PROCEDURE QR*(a: M.Matrix; VAR q, r: M.Matrix): INTEGER;
+VAR g, v, tau, h, shift: Grid.Grid; k, j, n, m, s, status: INTEGER; most: REAL; big: M.Matrix;
+BEGIN
+  m := M.Rows(a); n := M.Columns(a); s := Math.Min(m, n);
+  status := Store.Check(a, 8);
+  IF status # Ok THEN (* that is the answer *)
+  ELSE
+    Store.Load(a, TRUE, g); DEFER Grid.Close(g);
+    Grid.Open(v, s, m); DEFER Grid.Close(v); Grid.Open(tau, 1, s); DEFER Grid.Close(tau);
+    Grid.Open(h, s, m); DEFER Grid.Close(h); Grid.Open(shift, 1, n); DEFER Grid.Close(shift);
+    FOR j := 0 TO n - 1 DO                              (* columns near 1, exactly undone below *)
+      most := Grid.Largest(g, j, 0);
+      IF most > 0.0 THEN k := Lines.Exponent(most); Grid.Put(shift, 0, j, FLT(k)); Lines.ScaleLine(g, j, -k) END
+    END;
+    Lines.Reflect(g, v, tau); Lines.Gather(v, tau, h);
+    FOR k := 0 TO s - 1 DO
+      IF Grid.Get(g, k, k) < 0.0 THEN
+        Grid.Scale(h, k, -1.0, 0);
+        FOR j := k TO n - 1 DO Grid.Put(g, j, k, -Grid.Get(g, j, k)) END
+      END
+    END;
+    FOR j := 0 TO n - 1 DO Lines.ScaleLine(g, j, FLOOR(Grid.Get(shift, 0, j))) END;
+    Store.Save(g, TRUE, big);
+    IF M.IsFinite(big) THEN Store.Save(h, TRUE, q); M.TakeRows(big, 0, s, r) ELSE status := TooLarge END
+  END
+RETURN status
+END QR;
+
+(* ---- The approximate inverse, and the check of it ---- *)
+
+(* Scale the lines of g, which are rows, by powers of two until the largest
+   element of each column, and with both also of each row, is from 1 to 2 or the
+   line is zero. Cell i of rows and cell j of columns get the powers. Both are
+   worked out before an element changes, and each element is scaled once: in two
+   steps it could leave the range of the full numbers in the first, lose digits,
+   and come back in the second as if it were whole. TRUE if that cannot be
+   helped, because the scaled element itself is below 2^-1022. *)
+PROCEDURE Even(VAR g: Grid.Grid; both: BOOLEAN; VAR rows, columns: Grid.Grid): BOOLEAN;
+VAR i, j, n: INTEGER; x, y: REAL; lost: BOOLEAN;
+BEGIN
+  lost := FALSE;
+  FOR i := 0 TO g.lines - 1 DO
+    x := Grid.Largest(g, i, 0);
+    IF both & (x > 0.0) THEN Grid.Put(rows, 0, i, -FLT(Lines.Exponent(x))) END
+  END;
+  FOR j := 0 TO g.size - 1 DO
+    y := -1.0E+9;
+    FOR i := 0 TO g.lines - 1 DO
+      x := ABS(Grid.Get(g, i, j));
+      IF x > 0.0 THEN x := FLT(Lines.Exponent(x)) + Grid.Get(rows, 0, i); IF x > y THEN y := x END END
+    END;
+    IF y > -1.0E+9 THEN Grid.Put(columns, 0, j, -y) END  (* LIMITS.md#marks-that-no-value-reaches *)
+  END;
+  FOR i := 0 TO g.lines - 1 DO
+    FOR j := 0 TO g.size - 1 DO
+      x := Grid.Get(g, i, j); y := x; n := FLOOR(Grid.Get(rows, 0, i)) + FLOOR(Grid.Get(columns, 0, j));
+      PACK(y, n); Grid.Put(g, i, j, y); PACK(y, -n); lost := lost OR (y # x)
+    END
+  END
+RETURN lost
+END Even;
+
+(* Keep the scaled matrix and its powers in s. *)
+PROCEDURE Balance(VAR s: Solver; a: M.Matrix);
+VAR g, rows, columns: Grid.Grid;
+BEGIN
+  Grid.Open(rows, 1, M.Rows(a)); DEFER Grid.Close(rows);
+  Grid.Open(columns, 1, M.Columns(a)); DEFER Grid.Close(columns);
+  Store.Load(a, FALSE, g); DEFER Grid.Close(g);
+  s.lost := Even(g, s.square, rows, columns);
+  Store.Save(g, FALSE, s.a); Store.Save(rows, TRUE, s.rowShift); Store.Save(columns, TRUE, s.columnShift)
+END Balance;
+
+(* The largest row sum of |I - inverse * a|, at most, by ordinary arithmetic or
+   with about 32 digits. Below 1 it proves that a has independent columns. *)
+PROCEDURE Gap(a, inverse: Grid.Grid; wide: BOOLEAN): REAL;
+VAR i, j: INTEGER; hi, lo, sum, size, gap: REAL;
+BEGIN
+  gap := 0.0;
+  FOR i := 0 TO inverse.lines - 1 DO
+    sum := 0.0; size := Grid.Total(inverse, i);
+    FOR j := 0 TO a.lines - 1 DO
+      hi := -FLT(ORD(i = j)); lo := 0.0;
+      IF wide THEN Grid.WideDot(inverse, i, a, j, hi, lo); hi := hi + lo
+      ELSE hi := hi + Grid.Dot(inverse, i, a, j, 0, a.size)
+      END;
+      sum := sum + ABS(hi)
+    END;
+    (* No element of a passes 2, so this covers every rounding above. *)
+    IF ~wide THEN sum := sum + 4.0 * Unit * FLT(a.size + 2) * FLT(a.lines) * (size + 1.0) END;
+    IF (sum > gap) OR (sum # sum) THEN gap := sum END
+  END
+RETURN gap
+END Gap;
+
+(* The largest row sum of |inverse| * |transposed inverse|. Its root is at least
+   the largest stretch of the inverse. *)
+PROCEDURE Stretch(inverse: Grid.Grid): REAL;
+VAR w: Grid.Grid; i, j: INTEGER; sum, most: REAL;
+BEGIN
+  Grid.Open(w, 1, inverse.size); DEFER Grid.Close(w); most := 0.0;
+  FOR i := 0 TO inverse.lines - 1 DO
+    FOR j := 0 TO inverse.size - 1 DO Grid.Put(w, 0, j, Grid.Get(w, 0, j) + ABS(Grid.Get(inverse, i, j))) END
+  END;
+  FOR i := 0 TO inverse.lines - 1 DO
+    sum := 0.0; FOR j := 0 TO inverse.size - 1 DO sum := sum + ABS(Grid.Get(inverse, i, j)) * Grid.Get(w, 0, j) END;
+    IF sum > most THEN most := sum END
+  END
+RETURN most
+END Stretch;
+
+(* As Prepare, but s keeps the approximate inverse also when the status is
+   Singular. It is left empty if there is none at all. *)
+PROCEDURE Ready(a: M.Matrix; VAR s: Solver): INTEGER;
+VAR g, v, tau, x, columns: Grid.Grid; i, k, m, n, status: INTEGER; d: REAL; full: BOOLEAN;
+BEGIN
+  m := M.Rows(a); n := M.Columns(a); s.square := m = n;
+  status := Store.Check(a, 8);
+  IF status # Ok THEN (* that is the answer *)
+  ELSIF m < n THEN status := Singular
+  ELSE
+    Balance(s, a);
+    Store.Load(s.a, TRUE, g); DEFER Grid.Close(g);
+    Grid.Open(v, n, m); DEFER Grid.Close(v); Grid.Open(tau, 1, n); DEFER Grid.Close(tau);
+    Grid.Open(x, n, m); DEFER Grid.Close(x);
+    Lines.Reflect(g, v, tau); Lines.Gather(v, tau, x);
+    full := TRUE;
+    FOR i := n - 1 TO 0 BY -1 DO                        (* solve r * x = transposed q *)
+      d := Grid.Get(g, i, i);
+      IF d = 0.0 THEN full := FALSE
+      ELSIF full THEN
+        FOR k := i + 1 TO n - 1 DO Grid.AddScaled(x, i, -Grid.Get(g, k, i), x, k, 0) END;
+        FOR k := 0 TO m - 1 DO Grid.Put(x, i, k, Grid.Get(x, i, k) / d) END
+      END
+    END;
+    IF full THEN
+      Store.Save(x, FALSE, s.inverse); Store.Load(s.a, TRUE, columns); DEFER Grid.Close(columns);
+      IF ~(Gap(columns, x, FALSE) < 0.5) THEN      (* LIMITS.md#proof-of-an-inverse *)
+        IF ~(Gap(columns, x, TRUE) < 0.5) THEN status := Singular END      (* LIMITS.md#proof-of-an-inverse *)
+      END;
+      (* The corrections of a least squares answer also go through the
+         transposed inverse. They shrink while the condition is below 2^51. *)
+      IF ~s.square & ~(Math.Sqrt(Stretch(x)) * M.Norm(s.a) * Unit < 0.25) THEN status := Singular END;  (* LIMITS.md#proof-of-an-inverse *)
+      IF s.lost THEN                                    (* by 2^-1075 at most, which only such an inverse could make felt *)
+        FOR i := 0 TO n - 1 DO IF ~(Grid.Total(x, i) < Vast) THEN status := Singular END END
+      END
+    ELSE status := Singular
+    END
+  END
+RETURN status
+END Ready;
+
+(** Do the work on the matrix once, to solve for many right-hand sides with `SolveWith`. If a has more rows than columns, the answers are least
+    squares. Singular if the columns of a are not independent, or too close to it. On failure s stays as it was. *)
+PROCEDURE Prepare*(a: M.Matrix; VAR s: Solver): INTEGER;
+VAR status: INTEGER; t: Solver;
+BEGIN
+  status := Ready(a, t);
+  IF status = Ok THEN s := t END
+RETURN status
+END Prepare;
+
+(** The product of the largest column sums of magnitudes of a and of its
+   inverse, or of its pseudo-inverse if there are more rows than columns. An
+   error in the elements of a can grow by this factor in a solution. It is
+   infinite for a matrix found singular, and very large but only roughly right
+   where Solve answers Singular. It is a NaN if a has a NaN or an infinity, or if the
+   system refuses the memory. *)
+PROCEDURE Condition*(a: M.Matrix): REAL;
+VAR s: Solver; status, i, j, n, most, near: INTEGER; g: Grid.Grid; x, y: REAL; t, u: M.Matrix; found: BOOLEAN;
+BEGIN
+  status := Ready(a, s); x := M.Largest(a);
+  IF (status = NotFinite) OR (status = NoMemory) THEN x := 0.0 * Infinity
+  ELSIF M.Columns(a) = 0 THEN x := 0.0
+  ELSIF M.Columns(s.inverse) = 0 THEN x := Infinity
+  ELSE
+    near := Lines.Exponent(x); Store.Load(a, FALSE, g);         (* both factors near 1, so that only the result can overflow *)
+    FOR i := 0 TO g.lines - 1 DO Lines.ScaleLine(g, i, -near) END;
+    Store.Save(g, FALSE, t); Grid.Close(g);
+    Store.Load(s.inverse, FALSE, g); DEFER Grid.Close(g); most := 0; found := FALSE;
+    FOR i := 0 TO g.lines - 1 DO
+      FOR j := 0 TO g.size - 1 DO
+        y := ABS(Grid.Get(g, i, j));
+        IF y > 0.0 THEN
+          n := Lines.Exponent(y) + FLOOR(M.Item(s.columnShift, i)) + FLOOR(M.Item(s.rowShift, j));
+          IF ~found OR (n > most) THEN most := n; found := TRUE END
+        END
+      END
+    END;
+    FOR i := 0 TO g.lines - 1 DO
+      FOR j := 0 TO g.size - 1 DO
+        y := Grid.Get(g, i, j); PACK(y, FLOOR(M.Item(s.columnShift, i)) + FLOOR(M.Item(s.rowShift, j)) - most); Grid.Put(g, i, j, y)
+      END
+    END;
+    Store.Save(g, FALSE, u); x := M.ColumnNorm(t) * M.ColumnNorm(u); PACK(x, near + most)
+  END
+RETURN x
+END Condition;
+
+(* ---- Solving ---- *)
+
+(* One right-hand side. All grids but the first three have one line: b has the
+   right-hand side and x gets the answer. While it is improved the answer is a
+   pair x + tail of about 32 digits, so that its small elements become right
+   too. FALSE if the corrections do not die out. *)
+PROCEDURE Settle(rows, columns, inverse: Grid.Grid; tall: BOOLEAN; b: Grid.Grid; VAR x: Grid.Grid): BOOLEAN;
+VAR r, rest, e, f, g, d, tail: Grid.Grid; i, k, m, n, steps: INTEGER; hi, lo, sum, step, before, size, slight, all, most, y: REAL; more, close: BOOLEAN;
+BEGIN
+  m := rows.lines; n := rows.size;
+  Grid.Open(r, 1, m); DEFER Grid.Close(r); Grid.Open(f, 1, m); DEFER Grid.Close(f);
+  Grid.Open(g, 1, n); DEFER Grid.Close(g); Grid.Open(d, 1, n); DEFER Grid.Close(d);
+  Grid.Open(tail, 1, n); DEFER Grid.Close(tail); Grid.Open(rest, 1, m); DEFER Grid.Close(rest);
+  Grid.Open(e, 1, m); DEFER Grid.Close(e);
+  steps := 0; before := 0.0; more := TRUE; size := 0.0; step := 0.0;
+  WHILE more DO
+    FOR i := 0 TO m - 1 DO                              (* f := b - r - a * x *)
+      hi := Grid.Get(r, 0, i); lo := Grid.Get(rest, 0, i);
+      Grid.AddProduct(-1.0, Grid.Get(b, 0, i), hi, lo);
+      (* The first answer is 0 and the second has no tail yet. The tail is below the last digit of x, so
+         16 digits of its product are 32 beside that of x. *)
+      IF steps > 0 THEN Grid.WideDot(rows, i, x, 0, hi, lo); IF steps > 1 THEN lo := lo + Grid.Dot(rows, i, tail, 0, 0, n) END END;
+      Grid.Put(f, 0, i, -(hi + lo))
+    END;
+    IF tall & (steps > 0) THEN                          (* keep r at right angles to a, which it is at first: 0 *)
+      FOR i := 0 TO n - 1 DO
+        hi := 0.0; lo := 0.0; Grid.WideDot(columns, i, r, 0, hi, lo); Grid.WideDot(columns, i, rest, 0, hi, lo); Grid.Put(g, 0, i, -(hi + lo))
+      END;
+      Grid.Scale(e, 0, 0.0, 0);
+      FOR i := 0 TO n - 1 DO Grid.AddScaled(e, 0, Grid.Get(g, 0, i), inverse, i, 0) END;
+      Grid.AddScaled(f, 0, -1.0, e, 0, 0)
+    END;
+    close := TRUE;
+    FOR i := 0 TO n - 1 DO
+      sum := Grid.Dot(inverse, i, f, 0, 0, m); Grid.Put(d, 0, i, sum);
+      hi := Grid.Get(x, 0, i); lo := Grid.Get(tail, 0, i); Grid.AddProduct(1.0, sum, hi, lo);
+      Grid.Put(x, 0, i, hi); Grid.Put(tail, 0, i, lo);
+      close := close & (steps > 0) & (ABS(sum) <= Fine * ABS(hi))      (* never at once: this first sum has only 16 digits, and can be 0 where x is not *)
+    END;
+    IF tall THEN
+      FOR i := 0 TO n - 1 DO Grid.AddScaled(f, 0, -Grid.Get(d, 0, i), columns, i, 0) END;
+      Grid.AddScaled(e, 0, 1.0, f, 0, 0);
+      FOR i := 0 TO m - 1 DO
+        hi := Grid.Get(r, 0, i); lo := Grid.Get(rest, 0, i); Grid.AddProduct(1.0, Grid.Get(e, 0, i), hi, lo);
+        Grid.Put(r, 0, i, hi); Grid.Put(rest, 0, i, lo)
+      END
+    END;
+    INC(steps); step := Grid.Largest(d, 0, 0); size := Grid.Largest(x, 0, 0);
+    more := ~close & (steps < MaxSteps) & ((step <= 0.5 * before) OR (steps < 4));  (* LIMITS.md#steps-of-a-correction *)
+    before := step
+  END;
+  (* What the last of 32 digits of r can still move: 2^-104 * |inverse| *
+     |transposed inverse| * |transposed a| * |r|, for elements of a below 2. *)
+  hi := 0.0; slight := 0.0; most := 0.0;
+  IF tall THEN
+    hi := 16.0 * Unit * Unit * Stretch(inverse) * Grid.Total(r, 0);
+    (* An answer that is 0, or nearly so, has no digits to be right in. Then the last
+       step has to be as small as the promise says, beside |inverse| * |b|. And what
+       the last of 32 digits moves may be a millionth of what the last digit of the
+       largest element of b does. *)
+    FOR i := 0 TO n - 1 DO
+      sum := 0.0; all := 0.0;
+      FOR k := 0 TO m - 1 DO y := ABS(Grid.Get(inverse, i, k)); sum := sum + y * ABS(Grid.Get(b, 0, k)); all := all + y END;
+      IF sum > slight THEN slight := sum END; all := all * Grid.Largest(b, 0, 0); IF all > most THEN most := all END
+    END
+  END
+RETURN ((step <= Unit * size) OR (step <= FLT(m) * Last * slight)) & ((hi <= Enough * size) OR (hi <= Slight * most))
+END Settle;
+
+(** Solve for each column of b with the matrix that s was prepared for: the solution if it is square, else the least squares answer. The
+    accuracy and the statuses are those of `Solve` and `LeastSquares`. On
+    failure x stays as it was. *)
+PROCEDURE SolveWith*(s: Solver; b: M.Matrix; VAR x: M.Matrix): INTEGER;
+VAR rows, columns, inverse, sides, answers, side, answer: Grid.Grid; i, k, n, shift, status: INTEGER; most: BOOLEAN; e: REAL; t: M.Matrix;
+BEGIN
+  IF M.Rows(b) # M.Rows(s.a) THEN Mistake.Mismatch("Linear.SolveWith", s.a, b) END;
+  n := M.Columns(s.a);
+  status := Store.Check(b, 8);
+  IF status # Ok THEN (* that is the answer *)
+  ELSE
+    Store.Load(s.a, FALSE, rows); DEFER Grid.Close(rows); Store.Load(s.a, TRUE, columns); DEFER Grid.Close(columns);
+    Store.Load(s.inverse, FALSE, inverse); DEFER Grid.Close(inverse); Store.Load(b, TRUE, sides); DEFER Grid.Close(sides);
+    Grid.Open(answers, sides.lines, n); DEFER Grid.Close(answers);
+    Grid.Open(side, 1, sides.size); DEFER Grid.Close(side); Grid.Open(answer, 1, n); DEFER Grid.Close(answer);
+    k := 0;
+    WHILE (k < sides.lines) & (status = Ok) DO
+      most := FALSE; shift := 0;                        (* bring the side near 1 *)
+      FOR i := 0 TO sides.size - 1 DO
+        e := ABS(Grid.Get(sides, k, i));
+        IF e > 0.0 THEN
+          e := FLT(Lines.Exponent(e)) + M.Item(s.rowShift, i);
+          IF ~most OR (FLOOR(e) > shift) THEN shift := FLOOR(e); most := TRUE END
+        END
+      END;
+      FOR i := 0 TO sides.size - 1 DO
+        e := Grid.Get(sides, k, i); PACK(e, FLOOR(M.Item(s.rowShift, i)) - shift); Grid.Put(side, 0, i, e)
+      END;
+      FOR i := 0 TO n - 1 DO Grid.Put(answer, 0, i, 0.0) END;
+      IF ~Settle(rows, columns, inverse, ~s.square, side, answer) THEN status := Singular
+      ELSE
+        FOR i := 0 TO n - 1 DO
+          e := Grid.Get(answer, 0, i); PACK(e, FLOOR(M.Item(s.columnShift, i)) + shift);
+          IF ~Math.IsFinite(e) THEN status := TooLarge END;
+          Grid.Put(answers, k, i, e)
+        END
+      END;
+      INC(k)
+    END;
+    IF status = Ok THEN Store.Save(answers, TRUE, t); x := t END
+  END
+RETURN status
+END SolveWith;
+
+(** Find x with a * x = b, for a square matrix a. Each column of b gives the same column of x. If a is badly conditioned the answer is still
+    that of the given numbers, to about the last digit of each element: docs/LINEAR.md has the exact bound.
+
+    Singular if a is singular or too close to it, also if this b has answers. TooLarge if an element of x passes the largest REAL. On failure x
+    stays as it was. A matrix that is not square, or another number of rows in b, stops the program. *)
+PROCEDURE Solve*(a, b: M.Matrix; VAR x: M.Matrix): INTEGER;
+VAR s: Solver; status: INTEGER;
+BEGIN
+  Mistake.NeedSquare("Linear.Solve", a); IF M.Rows(a) # M.Rows(b) THEN Mistake.Mismatch("Linear.Solve", a, b) END;
+  status := Ready(a, s); IF status = Ok THEN status := SolveWith(s, b, x) END
+RETURN status
+END Solve;
+
+(** Find the x that makes the sum of the squares of a * x - b least, for each column of b. a has at least as many rows as columns, and its
+    columns must be independent. Else the status is Singular, and Spectrum.MinimumNorm has an answer.
+
+    What a * x leaves of b adds an error of about Condition(a)^2 * 2^-104 times its size, relative to a * x. Where that could reach the 12th
+    digit the status is Singular too, unless the answer is 0 or next to nothing beside b, as when b is at right angles to a. An exact 0 can
+    come back as something tiny, such as 1E-60. On failure x stays as it was. *)
+PROCEDURE LeastSquares*(a, b: M.Matrix; VAR x: M.Matrix): INTEGER;
+VAR s: Solver; status: INTEGER;
+BEGIN
+  IF M.Rows(a) # M.Rows(b) THEN Mistake.Mismatch("Linear.LeastSquares", a, b) END;
+  status := Ready(a, s); IF status = Ok THEN status := SolveWith(s, b, x) END
+RETURN status
+END LeastSquares;
+
+(** The inverse of a square matrix, each element as accurate as in `Solve`. To solve equations, call `Solve`, which is faster. Singular if there is
+    none or a is too close to a matrix without one. On failure x stays as it was. *)
+PROCEDURE Inverse*(a: M.Matrix; VAR x: M.Matrix): INTEGER;
+VAR one: M.Matrix; status: INTEGER;
+BEGIN
+  Mistake.NeedSquare("Linear.Inverse", a); status := Store.Check(a, 8);          (* before the unit matrix is made *)
+  IF status = Ok THEN M.Identity(M.Rows(a), one); status := Solve(a, one, x) END
+RETURN status
+END Inverse;
+
+(* ---- LU and Cholesky ---- *)
+
+(* Multiply column j of the rows g by 2^(sign * cell j of power). *)
+PROCEDURE Lift(VAR g: Grid.Grid; power: Grid.Grid; sign: INTEGER);
+VAR i, j: INTEGER; x: REAL;
+BEGIN
+  FOR i := 0 TO g.lines - 1 DO
+    FOR j := 0 TO g.size - 1 DO
+      x := Grid.Get(g, i, j); IF Math.IsFinite(x) THEN PACK(x, sign * FLOOR(Grid.Get(power, 0, j))); Grid.Put(g, i, j, x) END
+    END
+  END
+END Lift;
+
+(** p * a = l * u by elimination with partial pivoting, for m rows and n columns. With s the smaller of m and n, l is m by s with ones on its
+    diagonal, zeros above it and no element larger than 1. u is s by n and zero below its diagonal. p is a permutation matrix. A singular matrix
+    has these factors too.
+
+    TooLarge if an element of u passes the largest REAL. On failure l, u and p stay as they were. *)
+PROCEDURE LU*(a: M.Matrix; VAR l, u, p: M.Matrix): INTEGER;
+VAR g, h, q, power: Grid.Grid; i, j, k, m, n, s, best, status: INTEGER; f, x: REAL; t, v: M.Matrix;
+BEGIN
+  m := M.Rows(a); n := M.Columns(a); s := Math.Min(m, n); status := Store.Check(a, 8);
+  IF status = Ok THEN IF ~Grid.Room(4 * m * m) THEN status := NoMemory END END;
+  IF status # Ok THEN (* that is the answer *)
+  ELSE
+    Store.Load(a, FALSE, g); DEFER Grid.Close(g); Grid.Open(power, 1, n); DEFER Grid.Close(power);
+    Grid.Open(h, m, s); DEFER Grid.Close(h);
+    M.Identity(m, t); Store.Load(t, FALSE, q); DEFER Grid.Close(q);
+    (* A power of two for each column changes neither the pivots nor l. Small
+       columns come near 1, which loses nothing. Large ones are only brought below
+       2^960, to keep the sums finite: small numbers beside them stay whole. *)
+    FOR j := 0 TO n - 1 DO
+      x := 0.0; FOR i := 0 TO m - 1 DO f := ABS(Grid.Get(g, i, j)); IF f > x THEN x := f END END;
+      IF x > 0.0 THEN Grid.Put(power, 0, j, FLT(Lines.Gentle(x, 960))) END  (* LIMITS.md#staying-inside-the-reals *)
+    END;
+    Lift(g, power, -1);
+    FOR k := 0 TO s - 1 DO
+      best := k;
+      FOR i := k + 1 TO m - 1 DO IF ABS(Grid.Get(g, i, k)) > ABS(Grid.Get(g, best, k)) THEN best := i END END;
+      Grid.Swap(g, k, best); Grid.Swap(h, k, best); Grid.Swap(q, k, best); Grid.Put(h, k, k, 1.0);
+      IF Grid.Get(g, k, k) # 0.0 THEN
+        FOR i := k + 1 TO m - 1 DO
+          f := Grid.Get(g, i, k) / Grid.Get(g, k, k);
+          Grid.Put(h, i, k, f); Grid.AddScaled(g, i, -f, g, k, k); Grid.Put(g, i, k, 0.0)
+        END
+      END
+    END;
+    Lift(g, power, 1);
+    Store.Save(g, FALSE, v);
+    IF M.IsFinite(v) THEN M.TakeRows(v, 0, s, u); Store.Save(h, FALSE, l); Store.Save(q, FALSE, p) ELSE status := TooLarge END
+  END
+RETURN status
+END LU;
+
+(** a = l * the transpose of l, with l zero above its diagonal. NotSymmetric if a is not symmetric to the last bit, NotPositive if it is not
+    positive definite. On failure l stays as it was. A matrix that is not square stops the program. *)
+PROCEDURE Cholesky*(a: M.Matrix; VAR l: M.Matrix): INTEGER;
+VAR g, shift: Grid.Grid; i, j, n, status: INTEGER; x: REAL;
+BEGIN
+  Mistake.NeedSquare("Linear.Cholesky", a); n := M.Rows(a);
+  status := Store.Check(a, 8);
+  IF status # Ok THEN (* that is the answer *)
+  ELSIF ~M.IsSymmetric(a) THEN status := NotSymmetric
+  ELSE
+    Store.Load(a, FALSE, g); DEFER Grid.Close(g); Grid.Open(shift, 1, n); DEFER Grid.Close(shift);
+    FOR i := 0 TO n - 1 DO                              (* bring a diagonal below 1 between 1 and 4, which loses nothing *)
+      x := Grid.Get(g, i, i);
+      IF x > 0.0 THEN Grid.Put(shift, 0, i, FLT(Math.Min(Lines.Exponent(x) DIV 2, 0))) ELSE status := NotPositive END
+    END;
+    i := 0;
+    WHILE (i < n) & (status = Ok) DO
+      FOR j := 0 TO i DO
+        x := Grid.Get(g, i, j); PACK(x, -FLOOR(Grid.Get(shift, 0, i)) - FLOOR(Grid.Get(shift, 0, j)));
+        x := x - Grid.Dot(g, i, g, j, 0, j);
+        IF j < i THEN Grid.Put(g, i, j, x / Grid.Get(g, j, j))
+        ELSIF x > 0.0 THEN Grid.Put(g, i, i, Math.Sqrt(x))
+        ELSE status := NotPositive
+        END
+      END;
+      FOR j := i + 1 TO n - 1 DO Grid.Put(g, i, j, 0.0) END;
+      INC(i)
+    END;
+    IF status = Ok THEN
+      FOR i := 0 TO n - 1 DO Lines.ScaleLine(g, i, FLOOR(Grid.Get(shift, 0, i))) END;
+      Store.Save(g, FALSE, l)
+    END
+  END
+RETURN status
+END Cholesky;
+
+(* ---- Determinant ---- *)
+
+(* Row i of the pair (g, low) := itself - what clears column k * row k. *)
+PROCEDURE Eliminate(VAR g, low: Grid.Grid; i, k: INTEGER);
+VAR x, y, p, q, f, e, hi, lo: REAL;
+BEGIN
+  x := Grid.Get(g, i, k); y := Grid.Get(low, i, k); p := Grid.Get(g, k, k); q := Grid.Get(low, k, k);
+  f := x / p; hi := x; lo := y - f * q; Grid.AddProduct(-f, p, hi, lo); e := (hi + lo) / p;
+  Grid.WideAdd(g, low, i, -f, -e, g, low, k, k)
+END Eliminate;
+
+(** The determinant as fraction * 2^exponent, for one that a REAL cannot hold. The fraction is the result: 0, or from 1 to 2 without its
+    sign. It is found by elimination with about 32 digits. For a matrix of whole numbers it is exact while the product of the sums of its
+    rows is below about 2^80. It is a NaN if an element is not finite. A matrix that is not square stops the program. *)
+PROCEDURE DeterminantParts*(a: M.Matrix; VAR exponent: INTEGER): REAL;
+VAR g, low, rows, columns: Grid.Grid; i, k, n, best, e, size, power: INTEGER; hi, lo, f, x, tail, top: REAL; whole: BOOLEAN;
+BEGIN
+  Mistake.NeedSquare("Linear.Determinant", a); n := M.Rows(a); hi := M.Largest(a); lo := 0.0; power := 0;
+  IF ~Math.IsFinite(hi) THEN hi := hi - hi
+  ELSE
+    Store.Load(a, FALSE, g); DEFER Grid.Close(g); Grid.Open(low, n, n); DEFER Grid.Close(low);
+    Grid.Open(rows, 1, n); DEFER Grid.Close(rows); Grid.Open(columns, 1, n); DEFER Grid.Close(columns);
+    whole := TRUE; hi := 1.0; size := 0; top := 1.0;    (* 2^size passes the product of the row sums, scaled *)
+    FOR i := 0 TO n - 1 DO
+      FOR k := 0 TO n - 1 DO x := Grid.Get(g, i, k); whole := whole & (ABS(x) < 1.0E+18) & (x = FLT(FLOOR(x))) END  (* LIMITS.md#whole-determinants *)
+    END;
+    IF Even(g, TRUE, rows, columns) THEN whole := FALSE END;
+    FOR i := 0 TO n - 1 DO
+      e := FLOOR(Grid.Get(rows, 0, i)) + FLOOR(Grid.Get(columns, 0, i)); DEC(power, e); DEC(size, e);
+      x := Grid.Total(g, i); IF x > 0.0 THEN INC(size, Lines.Exponent(x) + 1) END
+    END;
+    FOR k := 0 TO n - 1 DO
+      best := k;
+      FOR i := k + 1 TO n - 1 DO IF ABS(Grid.Get(g, i, k)) > ABS(Grid.Get(g, best, k)) THEN best := i END END;
+      IF best # k THEN Grid.Swap(g, k, best); Grid.Swap(low, k, best); hi := -hi; lo := -lo END;
+      x := Grid.Largest(g, k, k); IF x > top THEN top := x END;
+      x := Grid.Get(g, k, k); tail := Grid.Get(low, k, k);
+      f := hi; lo := f * tail + lo * x; hi := 0.0; Grid.AddProduct(f, x, hi, lo);
+      IF hi # 0.0 THEN
+        e := Lines.Exponent(ABS(hi)); PACK(hi, -e); PACK(lo, -e); INC(power, e);
+        FOR i := k + 1 TO n - 1 DO Eliminate(g, low, i, k) END
+      END
+    END;
+    whole := whole & (n > 0);
+    IF whole THEN whole := size + 4 * (Lines.Exponent(FLT(n)) + 1) + Lines.Exponent(top) + 7 < 104 END;  (* LIMITS.md#whole-determinants *)
+    IF whole & (hi # 0.0) & (power < 52) THEN  (* LIMITS.md#form-of-a-real *)
+      PACK(hi, power); PACK(lo, power); hi := FLT(FLOOR(hi + (lo + 0.5))); power := 0
+    END;
+    IF hi # 0.0 THEN e := Lines.Exponent(ABS(hi)); PACK(hi, -e); INC(power, e) ELSE power := 0 END
+  END;
+  exponent := power
+RETURN hi
+END DeterminantParts;
+
+(** The determinant, correct to about the last digit unless the matrix is close to singular. It is 0 or infinite only if it does not fit a REAL,
+    or 0 if it is, and a NaN if an element is not finite. Whole numbers give the exact one, as in `DeterminantParts`. To see whether a matrix is singular, `Condition` is the better
+    question. *)
+PROCEDURE Determinant*(a: M.Matrix): REAL;
+VAR x: REAL; n: INTEGER;
+BEGIN x := DeterminantParts(a, n); IF Math.IsFinite(x) THEN PACK(x, n) END
+RETURN x
+END Determinant;
+
+END Numbers.Linear.

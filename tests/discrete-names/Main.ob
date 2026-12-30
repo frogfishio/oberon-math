@@ -1,0 +1,98 @@
+(* Names of variables in large formulas: a hundred thousand of them, copies that
+   go apart, names in several scripts, names with the same hash on purpose, and
+   the time for each name, which must not grow with their number. *)
+MODULE Main;
+IMPORT F := Numbers.Formula, Text, Time;
+
+CONST Many = 100000;
+
+VAR clock: Time.Clock;
+
+PROCEDURE Edge(i: INTEGER): STRING;
+RETURN "edge " + Text.FromInt(i)
+END Edge;
+
+(* The names 1 to count are there with these variables, and as many others are not. *)
+PROCEDURE Holds(f: F.Formula; count: INTEGER);
+VAR i: INTEGER;
+BEGIN
+  FOR i := 1 TO count DO ASSERT(F.Lookup(f, Edge(i)) = i); ASSERT(F.Name(f, i) = Edge(i)) END;
+  FOR i := count + 1 TO 2 * count DO ASSERT(F.Lookup(f, Edge(i)) = 0) END; ASSERT(F.Name(f, count + 1) = "")
+END Holds;
+
+(* Every size where a table is written, and those next to it. *)
+PROCEDURE Sizes;
+VAR f: F.Formula; i, k: INTEGER;
+BEGIN
+  FOR i := 1 TO 1300 DO
+    ASSERT(F.Variable(f, Edge(i)) = i); k := i MOD 64;
+    IF (k <= 1) OR (k = 63) THEN Holds(f, i) END
+  END
+END Sizes;
+
+PROCEDURE Large;
+VAR f, copy, other: F.Formula; i: INTEGER;
+BEGIN
+  FOR i := 1 TO Many DO ASSERT(F.Variable(f, Edge(i)) = i); IF i = 40000 THEN copy := f END; IF i = 10 THEN other := f END END;
+  Holds(f, Many); Holds(copy, 40000); Holds(other, 10); ASSERT(F.Variables(f) = Many);
+  FOR i := 1 TO Many DO ASSERT(F.Variable(f, Edge(i)) = i) END; ASSERT(F.Variables(f) = Many);             (* none is made twice *)
+  FOR i := 1 TO 1000 DO ASSERT(F.Variable(copy, "copy " + Text.FromInt(i)) = 40000 + i); ASSERT(F.Variable(other, "other " + Text.FromInt(i)) = 10 + i) END;       (* now they go apart *)
+  Holds(f, Many); ASSERT(F.Lookup(f, "copy 1") = 0);
+  FOR i := 1 TO 1000 DO
+    ASSERT(F.Lookup(copy, "copy " + Text.FromInt(i)) = 40000 + i); ASSERT(F.Lookup(copy, "other " + Text.FromInt(i)) = 0); ASSERT(F.Lookup(copy, Edge(40000 + i)) = 0);
+    ASSERT(F.Lookup(other, "other " + Text.FromInt(i)) = 10 + i); ASSERT(F.Lookup(other, Edge(10 + i)) = 0)
+  END;
+  f := other; ASSERT(F.Lookup(f, Edge(11)) = 0); ASSERT(F.Lookup(f, Edge(10)) = 10); ASSERT(F.Variables(f) = 1010)
+END Large;
+
+PROCEDURE Scripts;
+VAR f: F.Formula; i, k, next: INTEGER; name: ARRAY 7 OF STRING; long: STRING;
+BEGIN
+  name[0] := ""; name[1] := "gr\u{fc}n"; name[2] := "\u{39c}\u{3b5}\u{3b3}\u{3ac}\u{3bb}\u{3bf}"; name[3] := "\u{65e5}\u{672c}"; name[4] := "\u{1f600}"; name[5] := "\u{627}\u{628}"; name[6] := " a b ";
+  FOR i := 0 TO 6 DO ASSERT(F.Variable(f, name[i]) = i + 1) END; next := 7;
+  FOR k := 1 TO 300 DO FOR i := 1 TO 6 DO INC(next); ASSERT(F.Variable(f, name[i] + Text.FromInt(k)) = next) END END;
+  next := 7; FOR k := 1 TO 300 DO FOR i := 1 TO 6 DO INC(next); ASSERT(F.Lookup(f, name[i] + Text.FromInt(k)) = next); ASSERT(F.Name(f, next) = name[i] + Text.FromInt(k)) END END;
+  FOR i := 0 TO 6 DO ASSERT(F.Lookup(f, name[i]) = i + 1); ASSERT(F.Name(f, i + 1) = name[i]) END; ASSERT(F.Lookup(f, "gru\u{308}n") = 0);          (* looks the same, but is other text *)
+  FOR i := 1 TO 3 DO ASSERT(Text.Repeat("\u{65e5}", 170 * i, long)); ASSERT(F.Variable(f, long) = next + i); ASSERT(F.Name(f, next + i) = long) END              (* longer than what is copied at once *)
+END Scripts;
+
+PROCEDURE Hash(name: STRING): INTEGER;                 (* as in Numbers.Formula *)
+VAR raw: BYTES; i, hash: INTEGER;
+BEGIN raw := Text.Encode(name); hash := 7; FOR i := 0 TO LEN(raw) - 1 DO hash := (hash * 257 + raw[i]) MOD 1000000007 END
+RETURN hash
+END Hash;
+
+(* Two pieces that do the same to the hash, so all 2048 names made of 11 of them have the same one. *)
+PROCEDURE Equal;
+VAR f: F.Formula; i: INTEGER;
+
+  PROCEDURE Made(i: INTEGER): STRING;
+  VAR name: STRING; k: INTEGER;
+  BEGIN name := ""; FOR k := 0 TO 10 DO IF ODD(ASR(i, k)) THEN name := name + "rrmtu>" ELSE name := name + "aaaaaa" END END
+  RETURN name
+  END Made;
+
+BEGIN
+  ASSERT(Hash(Made(0)) = Hash(Made(2047))); ASSERT(Hash(Made(5)) = Hash(Made(1234)));
+  FOR i := 0 TO 1023 DO ASSERT(F.Variable(f, Made(i)) = i + 1) END;
+  FOR i := 0 TO 1023 DO ASSERT(F.Lookup(f, Made(i)) = i + 1); ASSERT(F.Name(f, i + 1) = Made(i)) END;
+  FOR i := 1024 TO 1100 DO ASSERT(F.Lookup(f, Made(i)) = 0) END
+END Equal;
+
+(* Nanoseconds for one Find among count names, the best of some rounds. *)
+PROCEDURE Pace(count: INTEGER): INTEGER;
+VAR f: F.Formula; i, k, round, best, time: INTEGER; start: Time.Instant; passed: Time.Duration;
+BEGIN
+  FOR i := 1 TO count DO ASSERT(F.Variable(f, Edge(i)) = i) END; best := 1000000000000; k := 0;
+  FOR round := 1 TO 40 DO
+    Time.Now(clock, start); FOR i := 1 TO 1000 DO k := (k + 7919) MOD count; ASSERT(F.Lookup(f, Edge(k + 1)) = k + 1) END;
+    ASSERT(Time.Since(clock, start, passed)); time := Time.InNanoseconds(passed) DIV 1000; IF time < best THEN best := time END
+  END
+RETURN best
+END Pace;
+
+PROCEDURE main(): INTEGER;
+BEGIN Time.System(clock); ASSERT(Pace(Many) < 5 * Pace(1000)); Sizes; Scripts; Equal; Large
+RETURN 0
+END main;
+END Main.

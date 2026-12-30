@@ -1,0 +1,11 @@
+[package]
+name = "@oberon/math-measure"
+version = "1.0.0"
+dialect = "oberon/07z"
+encoding = "source/utf8"
+files = ["src/**"]
+
+[dependencies]
+"@oberon/math" = "^1.0.0"
+"@oberon/math-reference" = "^1.0.0"
+"@oberon/stdlib" = "^1.0.0"

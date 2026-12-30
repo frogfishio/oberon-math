@@ -1,0 +1,139 @@
+MODULE Numbers.Internal.Order;
+(* Private to this package; it may change in any version.
+
+   What Statistics does for arrays and Samples for vectors, in one place,
+   so that the two never differ. Nothing is allocated. *)
+IMPORT Math, N := Numbers, W := Numbers.Internal.Wide, Sums := Numbers.Internal.ExactSum;
+
+CONST Ends = 0; Halve = 1; Next = 2;
+
+TYPE
+  (* A search for the values of rank k and k + 1 in ascending order, from 0. It reads all values
+     again and again, at most 66 times, and so needs no sorted copy:
+
+       Begin(s, k); REPEAT See(s, values, count) ... for all of them UNTIL ~Again(s)
+
+     After that they are low and high. The last value counts as its own successor. *)
+  Search* = RECORD
+    low*, high*: REAL;
+    step, rank, upTo: INTEGER;
+    a, b, x: REAL;             (* the value of rank k is in a .. b, and x lies between *)
+    empty: BOOLEAN
+  END;
+
+(* Whether a comes before b in ascending order, with -0 before 0. *)
+PROCEDURE Before*(a, b: REAL): BOOLEAN;
+BEGIN RETURN (a < b) OR (a = b) & (a = 0.0) & N.IsNegative(a) & ~N.IsNegative(b) END Before;
+
+PROCEDURE Begin*(VAR s: Search; rank: INTEGER);
+BEGIN s.step := Ends; s.rank := rank; s.upTo := 0; s.empty := TRUE END Begin;
+
+(* The next count values, for the pass that is under way. *)
+PROCEDURE See*(VAR s: Search; values: ARRAY OF REAL; count: INTEGER);
+VAR a, b, x: REAL; i, upTo: INTEGER;
+BEGIN
+  upTo := s.upTo; i := 0;
+  IF s.step = Ends THEN
+    IF s.empty & (count > 0) THEN s.a := values[0]; s.b := values[0]; s.empty := FALSE; i := 1 END;
+    a := s.a; b := s.b;
+    WHILE i < count DO IF values[i] < a THEN a := values[i] END; IF values[i] > b THEN b := values[i] END; INC(i) END;
+    s.a := a; s.b := b
+  ELSIF s.step = Halve THEN
+    x := s.x; WHILE i < count DO IF values[i] <= x THEN INC(upTo) END; INC(i) END
+  ELSE
+    a := s.low; b := s.high;
+    WHILE i < count DO IF values[i] <= a THEN INC(upTo) ELSIF values[i] < b THEN b := values[i] END; INC(i) END;
+    s.high := b
+  END;
+  s.upTo := upTo
+END See;
+
+(* End a pass. FALSE if it was the last one. *)
+PROCEDURE Again*(VAR s: Search): BOOLEAN;
+VAR more: BOOLEAN;
+BEGIN
+  more := s.step # Next;
+  IF s.step = Ends THEN s.high := s.b
+  ELSIF s.step = Halve THEN IF s.upTo > s.rank THEN s.b := s.x ELSE s.a := N.NextUp(s.x) END
+  ELSIF s.upTo > s.rank + 1 THEN s.high := s.low
+  END;
+  s.upTo := 0;
+  IF ~more THEN ELSIF s.a < s.b THEN s.x := N.Between(s.a, s.b); s.step := Halve ELSE s.low := s.b; s.step := Next END
+RETURN more
+END Again;
+
+(* a + part * (b - a), rounded once. *)
+PROCEDURE Blend*(a, b: REAL; part: W.Real): REAL;
+VAR d: W.Real; down: INTEGER; x: REAL;
+BEGIN
+  IF part.hi = 0.0 THEN x := a
+  ELSIF (part.hi = 1.0) & (part.lo = 0.0) THEN x := b
+  ELSE
+    (* Away from both ends of the range, where digits are lost. *)
+    down := 0;
+    IF (ABS(a) > 1.0E+290) OR (ABS(b) > 1.0E+290) THEN down := 60  (* LIMITS.md#staying-inside-the-reals *)
+    ELSIF (ABS(a) < 1.0E-200) & (ABS(b) < 1.0E-200) THEN down := -300  (* LIMITS.md#staying-inside-the-reals *)
+    END;
+    PACK(a, -down); PACK(b, -down);
+    W.Sum(b, -a, d); W.Multiply(d, part, d); W.AddReal(d, a, d); x := W.Round(d, down)
+  END
+RETURN x
+END Blend;
+
+(* The place of quantile p: the rank below it, and the part of the way to the next. *)
+PROCEDURE Locate*(count: INTEGER; p: REAL; VAR k: INTEGER; VAR part: W.Real);
+BEGIN
+  W.Product(FLT(count - 1), p, part); k := FLOOR(part.hi);
+  IF (FLT(k) = part.hi) & (part.lo < 0.0) THEN DEC(k) END;
+  W.AddReal(part, -FLT(k), part)
+END Locate;
+
+(* Whether products with a whole number up to 2^53, and their rounding errors, stay inside the REALs. *)
+PROCEDURE Plain(x: REAL): BOOLEAN;
+BEGIN RETURN (x = 0.0) OR (ABS(x) > 1.0E-270) & (ABS(x) < 1.0E+280) END Plain;  (* LIMITS.md#staying-inside-the-reals *)
+
+(* Whether x is at or above low + i (high - low) / n, without rounding: the sign of
+   n x - (n - i) low - i high. Each product is a pair of REALs without error, and the six are added
+   as Shewchuk does (1997, Grow-Expansion): part always holds the exact sum, its last element that is
+   not 0 is larger than all before it together. An accumulator of Sums does the same for all REALs, but
+   it is far more work. *)
+PROCEDURE Reaches(x, low, high: REAL; i, n: INTEGER): BOOLEAN;  (* LIMITS.md#counts-of-the-method *)
+VAR s: Sums.Sum; p: ARRAY 3 OF W.Real; part: ARRAY 6 OF REAL; r: W.Real; k, j: INTEGER; q: REAL;
+BEGIN
+  IF Plain(x) & Plain(low) & Plain(high) THEN
+    W.Product(FLT(n), x, p[0]); W.Product(-FLT(n - i), low, p[1]); W.Product(-FLT(i), high, p[2]);
+    FOR k := 0 TO 5 DO
+      IF ODD(k) THEN q := p[k DIV 2].hi ELSE q := p[k DIV 2].lo END;
+      FOR j := 0 TO k - 1 DO W.Sum(q, part[j], r); part[j] := r.lo; q := r.hi END; part[k] := q
+    END;
+    k := 5; WHILE (k > 0) & (part[k] = 0.0) DO DEC(k) END; q := part[k]
+  ELSE
+    Sums.AddProduct(s, FLT(n), x); Sums.AddProduct(s, -FLT(n - i), low); Sums.AddProduct(s, -FLT(i), high); q := Sums.Value(s)
+  END
+RETURN q >= 0.0
+END Reaches;
+
+PROCEDURE IsRange*(low, high: REAL): BOOLEAN;
+BEGIN RETURN (low < high) & Math.IsFinite(low) & Math.IsFinite(high) END IsRange;
+
+(* The bin of x among n equal ones from low to high, or -1 outside. An interval holds its lower
+   edge, and the last one also high. The edges are exact fractions. *)
+PROCEDURE Bin*(x, low, high: REAL; n: INTEGER): INTEGER;
+VAR k: INTEGER; c, guess: REAL;
+BEGIN
+  k := -1;
+  IF (x >= low) & (x <= high) THEN
+    c := 1.0; IF (ABS(low) > 1.0E+300) OR (ABS(high) > 1.0E+300) THEN c := 0.25 END;  (* LIMITS.md#staying-inside-the-reals *)
+    guess := (c * x - c * low) / (c * high - c * low) * FLT(n); k := FLOOR(guess);
+    (* Four roundings, so the guess is off by less than 4.5e-16 of itself. Only a value as near to an
+       edge as twice that needs the exact comparison. *)
+    IF (guess - FLT(k) <= guess * 8.9E-16) OR (FLT(k + 1) - guess <= guess * 8.9E-16) THEN  (* LIMITS.md#rounding-of-a-few-steps *)
+      IF k > n - 1 THEN k := n - 1 END;
+      WHILE (k > 0) & ~Reaches(x, low, high, k, n) DO DEC(k) END;
+      WHILE (k < n - 1) & Reaches(x, low, high, k + 1, n) DO INC(k) END
+    END
+  END
+RETURN k
+END Bin;
+
+END Numbers.Internal.Order.

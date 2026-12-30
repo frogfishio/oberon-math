@@ -1,0 +1,48 @@
+MODULE Numbers.Internal.Tables;
+(* The constants of the method of order 5 in Numbers.Differential and of the rule with
+   21 points in Numbers.Quadrature. Not meant for clients. They stand here so that
+   tests/linear-tables can check each of them through the equations that define it,
+   also those that only an estimate of an error uses. *)
+VAR
+  (* Dormand and Prince (1980): state s is asked for after a[s, j] of slope j at the
+     part c[s] of the step, and the last row is the result. e is what the result of
+     order 5 and the one of order 4 differ in. *)
+  a*: ARRAY 7, 7 OF REAL; e*, c*: ARRAY 7 OF REAL;  (* LIMITS.md#terms-of-a-method *)
+  (* The rule of Kronrod with 21 points round that of Gauss with 10, for -1 to 1: the
+     nodes from the middle up, and the weights of each pair. gauss is 0 where that rule
+     has no node. The value at the end 1, as the polynomial through all 21 values gives
+     it, is the sum of near[i] f(node[i]) + far[i] f(-node[i]). *)
+  node*, kronrod*, gauss*, near*, far*: ARRAY 11 OF REAL;  (* LIMITS.md#terms-of-a-method *)
+
+BEGIN
+  a[1, 0] := 1.0 / 5.0; a[2, 0] := 3.0 / 40.0; a[2, 1] := 9.0 / 40.0; a[3, 0] := 44.0 / 45.0; a[3, 1] := -56.0 / 15.0;
+  a[3, 2] := 32.0 / 9.0; a[4, 0] := 19372.0 / 6561.0; a[4, 1] := -25360.0 / 2187.0; a[4, 2] := 64448.0 / 6561.0;
+  a[4, 3] := -212.0 / 729.0; a[5, 0] := 9017.0 / 3168.0; a[5, 1] := -355.0 / 33.0; a[5, 2] := 46732.0 / 5247.0;
+  a[5, 3] := 49.0 / 176.0; a[5, 4] := -5103.0 / 18656.0; a[6, 0] := 35.0 / 384.0; a[6, 1] := 0.0;
+  a[6, 2] := 500.0 / 1113.0; a[6, 3] := 125.0 / 192.0; a[6, 4] := -2187.0 / 6784.0; a[6, 5] := 11.0 / 84.0;
+  e[0] := 71.0 / 57600.0; e[1] := 0.0; e[2] := -71.0 / 16695.0; e[3] := 71.0 / 1920.0; e[4] := -17253.0 / 339200.0;
+  e[5] := 22.0 / 525.0; e[6] := -1.0 / 40.0; c[0] := 0.0; c[1] := 1.0 / 5.0; c[2] := 3.0 / 10.0; c[3] := 4.0 / 5.0;
+  c[4] := 8.0 / 9.0; c[5] := 1.0; c[6] := 1.0;
+  node[0] := 0.0; kronrod[0] := 0.1494455540029169; gauss[0] := 0.0;
+  node[1] := 0.14887433898163122; kronrod[1] := 0.14773910490133849; gauss[1] := 0.29552422471475287;
+  node[2] := 0.2943928627014602; kronrod[2] := 0.14277593857706009; gauss[2] := 0.0;
+  node[3] := 0.4333953941292472; kronrod[3] := 0.13470921731147334; gauss[3] := 0.26926671930999635;
+  node[4] := 0.5627571346686047; kronrod[4] := 0.12349197626206584; gauss[4] := 0.0;
+  node[5] := 0.6794095682990244; kronrod[5] := 0.10938715880229764; gauss[5] := 0.21908636251598204;
+  node[6] := 0.7808177265864169; kronrod[6] := 0.0931254545836976; gauss[6] := 0.0;
+  node[7] := 0.8650633666889845; kronrod[7] := 0.07503967481091996; gauss[7] := 0.1494513491505806;
+  node[8] := 0.9301574913557082; kronrod[8] := 0.054755896574351995; gauss[8] := 0.0;
+  node[9] := 0.9739065285171717; kronrod[9] := 0.032558162307964725; gauss[9] := 0.06667134430868814;
+  node[10] := 0.9956571630258081; kronrod[10] := 0.011694638867371874; gauss[10] := 0.0;
+  near[0] := 0.08057700589485046; far[0] := 0.0;
+  near[1] := -0.0936192483448126; far[1] := -0.06935636207363793;
+  near[2] := 0.10909885309779642; far[2] := 0.05947261579936957;
+  near[3] := -0.1280430297573559; far[3] := -0.05061392739735705;
+  near[4] := 0.15228044438094668; far[4] := 0.04260645263295047;
+  near[5] := -0.18449348950793468; far[5] := -0.035218834383130594;
+  near[6] := 0.22908207321981036; far[6] := 0.028195322214622166;
+  near[7] := -0.2973304121440102; far[7] := -0.02151174352157006;
+  near[8] := 0.42270675752632075; far[8] := 0.015295591421297048;
+  near[9] := -0.704885368800862; far[9] := -0.009318022917369455;
+  near[10] := 1.4519157452043354; far[10] := 0.003159577455741209
+END Numbers.Internal.Tables.

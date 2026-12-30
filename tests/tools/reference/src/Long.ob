@@ -1,0 +1,366 @@
+MODULE Long;
+(* Numbers with as many digits as asked for, to compute the values that the tests expect.
+   A number is a sum of limbs d[i] 2^(30 (e + i)). Digits sets how many digits a result
+   keeps; what is below is cut off. Results come last and may be operands too. *)
+IMPORT SYSTEM, Math;
+
+CONST
+  Cap* = 400;                          (* limbs: some 3500 digits *)
+  Base = 1073741824;                   (* 2^30 *)
+
+TYPE
+  Number* = RECORD negative: BOOLEAN; n, e: INTEGER; d: ARRAY Cap OF INTEGER END;   (* n = 0: zero *)
+  Work = ARRAY 1024 OF INTEGER;
+
+VAR
+  limbs*: INTEGER;                     (* what a result keeps. Save it, call Digits, and call Keep with it. *)
+  w, v: Work;
+  ln2, pi: Number; ln2Limbs, piLimbs: INTEGER;
+
+(* Keep this many digits, and some more. Gives the old setting. *)
+PROCEDURE Digits*(n: INTEGER): INTEGER;
+VAR old: INTEGER;
+BEGIN old := limbs; limbs := n * 111 DIV 1000 + 3; ASSERT(limbs <= Cap) RETURN old END Digits;
+
+PROCEDURE Keep*(count: INTEGER);
+BEGIN ASSERT(count <= Cap); limbs := count END Keep;
+
+(* Keep all there is room for: sums and products of REALs are exact then. *)
+PROCEDURE Exactly*(): INTEGER;
+VAR old: INTEGER;
+BEGIN old := limbs; limbs := Cap RETURN old END Exactly;
+
+(* x := w[0 .. count - 1] 2^(30 e), cut to size. *)
+PROCEDURE Pack(count, e: INTEGER; negative: BOOLEAN; VAR x: Number);
+VAR low, i: INTEGER;
+BEGIN
+  WHILE (count > 0) & (w[count - 1] = 0) DO DEC(count) END;
+  low := Math.Max(0, count - limbs); WHILE (low < count) & (w[low] = 0) DO INC(low) END;
+  x.n := count - low; x.e := e + low; x.negative := negative;
+  FOR i := low TO count - 1 DO x.d[i - low] := w[i] END;
+  IF x.n = 0 THEN x.e := 0; x.negative := FALSE END
+END Pack;
+
+PROCEDURE FromInt*(k: INTEGER; VAR x: Number);
+VAR a: INTEGER;
+BEGIN a := ABS(k); w[0] := a MOD Base; w[1] := a DIV Base MOD Base; w[2] := a DIV Base DIV Base; Pack(3, 0, k < 0, x) END FromInt;
+
+PROCEDURE Copy*(a: Number; VAR x: Number);
+VAR i: INTEGER;
+BEGIN FOR i := 0 TO a.n - 1 DO x.d[i] := a.d[i] END; x.n := a.n; x.e := a.e; x.negative := a.negative END Copy;
+
+PROCEDURE Negate*(VAR x: Number);
+BEGIN x.negative := ~x.negative & (x.n > 0) END Negate;
+
+PROCEDURE Abs*(a: Number; VAR x: Number);
+BEGIN Copy(a, x); x.negative := FALSE END Abs;
+
+PROCEDURE Sign*(a: Number): INTEGER;
+VAR s: INTEGER;
+BEGIN s := 0; IF a.n > 0 THEN s := 1; IF a.negative THEN s := -1 END END RETURN s END Sign;
+
+(* The place of the leading limb: |a| is from 2^(30 (Top - 1)) to 2^(30 Top). *)
+PROCEDURE Top*(a: Number): INTEGER;
+VAR t: INTEGER;
+BEGIN t := a.e + a.n; IF a.n = 0 THEN t := -1000000000 END RETURN t END Top;
+
+PROCEDURE Limb(a: Number; place: INTEGER): INTEGER;
+VAR x: INTEGER;
+BEGIN x := 0; place := place - a.e; IF (place >= 0) & (place < a.n) THEN x := a.d[place] END RETURN x END Limb;
+
+PROCEDURE Sum(a, b: Number; minus: BOOLEAN; VAR r: Number);
+VAR top, low, i, x, carry: INTEGER; na, nb, negative: BOOLEAN;
+BEGIN
+  na := a.negative; nb := b.negative # minus;
+  IF b.n = 0 THEN IF a.n = 0 THEN r.n := 0; r.e := 0; r.negative := FALSE ELSE low := a.n; FOR i := 0 TO low - 1 DO w[i] := a.d[i] END; Pack(low, a.e, na, r) END
+  ELSIF a.n = 0 THEN low := b.n; FOR i := 0 TO low - 1 DO w[i] := b.d[i] END; Pack(low, b.e, nb, r)
+  ELSE
+    top := Math.Max(Top(a), Top(b)); low := Math.Max(Math.Min(a.e, b.e), top - limbs - 3); carry := 0;
+    FOR i := low TO top - 1 DO
+      x := Limb(a, i); IF na THEN x := -x END; IF nb THEN x := x - Limb(b, i) ELSE x := x + Limb(b, i) END;
+      x := x + carry; w[i - low] := x MOD Base; carry := x DIV Base
+    END;
+    negative := carry < 0; w[top - low] := carry;
+    IF negative THEN
+      carry := 0; FOR i := 0 TO top - low DO x := carry - w[i]; w[i] := x MOD Base; carry := x DIV Base END
+    END;
+    Pack(top - low + 1, low, negative, r)
+  END
+END Sum;
+
+PROCEDURE Add*(a, b: Number; VAR r: Number);
+BEGIN Sum(a, b, FALSE, r) END Add;
+
+PROCEDURE Subtract*(a, b: Number; VAR r: Number);
+BEGIN Sum(a, b, TRUE, r) END Subtract;
+
+PROCEDURE Compare*(a, b: Number): INTEGER;
+VAR i, s, r: INTEGER;
+BEGIN
+  s := Sign(a); r := 0;
+  IF s # Sign(b) THEN r := 1; IF s < Sign(b) THEN r := -1 END
+  ELSIF s # 0 THEN
+    IF Top(a) # Top(b) THEN r := s; IF Top(a) < Top(b) THEN r := -s END
+    ELSE
+      i := Top(a) - 1; WHILE (i >= Math.Min(a.e, b.e)) & (Limb(a, i) = Limb(b, i)) DO DEC(i) END;
+      IF i >= Math.Min(a.e, b.e) THEN r := s; IF Limb(a, i) < Limb(b, i) THEN r := -s END END
+    END
+  END
+RETURN r
+END Compare;
+
+PROCEDURE Multiply*(a, b: Number; VAR r: Number);
+VAR i, j, x, f, carry, na, nb: INTEGER;
+BEGIN
+  na := a.n; nb := b.n; FOR i := 0 TO na + nb DO w[i] := 0 END;
+  FOR i := 0 TO na - 1 DO
+    f := a.d[i]; carry := 0;
+    FOR j := 0 TO nb - 1 DO x := w[i + j] + f * b.d[j] + carry; w[i + j] := x MOD Base; carry := ASR(x, 30) END;
+    w[i + nb] := carry
+  END;
+  Pack(na + nb, a.e + b.e, a.negative # b.negative, r)
+END Multiply;
+
+(* a k. *)
+PROCEDURE Times*(a: Number; k: INTEGER; VAR r: Number);
+VAR i, x, carry, n: INTEGER; b: Number;
+BEGIN
+  IF ABS(k) < Base THEN
+    carry := 0; n := a.n;
+    FOR i := 0 TO n - 1 DO x := a.d[i] * ABS(k) + carry; w[i] := x MOD Base; carry := ASR(x, 30) END; w[n] := carry;
+    Pack(n + 1, a.e, a.negative # (k < 0), r)
+  ELSE FromInt(k, b); Multiply(a, b, r)
+  END
+END Times;
+
+(* a / b by long division. Exact if the quotient fits. *)
+PROCEDURE Divide*(a, b: Number; VAR r: Number);
+VAR shift, i, j, n, m, x, q, carry, borrow, e: INTEGER; u: Work;
+BEGIN
+  ASSERT(b.n > 0); n := b.n; shift := 0; x := b.d[n - 1]; WHILE x < Base DIV 2 DO x := 2 * x; INC(shift) END;
+  carry := 0; FOR i := 0 TO n - 1 DO x := LSL(b.d[i], shift) + carry; v[i] := x MOD Base; carry := ASR(x, 30) END;
+  m := Math.Max(limbs + 2 - (a.n - n), 0);            (* so many zeros below a *)
+  FOR i := 0 TO m - 1 DO u[i] := 0 END; carry := 0;
+  FOR i := 0 TO a.n - 1 DO x := LSL(a.d[i], shift) + carry; u[m + i] := x MOD Base; carry := ASR(x, 30) END;
+  m := m + a.n; u[m] := carry; e := a.e - b.e - (m - a.n);
+  FOR j := m - n TO 0 BY -1 DO
+    x := u[j + n] * Base + u[j + n - 1]; q := Math.Min(x DIV v[n - 1], Base - 1);
+    IF n > 1 THEN
+      WHILE (x - q * v[n - 1] < Base) & (q * v[n - 2] > (x - q * v[n - 1]) * Base + u[j + n - 2]) DO DEC(q) END
+    END;
+    borrow := 0;
+    FOR i := 0 TO n - 1 DO x := u[i + j] - q * v[i] + borrow; u[i + j] := x MOD Base; borrow := ASR(x, 30) END;
+    u[j + n] := u[j + n] + borrow;
+    IF u[j + n] < 0 THEN
+      DEC(q); carry := 0; FOR i := 0 TO n - 1 DO x := u[i + j] + v[i] + carry; u[i + j] := x MOD Base; carry := ASR(x, 30) END;
+      u[j + n] := u[j + n] + carry
+    END;
+    w[j] := q
+  END;
+  Pack(m - n + 1, e, a.negative # b.negative, r)
+END Divide;
+
+(* a / k. *)
+PROCEDURE Over*(a: Number; k: INTEGER; VAR r: Number);
+VAR i, m, x, rest, e, n: INTEGER; b: Number;
+BEGIN
+  ASSERT(k # 0);
+  IF ABS(k) < Base THEN
+    n := a.n; m := Math.Max(limbs + 2 - n, 0); rest := 0; e := a.e - m;
+    FOR i := n - 1 TO 0 BY -1 DO x := rest * Base + a.d[i]; w[m + i] := x DIV ABS(k); rest := x MOD ABS(k) END;
+    FOR i := m - 1 TO 0 BY -1 DO x := rest * Base; w[i] := x DIV ABS(k); rest := x MOD ABS(k) END;
+    Pack(m + n, e, a.negative # (k < 0), r)
+  ELSE FromInt(k, b); Divide(a, b, r)
+  END
+END Over;
+
+(* a 2^k. *)
+PROCEDURE Scale*(a: Number; k: INTEGER; VAR r: Number);
+BEGIN Times(a, LSL(1, k MOD 30), r); IF r.n > 0 THEN r.e := r.e + k DIV 30 END END Scale;
+
+(* ---- REALs ---- *)
+
+PROCEDURE Bits*(x: REAL): INTEGER;
+BEGIN RETURN SYSTEM.VAL(INTEGER, SYSTEM.VAL(UINT64, x)) END Bits;
+
+PROCEDURE OfBits*(k: INTEGER): REAL;
+BEGIN RETURN SYSTEM.VAL(REAL, SYSTEM.VAL(UINT64, k)) END OfBits;
+
+PROCEDURE Infinity*(): REAL;
+BEGIN RETURN OfBits(9218868437227405312) END Infinity;
+
+PROCEDURE NaN*(): REAL;
+BEGIN RETURN OfBits(9221120237041090560) END NaN;
+
+PROCEDURE PowerOf2(k: INTEGER): REAL;
+BEGIN RETURN OfBits((k + 1023) * 4503599627370496) END PowerOf2;
+
+(* Exactly x, which is finite. *)
+PROCEDURE FromReal*(x: REAL; VAR r: Number);
+VAR k, m, e, s, old: INTEGER;
+BEGIN
+  k := Bits(x); e := ASR(k, 52) MOD 2048; m := k MOD 4503599627370496; ASSERT(e < 2047);
+  IF e > 0 THEN m := m + 4503599627370496 ELSE e := 1 END;
+  e := e - 1075; s := e MOD 30; old := Exactly();
+  w[0] := (m MOD Base) * LSL(1, s); w[1] := (m DIV Base) * LSL(1, s) + w[0] DIV Base; w[0] := w[0] MOD Base; w[2] := w[1] DIV Base; w[1] := w[1] MOD Base;
+  Pack(3, e DIV 30, k < 0, r); limbs := old
+END FromReal;
+
+(* The e with 2^(e - 1) <= |a| < 2^e, and a low number for 0. *)
+PROCEDURE Exponent*(a: Number): INTEGER;
+VAR x, e: INTEGER;
+BEGIN
+  e := -1000000000; IF a.n > 0 THEN x := a.d[a.n - 1]; e := 30 * (a.e + a.n - 1); WHILE x > 0 DO x := x DIV 2; INC(e) END END
+RETURN e
+END Exponent;
+
+(* The REAL nearest to a, the even one of two. *)
+PROCEDURE ToReal*(a: Number): REAL;
+VAR e, p, i, m, k, place: INTEGER; y: REAL; rest: BOOLEAN;
+BEGIN
+  y := 0.0;
+  IF a.n > 0 THEN
+    e := Exponent(a); p := Math.Min(53, e + 1074);
+    IF e > 1100 THEN y := Infinity()
+    ELSIF p >= 0 THEN
+      m := 0; FOR i := 1 TO p + 1 DO place := e - i; m := 2 * m + ORD(ODD(ASR(Limb(a, place DIV 30), place MOD 30))) END;
+      place := e - p - 1; rest := Limb(a, place DIV 30) MOD LSL(1, place MOD 30) # 0; IF place DIV 30 > a.e THEN rest := TRUE END;
+      IF ODD(m) & (rest OR ODD(m DIV 2)) THEN INC(m) END; y := FLT(m DIV 2); k := e - p;
+      WHILE k > 900 DO y := y * PowerOf2(900); k := k - 900 END;
+      WHILE k < -900 DO y := y * PowerOf2(-900); k := k + 900 END;
+      y := y * PowerOf2(k)
+    END
+  END;
+  IF a.negative THEN y := -y END
+RETURN y
+END ToReal;
+
+(* The greatest whole number up to a, which must fit. *)
+PROCEDURE Floor*(a: Number): INTEGER;
+VAR i, k: INTEGER;
+BEGIN
+  k := 0; FOR i := Top(a) - 1 TO 0 BY -1 DO k := k * Base + Limb(a, i) END;
+  IF a.negative THEN k := -k; IF a.e < 0 THEN DEC(k) END END
+RETURN k
+END Floor;
+
+(* a is cut to b + c with b the nearest REAL to a, and c the nearest to the rest. *)
+PROCEDURE Split*(a: Number; VAR high, low: REAL);
+VAR b: Number; old: INTEGER;
+BEGIN
+  high := ToReal(a); low := 0.0;
+  IF (high # 0.0) & Math.IsFinite(high) THEN old := Exactly(); FromReal(high, b); Subtract(a, b, b); low := ToReal(b); limbs := old END
+END Split;
+
+(* ---- Roots, exponentials, logarithms ---- *)
+
+PROCEDURE Sqrt*(a: Number; VAR r: Number);
+VAR x, y, z: Number; e, full, good: INTEGER;
+BEGIN
+  ASSERT(~a.negative);
+  IF a.n = 0 THEN r.n := 0; r.e := 0; r.negative := FALSE
+  ELSE
+    full := limbs + 1; e := Exponent(a); e := e - e MOD 2; limbs := full; Scale(a, -e, x); FromReal(Math.Sqrt(ToReal(x)), y); good := 50;
+    REPEAT
+      good := 2 * good - 4; limbs := Math.Min(full, good DIV 30 + 3); Divide(x, y, z); Add(y, z, y); Scale(y, -1, y)
+    UNTIL good >= 30 * full;
+    limbs := full - 1; Scale(y, e DIV 2, r)
+  END
+END Sqrt;
+
+(* sum of 1 / ((2 k + 1) q^(2 k + 1)), signs in turn for the arc tangent. *)
+PROCEDURE Inverse(q: INTEGER; turn: BOOLEAN; VAR s: Number);
+VAR t, u: Number; k: INTEGER;
+BEGIN
+  FromInt(1, t); Over(t, q, t); Copy(t, s); k := 1;
+  WHILE Top(t) > Top(s) - limbs - 1 DO
+    Over(t, q * q, t); k := k + 2; Over(t, k, u); IF turn & (k MOD 4 = 3) THEN Negate(u) END; Add(s, u, s)
+  END
+END Inverse;
+
+PROCEDURE Ln2(VAR r: Number);
+VAR a, b: Number; old: INTEGER;
+BEGIN
+  IF ln2Limbs < limbs THEN
+    old := limbs; limbs := limbs + 2;
+    Inverse(26, FALSE, a); Times(a, 18, a); Inverse(4801, FALSE, b); Times(b, 2, b); Subtract(a, b, a); Inverse(8749, FALSE, b); Times(b, 8, b); Add(a, b, ln2);
+    limbs := old; ln2Limbs := limbs
+  END;
+  Copy(ln2, r)
+END Ln2;
+
+PROCEDURE Pi*(VAR r: Number);
+VAR a, b: Number; old: INTEGER;
+BEGIN
+  IF piLimbs < limbs THEN
+    old := limbs; limbs := limbs + 2; Inverse(5, TRUE, a); Times(a, 16, a); Inverse(239, TRUE, b); Times(b, 4, b); Subtract(a, b, pi);
+    limbs := old; piLimbs := limbs
+  END;
+  Copy(pi, r)
+END Pi;
+
+PROCEDURE Exp*(a: Number; VAR r: Number);
+VAR x, l, t, s: Number; k, h, i, old: INTEGER;
+BEGIN
+  IF a.n = 0 THEN FromInt(1, r)
+  ELSE
+    old := limbs; ASSERT(Exponent(a) < 50); h := 8 + limbs DIV 3; limbs := limbs + 3 + h DIV 30 + Math.Max(0, Exponent(a)) DIV 30;
+    Ln2(l); k := FLOOR(ToReal(a) / 0.6931471805599453 + 0.5); Times(l, k, l); Subtract(a, l, x); Scale(x, -h, x);
+    FromInt(1, s); FromInt(1, t); i := 0;
+    REPEAT INC(i); Multiply(t, x, t); Over(t, i, t); Add(s, t, s) UNTIL Top(t) < -limbs;
+    FOR i := 1 TO h DO Multiply(s, s, s) END;
+    limbs := old; Scale(s, k, r)
+  END
+END Exp;
+
+(* ln a with as many digits as asked for, also beside 1. *)
+PROCEDURE Ln*(a: Number; VAR r: Number);
+VAR x, y, u, d: Number; e, old, full, good, lost: INTEGER;
+BEGIN
+  ASSERT(Sign(a) > 0); old := limbs; e := Exponent(a); limbs := Cap; Scale(a, -e, x);
+  IF ToReal(x) < 0.7 THEN Scale(x, 1, x); DEC(e) END;
+  FromInt(1, d); Subtract(x, d, d);
+  IF d.n = 0 THEN y.n := 0; y.e := 0; y.negative := FALSE
+  ELSE
+    lost := Math.Max(0, -Top(d)); full := Math.Min(Cap - 8, old + 1 + lost);
+    IF lost > 1 THEN      (* beside 1 start from the first two terms of the series *)
+      limbs := full; Multiply(d, d, u); Scale(u, -1, u); Subtract(d, u, y); good := 60 * lost
+    ELSE FromReal(Math.Log(ToReal(x)), y); good := 45
+    END;
+    REPEAT      (* y + 2 (x - e^y) / (x + e^y), which makes three times as many digits right *)
+      good := 3 * good - 6; limbs := Math.Min(full, good DIV 30 + 3 + lost);
+      Exp(y, u); Subtract(x, u, d); Add(x, u, u); Divide(d, u, d); Scale(d, 1, d); Add(y, d, y)
+    UNTIL good >= 30 * full
+  END;
+  limbs := old;
+  IF e # 0 THEN limbs := old + 1; Ln2(u); Times(u, e, u); limbs := old; Add(y, u, y) END;
+  Copy(y, r)
+END Ln;
+
+(* a^b for a > 0. *)
+PROCEDURE Power*(a, b: Number; VAR r: Number);
+VAR t: Number;
+BEGIN Ln(a, t); Multiply(t, b, t); Exp(t, r) END Power;
+
+(* The sine by its series, for |a| up to 7 or so. *)
+PROCEDURE Sine*(a: Number; VAR r: Number);
+VAR q, t, s: Number; k: INTEGER;
+BEGIN
+  Multiply(a, a, q); Copy(a, t); Copy(a, s); k := 1;
+  WHILE (t.n > 0) & (Top(t) > Top(s) - limbs - 1) DO Multiply(t, q, t); Over(t, -(k + 1) * (k + 2), t); k := k + 2; Add(s, t, s) END;
+  Copy(s, r)
+END Sine;
+
+(* Halve the angle until the series of the arc tangent is short. *)
+PROCEDURE ArcTan*(a: Number; VAR r: Number);
+VAR x, q, t, s, one: Number; k, halves: INTEGER;
+BEGIN
+  Abs(a, x); FromInt(1, one); halves := 0;
+  WHILE (x.n > 0) & (Exponent(x) > -7) DO Multiply(x, x, t); Add(t, one, t); Sqrt(t, t); Add(t, one, t); Divide(x, t, x); INC(halves) END;
+  Multiply(x, x, q); Copy(x, t); Copy(x, s); k := 1;
+  WHILE (t.n > 0) & (Top(t) > Top(s) - limbs - 1) DO Multiply(t, q, t); Negate(t); k := k + 2; Over(t, k, x); Add(s, x, s) END;
+  Scale(s, halves, s); s.negative := a.negative & (s.n > 0); Copy(s, r)
+END ArcTan;
+
+BEGIN limbs := 10; ln2Limbs := 0; piLimbs := 0
+END Long.

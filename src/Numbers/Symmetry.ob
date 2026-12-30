@@ -1,0 +1,887 @@
+(** When are two graphs the same but for the names of their vertices? Analyse
+    gives a graph its canonical form, which is equal for exactly the graphs that
+    are the same in this sense, and describes the automorphisms: the ways to
+    rename the vertices that leave the graph as it is. Vertices can have
+    colours, which every renaming must keep.
+    A renaming is a list: entry v is the new name of vertex v, as Graph.Relabel
+    takes it.
+    The method is McKay's: split the vertices into cells that nothing tells
+    apart, single one out where that is not enough, and search all ways to do
+    so, leaving out those that a known automorphism makes equal. *)
+MODULE Numbers.Symmetry;
+IMPORT Edges := Numbers.Internal.Edges, Common := Numbers, Sentences := Numbers.Text, Numbers.Internal.Words, Numbers.Internal.Layers, Numbers.Internal.Arrays, Numbers.BitSet, Numbers.Internal.Vector, Numbers.List, Numbers.Graph, BigNum;
+
+CONST
+  (** The call did what it says. With any other status its results are unchanged, unless their description says more. *)
+  Ok* = Common.Ok;
+  (** The limit was reached, and nothing is known. *)
+  Unfinished* = Common.Unfinished;
+  (** Isomorphic: no renaming makes the graphs equal. *)
+  Different* = 49;
+  (** The search needs more memory than the limit allows. *)
+  TooLarge* = Common.TooLarge;
+  (** There is not so much memory. *)
+  NoMemory* = Common.NoMemory;
+  (** A result did not pass its check: a fault in this module. *)
+  Internal* = Common.Internal;
+
+  None = -1; Far = 9223372036854775807; Half = 4294967296;
+  Prime = 4398046511093; Factor = 1000003;
+  PerVertex = 128;                                 (* the bytes for each vertex, besides those of the searches, are fewer *)
+
+TYPE
+  (** A step is one pass over one row of the graph. A graph that is not connected
+      is searched part by part. A search keeps the rows of the part in memory
+      four times, or five if the graph is directed, which is about
+      order * order / 2 bytes for a part with "order" vertices. Memory is the most it may take, in bytes. Call Defaults first and then
+      change what you need: 0 allows nothing, neither steps nor memory. *)
+  Limits* = RECORD steps*, memory*: INTEGER END;
+
+  (** What Analyse finds, a plain value.
+      form is the canonical form: graphs that are the same but for the names have the same one. colours has the colour of each
+      vertex of form, or is empty. places is the renaming that turns the graph into form. orbits has for each vertex the least one to
+      which an automorphism can take it. The product of factors is the number of automorphisms. generators is the number of
+      automorphisms that Generator can give, and together they make all others. steps is the work it took. *)
+  Analysis* = RECORD
+    form*: Graph.Graph;             (* the canonical form *)
+    colours*: List.List;            (* the colour of each vertex of form, or empty *)
+    places*: List.List;             (* the renaming that turns the graph into form *)
+    orbits*: List.List;             (* the least vertex to which an automorphism can take each vertex *)
+    factors*: List.List;            (* their product is the number of automorphisms *)
+    generators*: INTEGER;           (* automorphisms that together give all others *)
+    steps*: INTEGER;                (* steps used *)
+    (* The vertices that a generator moves, each as v * Half + its new name, in order; and where the generators begin, and the end. *)
+    images, starts: List.List;
+    graph: Graph.Graph; given: List.List
+  END;
+
+  (* The working arrays are b with words and a with numbers. A name in this
+     record says where in them a table starts. In b each table has a row of
+     "words" words for each vertex, but cells one for each depth, and set is one
+     row to work with. In a each has a number for each vertex or depth.
+     The cells are runs of positions in lab. A cell is named by where it starts.
+     A position is where a cell starts since the depth in "since", or None. *)
+  Data = RECORD
+    order, words, steps: INTEGER; directed, stop, wrong, full: BOOLEAN;
+    out, in, best, work, chosen, set: INTEGER;
+    key: INTEGER;                                  (* the colour, then what the refinement counts *)
+    kind: INTEGER;                                 (* the first cell of each vertex, which is its colour *)
+    lab, pos, since, cell, size, tally, touched: INTEGER;
+    queue, queued, first, waiting, cells: INTEGER; (* queued: 1 if it is in the queue *)
+    hash: INTEGER;
+    path: INTEGER;                                 (* the vertex singled out at each depth *)
+    firstLab, firstPath, bestLab, bestPath: INTEGER;
+    firstTrace, bestTrace: INTEGER;
+    begun, replacing: BOOLEAN; back: INTEGER;      (* back: return to this depth *)
+    at, tried, onfirst, equal, tied: INTEGER;      (* at each depth: see Enter *)
+    orbit, near, image: INTEGER;                   (* trees that lead to the least vertex; a renaming *)
+    images: POINTER TO RECORD all: Vector.Vector END; generators: INTEGER;
+    factors: List.List
+  END;
+  (* A row that is being made: word w is not complete yet. *)
+  Row = RECORD f: Edges.Filler; u, w: INTEGER; word: SET END;
+
+  (* What AnalyseSplit works with. The parts are laid one after another: a
+     vertex has a position there, and position i has a vertex. For position i, place and root are what the analysis
+     of its part says, as places in the form of the part and as a position. *)
+  PartsData = RECORD
+    g: Graph.Graph; order, count, steps, status: INTEGER;
+    vertex, position, place, root, least, orbit: Vector.Vector;
+    inverse: Vector.Vector;                        (* the position for a place, both from the start of the part *)
+    ordered: Vector.Vector;                        (* the vertices, kind by kind and in order *)
+    from, key, image, factor: Vector.Vector;       (* where each part begins in the positions, keys, ends and factors *)
+    keys, factors: Vector.Vector;
+    images, ends: Vector.Vector;                   (* the generators, and where each of them ends *)
+    sorted, other: Vector.Vector;                  (* the parts by their keys; to work with *)
+    next, first, base: Vector.Vector               (* of the same kind; where the part begins in the form *)
+  END;
+  Task = RECORD (Arrays.Task) d: Data; graph: Graph.Graph; colours: List.List; steps: INTEGER; analysis: Analysis; status: INTEGER END;
+
+(** What a status of this module means, in a sentence for a person. *)
+PROCEDURE Describe*(status: INTEGER): STRING;
+VAR text: STRING;
+BEGIN
+  IF status = Ok THEN text := "The search is complete."
+  ELSIF status = Unfinished THEN text := "The search stopped at its limit, so nothing is known."
+  ELSIF status = Different THEN text := "The graphs are different."
+  ELSIF status = Internal THEN text := "A result did not pass its check. This is a fault in the library."
+  ELSIF status = TooLarge THEN text := "The search needs more memory than limits.memory allows."
+  ELSE text := Sentences.Describe(status)
+  END
+RETURN text
+END Describe;
+
+(** 200 million steps, and 1 GB, which is enough for 40,000 vertices that are connected and for millions in small parts. How many vertices the steps are enough for depends on
+    the graph: for a cycle they grow with the square of its length. *)
+PROCEDURE Defaults*(VAR limits: Limits);
+BEGIN limits.steps := 200000000; limits.memory := 1073741824             (* LIMITS.md#steps-of-a-search, LIMITS.md#memory-of-a-search *)
+END Defaults;
+
+(* ---- Checks ---- *)
+
+(** The list "mapping" is a renaming that turns g into h: entry v is the new name of vertex v. *)
+PROCEDURE IsIsomorphism*(g, h: Graph.Graph; mapping: List.List): BOOLEAN;
+VAR seen: BitSet.Set; v, to: INTEGER; holds: BOOLEAN; renamed: Graph.Graph;
+BEGIN
+  holds := (List.Count(mapping) = Graph.Order(g)) & (Graph.Order(g) = Graph.Order(h));
+  IF holds THEN
+    FOR v := 0 TO Graph.Order(g) - 1 DO
+      to := List.Get(mapping, v);
+      IF (to < 0) OR (to >= Graph.Order(g)) THEN holds := FALSE ELSIF BitSet.Contains(seen, to) THEN holds := FALSE ELSE BitSet.Include(seen, to) END
+    END
+  END;
+  IF holds THEN Graph.Relabel(g, mapping, renamed); holds := Graph.Equal(renamed, h) END
+RETURN holds
+END IsIsomorphism;
+
+(* Every vertex has the colour that its new name has among the others. An empty
+   list gives all the same colour. *)
+PROCEDURE KeepsColours(colours, others, mapping: List.List): BOOLEAN;
+VAR v: INTEGER; holds: BOOLEAN;
+BEGIN
+  holds := List.Count(colours) = List.Count(others);
+  IF holds THEN FOR v := 0 TO List.Count(colours) - 1 DO IF List.Get(colours, v) # List.Get(others, List.Get(mapping, v)) THEN holds := FALSE END END END
+RETURN holds
+END KeepsColours;
+
+(* ---- Cells ---- *)
+
+PROCEDURE Step(VAR d: Data);
+BEGIN IF d.steps = 0 THEN d.stop := TRUE ELSE DEC(d.steps) END
+END Step;
+
+PROCEDURE Mix(VAR d: Data; value: INTEGER);
+BEGIN d.hash := (d.hash * Factor + value MOD Prime) MOD Prime
+END Mix;
+
+(* Member v of the set that starts at "at". *)
+PROCEDURE Bit(VAR b: ARRAY OF SET; at, v: INTEGER): BOOLEAN;
+RETURN v MOD 64 IN b[at + v DIV 64]
+END Bit;
+
+PROCEDURE ClearSet(VAR b: ARRAY OF SET; d: Data);
+VAR w: INTEGER;
+BEGIN FOR w := d.set TO d.set + d.words - 1 DO b[w] := {} END
+END ClearSet;
+
+PROCEDURE Copy(VAR a: ARRAY OF INTEGER; from, to, count: INTEGER);
+VAR i: INTEGER;
+BEGIN FOR i := 0 TO count - 1 DO a[to + i] := a[from + i] END
+END Copy;
+
+PROCEDURE Push(VAR b: ARRAY OF SET; VAR a: ARRAY OF INTEGER; VAR d: Data; start: INTEGER);
+BEGIN
+  IF a[d.queued + start] = 0 THEN
+    a[d.queue + (d.first + d.waiting) MOD d.order] := start; INC(d.waiting); a[d.queued + start] := 1
+  END
+END Push;
+
+PROCEDURE Pop(VAR b: ARRAY OF SET; VAR a: ARRAY OF INTEGER; VAR d: Data): INTEGER;
+VAR start: INTEGER;
+BEGIN start := a[d.queue + d.first]; d.first := (d.first + 1) MOD d.order; DEC(d.waiting); a[d.queued + start] := 0
+RETURN start
+END Pop;
+
+PROCEDURE Place(VAR b: ARRAY OF SET; VAR a: ARRAY OF INTEGER; VAR d: Data; at, v: INTEGER);
+BEGIN a[d.lab + at] := v; a[d.pos + v] := at
+END Place;
+
+(* Sort the vertices at positions from to end - 1 by their keys. *)
+PROCEDURE Sort(VAR b: ARRAY OF SET; VAR a: ARRAY OF INTEGER; VAR d: Data; from, end: INTEGER);
+VAR gap, i, k, v: INTEGER;
+BEGIN
+  gap := (end - from) DIV 2;
+  WHILE gap > 0 DO
+    FOR i := from + gap TO end - 1 DO
+      v := a[d.lab + i]; k := i;
+      WHILE k >= from + gap DO
+        IF a[d.key + a[d.lab + k - gap]] > a[d.key + v] THEN a[d.lab + k] := a[d.lab + k - gap]; DEC(k, gap); a[d.lab + k] := v ELSE k := -1 END
+      END
+    END;
+    gap := gap DIV 2
+  END;
+  FOR i := from TO end - 1 DO a[d.pos + a[d.lab + i]] := i END
+END Sort;
+
+(* Split a cell into one for each key, in the order of the keys. Those that
+   others must be compared with join the queue: all if the cell was in it, and
+   all but a largest one if the others were compared with the whole cell. *)
+PROCEDURE Split(VAR b: ARRAY OF SET; VAR a: ARRAY OF INTEGER; VAR d: Data; start, depth: INTEGER);
+VAR end, from, to, largest: INTEGER; all: BOOLEAN;
+BEGIN
+  end := start + a[d.size + start]; all := a[d.queued + start] = 1; Sort(b, a, d, start, end); from := start; largest := start;
+  WHILE from < end DO
+    to := from; WHILE (to < end) & (a[d.key + a[d.lab + to]] = a[d.key + a[d.lab + from]]) DO a[d.cell + to] := from; INC(to) END;
+    IF from > start THEN a[d.since + from] := depth; INC(d.cells) END;
+    a[d.size + from] := to - from; IF a[d.size + from] > a[d.size + largest] THEN largest := from END;
+    Mix(d, a[d.key + a[d.lab + from]]); Mix(d, to - from); from := to
+  END;
+  from := start; WHILE from < end DO IF all OR (from # largest) THEN Push(b, a, d, from) END; from := from + a[d.size + from] END
+END Split;
+
+(* Split cells until each vertex of a cell has as many neighbours in any other
+   cell as the next vertex has. What happens depends on nothing but the graph
+   and the cells, and never on the names of the vertices. Hash sums it up. *)
+PROCEDURE Refine(VAR b: ARRAY OF SET; VAR a: ARRAY OF INTEGER; VAR d: Data; depth: INTEGER);
+VAR start, c, next, i, k, v, w, row, key, low, high, count: INTEGER;
+BEGIN
+  WHILE (d.waiting > 0) & ~d.stop DO
+    start := Pop(b, a, d);
+    IF d.cells < d.order THEN
+      Mix(d, start); ClearSet(b, d); count := 0;                (* the splitter as a set, and a list of its words that are not {} *)
+      FOR i := start TO start + a[d.size + start] - 1 DO v := a[d.lab + i]; w := d.set + v DIV 64; IF b[w] = {} THEN a[d.touched + count] := v DIV 64; INC(count) END; INCL(b[w], v MOD 64) END;
+      c := 0;
+      WHILE c < d.order DO
+        next := c + a[d.size + c];
+        IF next > c + 1 THEN
+          low := Far; high := -1;
+          FOR i := c TO next - 1 DO
+            v := a[d.lab + i]; key := 0; Step(d);
+            row := d.out + v * d.words; FOR k := d.touched TO d.touched + count - 1 DO w := a[k]; INC(key, Words.Members(b[row + w] * b[d.set + w])) END;
+            IF d.directed THEN
+              key := key * (d.order + 1);
+              row := d.in + v * d.words; FOR k := d.touched TO d.touched + count - 1 DO w := a[k]; INC(key, Words.Members(b[row + w] * b[d.set + w])) END
+            END;
+            a[d.key + v] := key; IF key < low THEN low := key END; IF key > high THEN high := key END
+          END;
+          Mix(d, c); IF low = high THEN Mix(d, low) ELSE Split(b, a, d, c, depth) END
+        END;
+        c := next
+      END
+    END
+  END
+END Refine;
+
+(* Give the cells back the shape they had at this depth. *)
+PROCEDURE Restore(VAR b: ARRAY OF SET; VAR a: ARRAY OF INTEGER; VAR d: Data; depth: INTEGER);
+VAR i, start: INTEGER;
+BEGIN
+  WHILE d.waiting > 0 DO i := Pop(b, a, d) END;
+  start := 0; d.cells := 0;
+  FOR i := 0 TO d.order - 1 DO
+    IF (a[d.since + i] # None) & (a[d.since + i] > depth) THEN a[d.since + i] := None END;
+    IF a[d.since + i] # None THEN start := i; a[d.size + i] := 0; INC(d.cells) END;
+    a[d.cell + i] := start; a[d.size + start] := a[d.size + start] + 1
+  END
+END Restore;
+
+(* The first cell that is not joined to every cell completely or not at all,
+   or None. With None, any exchange within cells is an automorphism. *)
+PROCEDURE Target(VAR b: ARRAY OF SET; VAR a: ARRAY OF INTEGER; VAR d: Data): INTEGER;
+VAR c, e, v, u, w, target: INTEGER; rest: SET;
+BEGIN
+  c := 0; target := None;
+  WHILE (c < d.order) & (target = None) & (d.cells < d.order) DO
+    IF a[d.size + c] > 1 THEN
+      Step(d); e := 0; WHILE e < d.order DO a[d.tally + e] := 0; e := e + a[d.size + e] END; v := a[d.lab + c];
+      FOR w := 0 TO d.words - 1 DO
+        rest := b[d.out + v * d.words + w];
+        WHILE rest # {} DO u := 64 * w + Words.Lowest(rest); EXCL(rest, u MOD 64); IF u # v THEN e := a[d.cell + a[d.pos + u]]; a[d.tally + e] := a[d.tally + e] + 1 END END
+      END;
+      e := 0;
+      WHILE e < d.order DO
+        IF (a[d.size + e] > 1) & (a[d.tally + e] # 0) & (a[d.tally + e] # a[d.size + e] - ORD(e = c)) THEN target := c END; e := e + a[d.size + e]
+      END
+    END;
+    c := c + a[d.size + c]
+  END
+RETURN target
+END Target;
+
+(* ---- Automorphisms ---- *)
+
+PROCEDURE Root(VAR a: ARRAY OF INTEGER; tree, v: INTEGER): INTEGER;
+BEGIN WHILE a[tree + v] # v DO a[tree + v] := a[tree + a[tree + v]]; v := a[tree + v] END
+RETURN v
+END Root;
+
+(* TRUE if the two were apart. *)
+PROCEDURE Join(VAR a: ARRAY OF INTEGER; tree, u, v: INTEGER): BOOLEAN;
+VAR apart: BOOLEAN;
+BEGIN
+  u := Root(a, tree, u); v := Root(a, tree, v); apart := u # v;
+  IF u < v THEN a[tree + v] := u ELSE a[tree + u] := v END
+RETURN apart
+END Join;
+
+(* Image takes every edge to an edge and keeps the colours and loops. As it
+   takes different vertices to different ones, no edge is left over. *)
+PROCEDURE IsAutomorphism(VAR b: ARRAY OF SET; VAR a: ARRAY OF INTEGER; VAR d: Data): BOOLEAN;
+VAR v, u, w, to: INTEGER; rest: SET; holds: BOOLEAN;
+BEGIN
+  v := 0; holds := TRUE; ClearSet(b, d);
+  WHILE holds & (v < d.order) DO
+    Step(d); to := a[d.image + v]; holds := (a[d.kind + to] = a[d.kind + v]) & ~Bit(b, d.set, to); INCL(b[d.set + to DIV 64], to MOD 64); w := 0;
+    WHILE holds & (w < d.words) DO
+      rest := b[d.out + v * d.words + w];
+      WHILE holds & (rest # {}) DO u := 64 * w + Words.Lowest(rest); EXCL(rest, u MOD 64); holds := Bit(b, d.out + to * d.words, a[d.image + u]) END;
+      INC(w)
+    END;
+    INC(v)
+  END
+RETURN holds
+END IsAutomorphism;
+
+(* Remember image, which was checked, if it joins two orbits. The others are
+   not needed to generate the group. *)
+PROCEDURE Record(VAR b: ARRAY OF SET; VAR a: ARRAY OF INTEGER; VAR d: Data);
+VAR v: INTEGER; new: BOOLEAN;
+BEGIN
+  new := FALSE; FOR v := 0 TO d.order - 1 DO IF Join(a, d.orbit, v, a[d.image + v]) THEN new := TRUE END END;
+  IF new THEN
+    IF d.images = NIL THEN NEW(d.images) END; d.full := d.images = NIL;
+    IF ~d.full THEN d.full := ~Vector.Reserve(d.images.all, d.images.all.count + d.order) END;
+    IF d.full THEN d.stop := TRUE ELSE FOR v := 0 TO d.order - 1 DO Vector.Add(d.images.all, a[d.image + v]) END; INC(d.generators) END
+  END
+END Record;
+
+(* At the first leaf: all exchanges within each cell, made from an exchange of
+   two and a turn of all. *)
+PROCEDURE RecordCells(VAR b: ARRAY OF SET; VAR a: ARRAY OF INTEGER; VAR d: Data);
+VAR c, i, v: INTEGER;
+
+  PROCEDURE Note;
+  BEGIN IF IsAutomorphism(b, a, d) THEN Record(b, a, d) ELSE d.wrong := TRUE; d.stop := TRUE END
+  END Note;
+
+BEGIN
+  FOR v := 0 TO d.order - 1 DO a[d.image + v] := v END; c := 0;
+  WHILE c < d.order DO
+    IF a[d.size + c] > 1 THEN
+      a[d.image + a[d.lab + c]] := a[d.lab + c + 1]; a[d.image + a[d.lab + c + 1]] := a[d.lab + c]; Note;
+      IF a[d.size + c] > 2 THEN  (* LIMITS.md#counts-of-the-method *)
+        FOR i := c TO c + a[d.size + c] - 2 DO a[d.image + a[d.lab + i]] := a[d.lab + i + 1] END; a[d.image + a[d.lab + c + a[d.size + c] - 1]] := a[d.lab + c]; Note
+      END;
+      FOR i := c TO c + a[d.size + c] - 1 DO a[d.image + a[d.lab + i]] := a[d.lab + i]; IF i > c THEN List.Add(d.factors, i - c + 1) END END
+    END;
+    c := c + a[d.size + c]
+  END
+END RecordCells;
+
+(* Near: the orbits under the generators that keep every vertex singled out
+   above this depth. *)
+PROCEDURE FindNear(VAR b: ARRAY OF SET; VAR a: ARRAY OF INTEGER; VAR d: Data; depth: INTEGER);
+VAR g, k, v, base: INTEGER; joined: BOOLEAN;
+BEGIN
+  FOR v := 0 TO d.order - 1 DO a[d.near + v] := v END;
+  FOR g := 0 TO d.generators - 1 DO
+    base := g * d.order; k := 0; Step(d);
+    WHILE (k < depth) & (Vector.Get(d.images.all, base + a[d.path + k]) = a[d.path + k]) DO INC(k) END;
+    IF k = depth THEN FOR v := 0 TO d.order - 1 DO joined := Join(a, d.near, v, Vector.Get(d.images.all, base + v)) END END
+  END
+END FindNear;
+
+(* ---- The search ---- *)
+
+PROCEDURE CommonDepth(VAR a: ARRAY OF INTEGER; d: Data; path, depth: INTEGER): INTEGER;
+VAR k: INTEGER;
+BEGIN k := 0; WHILE (k < depth) & (a[path + k] = a[d.path + k]) DO INC(k) END
+RETURN k
+END CommonDepth;
+
+(* Write the graph with the vertices named by their positions into work, and
+   compare it with best: 1 if it comes later, 0 if it is equal. *)
+PROCEDURE CompareLeaf(VAR b: ARRAY OF SET; VAR a: ARRAY OF INTEGER; VAR d: Data): INTEGER;
+VAR i, u, w, order: INTEGER; rest: SET;
+BEGIN
+  order := 0;
+  FOR i := 0 TO d.order - 1 DO
+    Step(d); ClearSet(b, d);
+    FOR w := 0 TO d.words - 1 DO
+      rest := b[d.out + a[d.lab + i] * d.words + w];
+      WHILE rest # {} DO u := 64 * w + Words.Lowest(rest); EXCL(rest, u MOD 64); u := a[d.pos + u]; INCL(b[d.set + u DIV 64], u MOD 64) END
+    END;
+    FOR w := 0 TO d.words - 1 DO
+      IF (order = 0) & (b[d.set + w] # b[d.best + i * d.words + w]) THEN order := 1 - 2 * ORD(ORD(b[d.set + w]) < ORD(b[d.best + i * d.words + w])) END;
+      b[d.work + i * d.words + w] := b[d.set + w]
+    END
+  END
+RETURN order
+END CompareLeaf;
+
+PROCEDURE Leaf(VAR b: ARRAY OF SET; VAR a: ARRAY OF INTEGER; VAR d: Data; depth: INTEGER; equal, tied: BOOLEAN);
+VAR i, order: INTEGER; found: BOOLEAN;
+
+  PROCEDURE Keep;                                  (* this leaf is the best so far *)
+  VAR i: INTEGER;
+  BEGIN
+    FOR i := 0 TO d.order * d.words - 1 DO b[d.best + i] := b[d.work + i] END;
+    Copy(a, d.lab, d.bestLab, d.order); Copy(a, d.path, d.bestPath, d.order); d.replacing := FALSE
+  END Keep;
+
+BEGIN
+  IF ~d.begun THEN
+    order := CompareLeaf(b, a, d); Keep; d.begun := TRUE; Copy(a, d.lab, d.firstLab, d.order); Copy(a, d.path, d.firstPath, d.order); RecordCells(b, a, d)
+  ELSE
+    found := FALSE;
+    IF equal & ~d.replacing THEN
+      FOR i := 0 TO d.order - 1 DO a[d.image + a[d.firstLab + i]] := a[d.lab + i] END; found := IsAutomorphism(b, a, d);
+      IF found THEN Record(b, a, d); d.back := CommonDepth(a, d, d.firstPath, depth) END
+    END;
+    IF ~found & (tied OR d.replacing) THEN
+      order := CompareLeaf(b, a, d);
+      IF d.replacing OR (order > 0) THEN Keep
+      ELSIF order = 0 THEN
+        FOR i := 0 TO d.order - 1 DO a[d.image + a[d.bestLab + i]] := a[d.lab + i] END;
+        IF IsAutomorphism(b, a, d) THEN Record(b, a, d); d.back := CommonDepth(a, d, d.bestPath, depth) ELSE d.wrong := TRUE; d.stop := TRUE END
+      END
+    END
+  END
+END Leaf;
+
+(* A node is reached by singling out path[0..depth-1]. Its cells are refined
+   and hash describes how. Onfirst: it is on the way to the first leaf.
+   Equal: all hashes above are those on that way. Tied: they are those on the
+   way to the best leaf. Of two leaves the better one has the greater hash
+   where they first differ, and if none does, the later graph.
+   Enter looks at a node and deals with it if it is a leaf or nothing new can
+   come of it. TRUE says that vertices must be singled out at this depth. Then
+   chosen has the cell to take them from, at is the word of it to go on with,
+   and tried the number of vertices that were singled out so far. *)
+PROCEDURE Enter(VAR b: ARRAY OF SET; VAR a: ARRAY OF INTEGER; VAR d: Data; depth: INTEGER; onfirst, equal, tied: BOOLEAN): BOOLEAN;
+VAR target, trace, i, v, w: INTEGER; deeper: BOOLEAN;
+BEGIN
+  target := Target(b, a, d); trace := 2 * d.hash + ORD(target = None); deeper := FALSE;
+  IF ~d.begun THEN a[d.firstTrace + depth] := trace; a[d.bestTrace + depth] := trace
+  ELSE
+    equal := equal & (trace = a[d.firstTrace + depth]);
+    IF ~d.replacing & tied THEN d.replacing := trace > a[d.bestTrace + depth]; tied := trace >= a[d.bestTrace + depth] END;
+    IF d.replacing THEN a[d.bestTrace + depth] := trace; tied := TRUE END
+  END;
+  IF d.stop OR ~(equal OR tied) THEN                 (* nothing new can come of it *)
+  ELSIF target = None THEN Leaf(b, a, d, depth, equal, tied)
+  ELSE
+    deeper := TRUE; a[d.at + depth] := 0; a[d.tried + depth] := 0;
+    a[d.onfirst + depth] := ORD(onfirst); a[d.equal + depth] := ORD(equal); a[d.tied + depth] := ORD(tied);
+    FOR w := 0 TO d.words - 1 DO b[d.chosen + depth * d.words + w] := {} END;
+    FOR i := target TO target + a[d.size + target] - 1 DO v := a[d.lab + i]; INCL(b[d.chosen + depth * d.words + v DIV 64], v MOD 64) END
+  END
+RETURN deeper
+END Enter;
+
+(* Visit all nodes. *)
+PROCEDURE Visit(VAR b: ARRAY OF SET; VAR a: ARRAY OF INTEGER; VAR d: Data);
+VAR depth, start, i, v, w, count: INTEGER; skip: BOOLEAN;
+
+  (* Back from the node below this depth. *)
+  PROCEDURE Return;
+  BEGIN Restore(b, a, d, depth); INC(a[d.tried + depth]); IF d.back = depth THEN d.back := Far END
+  END Return;
+
+BEGIN
+  depth := 0; IF ~Enter(b, a, d, 0, TRUE, TRUE, TRUE) THEN depth := -1 END;
+  WHILE depth >= 0 DO
+    w := a[d.at + depth]; WHILE (w < d.words) & (b[d.chosen + depth * d.words + w] = {}) DO INC(w) END; a[d.at + depth] := w;
+    IF (w < d.words) & ~d.stop & (d.back >= depth) THEN
+      v := 64 * w + Words.Lowest(b[d.chosen + depth * d.words + w]); EXCL(b[d.chosen + depth * d.words + w], v MOD 64);
+      (* One vertex of each orbit is enough, and the least one comes first. *)
+      skip := FALSE;
+      IF a[d.tried + depth] > 0 THEN
+        IF a[d.onfirst + depth] = 1 THEN skip := Root(a, d.orbit, v) # v ELSIF d.generators > 0 THEN FindNear(b, a, d, depth); skip := Root(a, d.near, v) # v END
+      END;
+      IF ~skip & ~d.stop THEN
+        a[d.path + depth] := v; i := a[d.pos + v]; start := a[d.cell + i];
+        Place(b, a, d, i, a[d.lab + start]); Place(b, a, d, start, v);
+        a[d.since + start + 1] := depth + 1; INC(d.cells); a[d.size + start + 1] := a[d.size + start] - 1; a[d.size + start] := 1;
+        FOR i := start + 1 TO start + a[d.size + start + 1] DO a[d.cell + i] := start + 1 END;
+        d.hash := start; Push(b, a, d, start); Refine(b, a, d, depth + 1);
+        IF Enter(b, a, d, depth + 1, (a[d.onfirst + depth] = 1) & (a[d.tried + depth] = 0), a[d.equal + depth] = 1, a[d.tied + depth] = 1) THEN INC(depth) ELSE Return END
+      END
+    ELSE
+      IF (a[d.onfirst + depth] = 1) & ~d.stop THEN     (* the first vertex tried can be moved to this many places *)
+        count := 0; v := Root(a, d.orbit, a[d.firstPath + depth]);
+        FOR i := 0 TO d.order - 1 DO IF Root(a, d.orbit, i) = v THEN INC(count) END END;
+        IF count > 1 THEN List.Add(d.factors, count) END
+      END;
+      DEC(depth); IF depth >= 0 THEN Return END
+    END
+  END
+END Visit;
+
+(* ---- Calling ---- *)
+
+(* Where the tables are. The words and numbers that they need together. *)
+PROCEDURE LayOut(VAR d: Data; g: Graph.Graph; VAR words, numbers: INTEGER);
+
+  PROCEDURE Table(VAR table: INTEGER);
+  BEGIN table := numbers; INC(numbers, d.order + 1)
+  END Table;
+
+  PROCEDURE Matrix(VAR table: INTEGER);
+  BEGIN table := words; INC(words, d.order * d.words)
+  END Matrix;
+
+BEGIN
+  d.order := Graph.Order(g); d.words := (d.order + 63) DIV 64; d.directed := Graph.IsDirected(g); words := 0; numbers := 0;
+  Matrix(d.out); Matrix(d.best); Matrix(d.work); Matrix(d.chosen); IF d.directed THEN Matrix(d.in) END; d.set := words; INC(words, d.words);
+  Table(d.key); Table(d.kind); Table(d.lab); Table(d.pos); Table(d.since); Table(d.cell); Table(d.size); Table(d.tally); Table(d.touched); Table(d.queue); Table(d.queued);
+  Table(d.path); Table(d.firstLab); Table(d.firstPath); Table(d.bestLab); Table(d.bestPath); Table(d.firstTrace); Table(d.bestTrace);
+  Table(d.at); Table(d.tried); Table(d.onfirst); Table(d.equal); Table(d.tied); Table(d.orbit); Table(d.near); Table(d.image)
+END LayOut;
+
+(* The cells at the start: one for each colour, divided by who has a loop. *)
+PROCEDURE Begin(VAR b: ARRAY OF SET; VAR a: ARRAY OF INTEGER; VAR d: Data; colours: List.List);
+VAR v, u, w, start: INTEGER; rest: SET; coloured: BOOLEAN;
+BEGIN
+  d.back := Far; coloured := List.Count(colours) > 0;
+  IF d.directed THEN
+    FOR v := 0 TO d.order - 1 DO
+      FOR w := 0 TO d.words - 1 DO
+        rest := b[d.out + v * d.words + w];
+        WHILE rest # {} DO u := 64 * w + Words.Lowest(rest); EXCL(rest, u MOD 64); INCL(b[d.in + u * d.words + v DIV 64], v MOD 64) END
+      END
+    END
+  END;
+  FOR v := 0 TO d.order - 1 DO
+    a[d.orbit + v] := v; Place(b, a, d, v, v); a[d.since + v] := None; IF coloured THEN a[d.key + v] := List.Get(colours, v) END
+  END;
+  IF d.order > 0 THEN a[d.since] := 0 END; Restore(b, a, d, 0);
+  IF d.order > 0 THEN Split(b, a, d, 0, 0) END;
+  FOR v := 0 TO d.order - 1 DO a[d.key + v] := ORD(Bit(b, d.out + v * d.words, v)) END;
+  start := 0; WHILE start < d.order DO w := start + a[d.size + start]; Split(b, a, d, start, 0); start := w END;
+  start := 0; d.hash := 0;                           (* the colours themselves are compared in the end, and not here *)
+  WHILE start < d.order DO Push(b, a, d, start); Mix(d, a[d.size + start]); start := start + a[d.size + start] END;
+  FOR v := 0 TO d.order - 1 DO a[d.kind + v] := a[d.cell + a[d.pos + v]] END
+END Begin;
+
+PROCEDURE Search(VAR b: ARRAY OF SET; VAR a: ARRAY OF INTEGER; VAR raw: ARRAY OF BYTE; VAR task: Arrays.Task);
+
+  PROCEDURE Do(VAR t: Task);
+  VAR v, i, to: INTEGER;
+  BEGIN
+    t.d.steps := t.steps; Edges.Load(t.graph, t.d.out, b, raw); Begin(b, a, t.d, t.colours); Refine(b, a, t.d, 0); Visit(b, a, t.d);
+    IF t.d.wrong THEN t.status := Internal ELSIF t.d.full THEN t.status := NoMemory ELSIF t.d.stop THEN t.status := Unfinished
+    ELSE
+      t.status := Ok; t.analysis.graph := t.graph; t.analysis.given := t.colours; t.analysis.factors := t.d.factors; t.analysis.generators := t.d.generators;
+      t.analysis.steps := t.steps - t.d.steps;
+      FOR v := 0 TO t.d.order - 1 DO a[t.d.pos + a[t.d.bestLab + v]] := v END;
+      FOR v := 0 TO t.d.order - 1 DO List.Add(t.analysis.places, a[t.d.pos + v]); List.Add(t.analysis.orbits, Root(a, t.d.orbit, v)) END;
+      List.Add(t.analysis.starts, 0);
+      FOR i := 0 TO t.d.generators - 1 DO
+        FOR v := 0 TO t.d.order - 1 DO to := Vector.Get(t.d.images.all, i * t.d.order + v); IF to # v THEN List.Add(t.analysis.images, v * Half + to) END END;
+        List.Add(t.analysis.starts, List.Count(t.analysis.images))
+      END;
+      IF List.Count(t.colours) > 0 THEN FOR v := 0 TO t.d.order - 1 DO List.Add(t.analysis.colours, List.Get(t.colours, a[t.d.bestLab + v])) END END;
+      Edges.Store(t.d.order, t.d.directed, t.d.best, b, t.analysis.form);
+      IF ~IsIsomorphism(t.graph, t.analysis.form, t.analysis.places) THEN t.status := Internal
+      ELSIF ~KeepsColours(t.colours, t.analysis.colours, t.analysis.places) THEN t.status := Internal
+      END
+    END;
+    IF t.d.images # NIL THEN Vector.Free(t.d.images.all); FREE(t.d.images) END
+  END Do;
+
+BEGIN Do(task(Task))
+END Search;
+
+(* The search on the whole graph at once. *)
+PROCEDURE AnalyseWhole(g: Graph.Graph; colours: List.List; steps, memory: INTEGER; VAR analysis: Analysis): INTEGER;
+VAR task: Task; words, numbers, raw: INTEGER;
+BEGIN
+  task.graph := g; task.colours := colours; task.steps := steps; LayOut(task.d, g, words, numbers); raw := Edges.Raw(g);
+  IF words + numbers + raw DIV 8 > memory DIV 8 THEN task.status := TooLarge  (* LIMITS.md#whole-numbers-in-64-bits *)
+  ELSIF ~Arrays.Give(words, numbers, raw, Search, task) THEN task.status := NoMemory
+  ELSIF task.status = Ok THEN analysis := task.analysis
+  END
+RETURN task.status
+END AnalyseWhole;
+
+(* ---- Graphs in parts ---- *)
+
+(* A graph that is not connected is searched part by part. Its form has the
+   forms of its parts one after another, in the order of their keys. A key is
+   the form of a part with its colours, written as numbers: how many vertices;
+   for each of them its words that are not {}, each as its number and two
+   halves, and None; then two halves for each colour. No key is the beginning
+   of another one, and equal keys mean equal parts.
+   An automorphism of the whole takes each part to an equal one. So all of them
+   are made from those of one part of each kind, the exchange of two equal
+   parts, and a turn of all parts of the kind. *)
+
+(* Room for that many more numbers. *)
+PROCEDURE Fits(VAR p: PartsData; VAR v: Vector.Vector; more: INTEGER);
+BEGIN IF p.status = Ok THEN IF ~Vector.Reserve(v, v.count + more) THEN p.status := Vector.Refusal(v.count + more) END END
+END Fits;
+
+(* So many numbers, all 0. *)
+PROCEDURE Zeros(VAR p: PartsData; VAR v: Vector.Vector; count: INTEGER);
+BEGIN Fits(p, v, count); IF p.status = Ok THEN v.count := count END
+END Zeros;
+
+PROCEDURE AddHalves(VAR v: Vector.Vector; value: INTEGER);
+BEGIN Vector.Add(v, ASR(value, 32)); Vector.Add(v, value MOD Half - Half DIV 2)
+END AddHalves;
+
+PROCEDURE Halves(v: Vector.Vector; at: INTEGER): INTEGER;
+RETURN ORD(BITS(LSL(Vector.Get(v, at), 32)) + BITS(Vector.Get(v, at + 1) + Half DIV 2))
+END Halves;
+
+(* The word that has the bits from bit "at" on goes to the row. Words come in order. *)
+PROCEDURE PutWord(VAR row: Row; at: INTEGER; word: SET);
+VAR w, shift: INTEGER;
+
+  PROCEDURE Put(VAR row: Row; w: INTEGER; word: SET);
+  BEGIN IF w # row.w THEN IF row.word # {} THEN Edges.Fill(row.f, row.u, row.w, row.word) END; row.w := w; row.word := {} END; row.word := row.word + word
+  END Put;
+
+BEGIN
+  w := at DIV 64; shift := at MOD 64;
+  IF shift = 0 THEN Put(row, w, word) ELSE Put(row, w, BITS(LSL(ORD(word), shift))); Put(row, w + 1, BITS(ASR(ORD(word), 64 - shift)) * {0..shift - 1}) END
+END PutWord;
+
+PROCEDURE EndRow(VAR row: Row);
+BEGIN IF row.word # {} THEN Edges.Fill(row.f, row.u, row.w, row.word) END; row.word := {}; row.w := None; INC(row.u)
+END EndRow;
+
+(* Which of two keys comes first: below 0, 0 or above 0. *)
+PROCEDURE Compare(p: PartsData; a, b: INTEGER): INTEGER;
+VAR i, k, end, order: INTEGER;
+BEGIN
+  i := Vector.Get(p.key, a); end := Vector.Get(p.key, a + 1); k := Vector.Get(p.key, b); order := 0;
+  WHILE (order = 0) & (i < end) DO order := Vector.Get(p.keys, i) - Vector.Get(p.keys, k); INC(i); INC(k) END
+RETURN order
+END Compare;
+
+(* Put the parts in the order of their keys. Of equal ones the first stays first. *)
+PROCEDURE SortParts(VAR p: PartsData);
+VAR run, from, middle, end, i, k, at: INTEGER; first: BOOLEAN;
+BEGIN
+  FOR i := 0 TO p.count - 1 DO Vector.Set(p.sorted, i, i) END; run := 1;
+  WHILE run < p.count DO
+    from := 0;
+    WHILE from < p.count DO
+      middle := from + run; IF middle > p.count THEN middle := p.count END; end := middle + run; IF end > p.count THEN end := p.count END;
+      i := from; k := middle;
+      FOR at := from TO end - 1 DO
+        first := k = end; IF (i < middle) & (k < end) THEN first := Compare(p, Vector.Get(p.sorted, i), Vector.Get(p.sorted, k)) <= 0 END;
+        IF first THEN Vector.Set(p.other, at, Vector.Get(p.sorted, i)); INC(i) ELSE Vector.Set(p.other, at, Vector.Get(p.sorted, k)); INC(k) END
+      END;
+      from := end
+    END;
+    FOR i := 0 TO p.count - 1 DO Vector.Set(p.sorted, i, Vector.Get(p.other, i)) END; run := 2 * run
+  END
+END SortParts;
+
+(* Part c of h, the graph with its parts one after another, was analysed. *)
+PROCEDURE Remember(VAR p: PartsData; c: INTEGER; a: Analysis);
+VAR i, n, w: INTEGER; walk: Edges.Walk; word: SET;
+BEGIN
+  n := Graph.Order(a.form); Fits(p, p.keys, 1); IF p.status = Ok THEN Vector.Add(p.keys, n) END;
+  FOR i := 0 TO n - 1 DO
+    Edges.StartRow(a.form, i, 0, walk);
+    WHILE Edges.NextWord(a.form, walk, w, word) DO Fits(p, p.keys, 3); IF p.status = Ok THEN Vector.Add(p.keys, w); AddHalves(p.keys, ORD(word)) END END;
+    Fits(p, p.keys, 1); IF p.status = Ok THEN Vector.Add(p.keys, None) END
+  END;
+  Fits(p, p.keys, 2 * List.Count(a.colours)); Fits(p, p.images, 2 * List.Count(a.images)); Fits(p, p.ends, a.generators); Fits(p, p.factors, List.Count(a.factors));
+  IF p.status = Ok THEN
+    FOR i := 0 TO List.Count(a.colours) - 1 DO AddHalves(p.keys, List.Get(a.colours, i)) END;
+    FOR i := 0 TO List.Count(a.images) - 1 DO AddHalves(p.images, List.Get(a.images, i)) END;
+    FOR i := 1 TO a.generators DO Vector.Add(p.ends, p.images.count - 2 * (List.Count(a.images) - List.Get(a.starts, i))) END;
+    FOR i := 0 TO List.Count(a.factors) - 1 DO Vector.Add(p.factors, List.Get(a.factors, i)) END;
+    FOR i := 0 TO n - 1 DO
+      w := Vector.Get(p.from, c) + i; Vector.Set(p.place, w, List.Get(a.places, i)); Vector.Set(p.inverse, Vector.Get(p.from, c) + List.Get(a.places, i), w);
+      Vector.Set(p.root, w, Vector.Get(p.from, c) + List.Get(a.orbits, i))
+    END;
+    Vector.Set(p.key, c + 1, p.keys.count); Vector.Set(p.image, c + 1, p.ends.count); Vector.Set(p.factor, c + 1, p.factors.count)
+  END
+END Remember;
+
+(* Analyse the parts of p.g. The steps are those left. *)
+PROCEDURE AnalyseParts(VAR p: PartsData; colours, parts: List.List; memory: INTEGER);
+VAR c, v, u, n, w, at: INTEGER; places, shades, none: List.List; h: Graph.Graph; walk: Edges.Walk; word: SET; row, fresh: Row; a, empty: Analysis;
+BEGIN
+  FOR v := 0 TO p.order - 1 DO c := List.Get(parts, v); Vector.Set(p.from, c + 1, Vector.Get(p.from, c + 1) + 1) END;
+  FOR c := 1 TO p.count DO Vector.Set(p.from, c, Vector.Get(p.from, c) + Vector.Get(p.from, c - 1)); Vector.Set(p.other, c - 1, Vector.Get(p.from, c - 1)) END;
+  FOR v := 0 TO p.order - 1 DO
+    c := List.Get(parts, v); at := Vector.Get(p.other, c); Vector.Set(p.other, c, at + 1); Vector.Set(p.vertex, at, v); Vector.Set(p.position, v, at); List.Add(places, at)
+  END;
+  Graph.Relabel(p.g, places, h); c := 0;
+  WHILE (p.status = Ok) & (c < p.count) DO
+    at := Vector.Get(p.from, c); n := Vector.Get(p.from, c + 1) - at; row := fresh; Edges.StartFill(n, Graph.IsDirected(h), row.f);
+    FOR u := at TO at + n - 1 DO
+      Edges.StartRow(h, u, at DIV 64, walk); WHILE Edges.NextWord(h, walk, w, word) DO PutWord(row, 64 * w - at, word) END; EndRow(row)
+    END;
+    a := empty; Edges.Finish(row.f, a.graph); shades := none;
+    IF List.Count(colours) > 0 THEN FOR u := at TO at + n - 1 DO List.Add(shades, List.Get(colours, Vector.Get(p.vertex, u))) END END;
+    IF n = 1 THEN                                      (* nothing to search *)
+      a.form := a.graph; a.colours := shades; List.Add(a.places, 0); List.Add(a.orbits, 0); List.Add(a.starts, 0)
+    ELSE p.status := AnalyseWhole(a.graph, shades, p.steps, memory - 4 * (p.keys.count + p.images.count), a); DEC(p.steps, a.steps)
+    END;
+    IF p.status = Ok THEN Remember(p, c, a) END; INC(c)
+  END
+END AnalyseParts;
+
+(* Add generators that take each vertex v of a kind to one of the next part of
+   it: with "all" those of the last part to the first, and otherwise of the first
+   two only, which are exchanged. The kind has the vertices from place "at" on. *)
+PROCEDURE Exchange(p: PartsData; parts: List.List; at, end, first: INTEGER; all: BOOLEAN; VAR a: Analysis);
+VAR i, v, c, to, second: INTEGER;
+BEGIN
+  second := Vector.Get(p.next, first);
+  FOR i := at TO end - 1 DO
+    v := Vector.Get(p.ordered, i); c := List.Get(parts, v);
+    IF all OR (c = first) OR (c = second) THEN
+      IF all OR (c = first) THEN to := Vector.Get(p.next, c) ELSE to := first END;
+      to := Vector.Get(p.vertex, Vector.Get(p.inverse, Vector.Get(p.from, to) + Vector.Get(p.place, Vector.Get(p.position, v))));
+      List.Add(a.images, v * Half + to)
+    END
+  END;
+  List.Add(a.starts, List.Count(a.images)); INC(a.generators)
+END Exchange;
+
+(* What was found for the parts makes the analysis of the whole. *)
+PROCEDURE Assemble(VAR p: PartsData; parts: List.List; VAR a: Analysis);
+VAR i, k, c, v, w, at, n, q, base, first, end: INTEGER; row: Row;
+BEGIN
+  (* Kinds: their first part, the next one in a circle, and where their vertices begin in the form. *)
+  base := 0; i := 0;
+  WHILE i < p.count DO
+    first := Vector.Get(p.sorted, i); n := Vector.Get(p.from, first + 1) - Vector.Get(p.from, first); k := i; Vector.Set(p.other, first, base); c := first; end := i;
+    WHILE (k < p.count) & (end = i) DO
+      IF Compare(p, first, Vector.Get(p.sorted, k)) = 0 THEN
+        Vector.Set(p.next, c, Vector.Get(p.sorted, k)); c := Vector.Get(p.sorted, k); Vector.Set(p.first, c, first); Vector.Set(p.base, c, base); INC(base, n); INC(k)
+      ELSE end := k
+      END
+    END;
+    Vector.Set(p.next, c, first); i := k
+  END;
+  FOR v := 0 TO p.order - 1 DO                       (* the vertices of each kind, in order *)
+    c := List.Get(parts, v); q := Vector.Get(p.position, v); List.Add(a.places, Vector.Get(p.base, c) + Vector.Get(p.place, q));
+    first := Vector.Get(p.first, c); at := Vector.Get(p.other, first); Vector.Set(p.other, first, at + 1); Vector.Set(p.ordered, at, v)
+  END;
+  Edges.StartFill(p.order, Graph.IsDirected(p.g), row.f); row.w := None;
+  FOR i := 0 TO p.count - 1 DO
+    c := Vector.Get(p.sorted, i); at := Vector.Get(p.key, c); n := Vector.Get(p.keys, at); INC(at); base := Vector.Get(p.base, c);
+    FOR k := 1 TO n DO
+      w := Vector.Get(p.keys, at); INC(at);
+      WHILE w # None DO PutWord(row, 64 * w + base, BITS(Halves(p.keys, at))); w := Vector.Get(p.keys, at + 2); INC(at, 3) END; EndRow(row)
+    END;
+    WHILE at < Vector.Get(p.key, c + 1) DO List.Add(a.colours, Halves(p.keys, at)); INC(at, 2) END;
+    FOR k := Vector.Get(p.factor, c) TO Vector.Get(p.factor, c + 1) - 1 DO List.Add(a.factors, Vector.Get(p.factors, k)) END
+  END;
+  Edges.Finish(row.f, a.form); List.Add(a.starts, 0); i := 0;
+  WHILE i < p.count DO
+    first := Vector.Get(p.sorted, i); at := Vector.Get(p.base, first); n := Vector.Get(p.from, first + 1) - Vector.Get(p.from, first);
+    FOR k := Vector.Get(p.image, first) TO Vector.Get(p.image, first + 1) - 1 DO                 (* the generators of the first part *)
+      q := 0; IF k > 0 THEN q := Vector.Get(p.ends, k - 1) END;
+      WHILE q < Vector.Get(p.ends, k) DO
+        v := Halves(p.images, q); INC(q, 2);
+        List.Add(a.images, Vector.Get(p.vertex, Vector.Get(p.from, first) + v DIV Half) * Half + Vector.Get(p.vertex, Vector.Get(p.from, first) + v MOD Half))
+      END;
+      List.Add(a.starts, List.Count(a.images)); INC(a.generators)
+    END;
+    c := first; k := 0; REPEAT INC(k); IF k > 1 THEN List.Add(a.factors, k) END; c := Vector.Get(p.next, c) UNTIL c = first;
+    IF k > 1 THEN Exchange(p, parts, at, at + k * n, first, FALSE, a) END;
+    IF k > 2 THEN Exchange(p, parts, at, at + k * n, first, TRUE, a) END;  (* LIMITS.md#counts-of-the-method *)
+    INC(i, k);
+    (* Vertices of the kind are in one orbit if they stand for vertices of the first part in one orbit. They come in order, so the first is the least. *)
+    FOR q := at TO at + k * n - 1 DO
+      v := Vector.Get(p.ordered, q); w := Vector.Get(p.root, Vector.Get(p.inverse, Vector.Get(p.from, first) + Vector.Get(p.place, Vector.Get(p.position, v))));
+      IF Vector.Get(p.least, w) = 0 THEN Vector.Set(p.least, w, v + 1) END; Vector.Set(p.orbit, v, Vector.Get(p.least, w) - 1)
+    END
+  END;
+  FOR v := 0 TO p.order - 1 DO List.Add(a.orbits, Vector.Get(p.orbit, v)) END
+END Assemble;
+
+(* The same as AnalyseWhole, for a graph with so many parts. *)
+PROCEDURE AnalyseSplit(g: Graph.Graph; colours, parts: List.List; count, steps, memory: INTEGER; VAR analysis: Analysis): INTEGER;
+VAR p: POINTER TO PartsData; new: Analysis; status: INTEGER;
+BEGIN
+  NEW(p); status := NoMemory;
+  IF p # NIL THEN
+    p.status := Ok; p.g := g; p.order := Graph.Order(g); p.count := count; p.steps := steps - p.order; IF p.steps < 0 THEN p.status := Unfinished END;
+    Zeros(p^, p.vertex, p.order); Zeros(p^, p.position, p.order); Zeros(p^, p.place, p.order); Zeros(p^, p.inverse, p.order); Zeros(p^, p.root, p.order);
+    Zeros(p^, p.least, p.order); Zeros(p^, p.orbit, p.order); Zeros(p^, p.ordered, p.order);
+    Zeros(p^, p.from, count + 1); Zeros(p^, p.key, count + 1); Zeros(p^, p.image, count + 1); Zeros(p^, p.factor, count + 1);
+    Zeros(p^, p.sorted, count); Zeros(p^, p.other, count); Zeros(p^, p.next, count); Zeros(p^, p.first, count); Zeros(p^, p.base, count);
+    IF p.status = Ok THEN AnalyseParts(p^, colours, parts, memory) END;
+    IF p.status = Ok THEN
+      SortParts(p^); Assemble(p^, parts, new); new.graph := g; new.given := colours; new.steps := steps - p.steps;
+      IF ~IsIsomorphism(g, new.form, new.places) THEN p.status := Internal ELSIF ~KeepsColours(colours, new.colours, new.places) THEN p.status := Internal END
+    END;
+    status := p.status;
+    Vector.Free(p.vertex); Vector.Free(p.position); Vector.Free(p.place); Vector.Free(p.inverse); Vector.Free(p.root); Vector.Free(p.least); Vector.Free(p.orbit); Vector.Free(p.ordered);
+    Vector.Free(p.from); Vector.Free(p.key); Vector.Free(p.image); Vector.Free(p.factor); Vector.Free(p.sorted); Vector.Free(p.other); Vector.Free(p.next); Vector.Free(p.first); Vector.Free(p.base);
+    Vector.Free(p.keys); Vector.Free(p.images); Vector.Free(p.ends); Vector.Free(p.factors); FREE(p);
+    IF status = Ok THEN analysis := new END
+  END
+RETURN status
+END AnalyseSplit;
+
+(** The same as Analyse, within limits, and with a colour for each vertex, which every renaming must keep. A colour can be any
+    INTEGER. An empty list means none. *)
+PROCEDURE AnalyseWithin*(g: Graph.Graph; colours: List.List; limits: Limits; VAR analysis: Analysis): INTEGER;
+VAR parts: List.List; status, count: INTEGER;
+BEGIN
+  ASSERT((List.Count(colours) = 0) OR (List.Count(colours) = Graph.Order(g)));
+  IF PerVertex * Graph.Order(g) > limits.memory THEN status := TooLarge
+  ELSE
+    count := Graph.Components(g, parts);
+    IF count > 1 THEN status := AnalyseSplit(g, colours, parts, count, Arrays.Allowed(limits.steps), limits.memory - PerVertex * Graph.Order(g), analysis)
+    ELSE status := AnalyseWhole(g, colours, Arrays.Allowed(limits.steps), limits.memory, analysis)
+    END
+  END
+RETURN status
+END AnalyseWithin;
+(** Analyse g without colours: its canonical form, its automorphisms and their number. The analysis is unchanged unless the status is
+    Ok. The limits are those of Defaults. *)
+PROCEDURE Analyse*(g: Graph.Graph; VAR analysis: Analysis): INTEGER;
+VAR limits: Limits; none: List.List;
+BEGIN Defaults(limits)
+RETURN AnalyseWithin(g, none, limits, analysis)
+END Analyse;
+
+(** Automorphism number i, from 0 to generators - 1, as a renaming. *)
+PROCEDURE Generator*(analysis: Analysis; i: INTEGER; VAR mapping: List.List);
+VAR v, at, end, image: INTEGER; new: List.List;
+BEGIN
+  ASSERT((i >= 0) & (i < analysis.generators)); at := List.Get(analysis.starts, i); end := List.Get(analysis.starts, i + 1); image := 0; IF at < end THEN image := List.Get(analysis.images, at) END;
+  FOR v := 0 TO Graph.Order(analysis.form) - 1 DO
+    IF (at < end) & (image DIV Half = v) THEN List.Add(new, image MOD Half); INC(at); IF at < end THEN image := List.Get(analysis.images, at) END ELSE List.Add(new, v) END
+  END;
+  mapping := new
+END Generator;
+
+(* The product of the factors from first to last. *)
+PROCEDURE Product(factors: List.List; first, last: INTEGER; VAR result: BigNum.Integer);
+VAR other: BigNum.Integer; middle: INTEGER;
+BEGIN
+  IF first > last THEN BigNum.FromInteger(1, result)
+  ELSIF first = last THEN BigNum.FromInteger(List.Get(factors, first), result)
+  ELSE middle := (first + last) DIV 2; Product(factors, first, middle, result); Product(factors, middle + 1, last, other); BigNum.Multiply(result, other, result)
+  END
+END Product;
+
+(** The number of automorphisms in decimal. It can have millions of digits. *)
+PROCEDURE GroupOrder*(analysis: Analysis): STRING;
+VAR order: BigNum.Integer;
+BEGIN Product(analysis.factors, 0, List.Count(analysis.factors) - 1, order)
+RETURN BigNum.Format(order)
+END GroupOrder;
+
+(** TRUE if the two analysed graphs are the same but for the names. Then mapping
+    is the renaming that turns the first into the second, and was checked. *)
+PROCEDURE Match*(a, b: Analysis; VAR mapping: List.List): BOOLEAN;
+VAR from: Layers.Layers; v: INTEGER; new: List.List; same: BOOLEAN;
+BEGIN
+  same := Graph.Equal(a.form, b.form) & List.Equal(a.colours, b.colours);
+  IF same THEN
+    FOR v := 0 TO List.Count(b.places) - 1 DO Layers.Change(from, List.Get(b.places, v), BITS(v), {}) END;
+    FOR v := 0 TO List.Count(a.places) - 1 DO List.Add(new, ORD(Layers.Get(from, List.Get(a.places, v)))) END;
+    ASSERT(IsIsomorphism(a.graph, b.graph, new) & KeepsColours(a.given, b.given, new)); mapping := new
+  END
+RETURN same
+END Match;
+
+(** Ok: mapping is a renaming that turns g into h, and was checked. Different:
+    there is none. For vertices with colours use AnalyseWithin and Match. *)
+PROCEDURE Isomorphic*(g, h: Graph.Graph; VAR mapping: List.List): INTEGER;
+VAR a, b: Analysis; status: INTEGER;
+BEGIN
+  IF (Graph.Order(g) # Graph.Order(h)) OR (Graph.IsDirected(g) # Graph.IsDirected(h)) OR (Graph.EdgeCount(g) # Graph.EdgeCount(h)) THEN status := Different
+  ELSE
+    status := Analyse(g, a); IF status = Ok THEN status := Analyse(h, b) END;
+    IF status = Ok THEN IF ~Match(a, b, mapping) THEN status := Different END END
+  END
+RETURN status
+END Isomorphic;
+END Numbers.Symmetry.

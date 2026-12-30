@@ -1,0 +1,78 @@
+MODULE Constants;
+(* The constants in Wide.ob, Kernel.ob and Integrals.ob of src/Numbers/Internal, by their names there. *)
+IMPORT Math, Text, L := Long, F := Functions, I := Integrals;
+TYPE Number = L.Number;
+VAR zero: Number; known: BOOLEAN;      (* where the digamma function is 0 *)
+
+(* The digamma function at x (k = 0), or its k-th derivative there over k!, by the
+   recurrence up to x + 40 and the asymptotic series. *)
+PROCEDURE Psi(k: INTEGER; x: Number; VAR r: Number);
+VAR s, t, u, y, q, one: Number; i, j: INTEGER;
+
+  PROCEDURE Power(y: Number; k: INTEGER; VAR r: Number);      (* y^-k *)
+  VAR i: INTEGER; one: Number;
+  BEGIN L.FromInt(1, one); L.Copy(one, r); FOR i := 1 TO k DO L.Multiply(r, y, r) END; L.Divide(one, r, r) END Power;
+
+BEGIN
+  L.FromInt(1, one); L.FromInt(0, s); L.Copy(x, y);
+  FOR i := 1 TO 40 DO Power(y, k + 1, t); L.Add(s, t, s); L.Add(y, one, y) END;
+  IF k = 0 THEN
+    L.Ln(y, t); L.Subtract(t, s, s); Power(y, 1, t); L.Scale(t, -1, t); L.Subtract(s, t, s);
+    FOR j := 1 TO 49 DO F.Bernoulli(j, t); L.Over(t, 2 * j, t); Power(y, 2 * j, u); L.Multiply(t, u, t); L.Subtract(s, t, s) END
+  ELSE      (* 1 / (k y^k) + 1 / (2 y^(k + 1)) + sum of B(2 j) (2 j + k - 1)! / ((2 j)! k! y^(2 j + k)) *)
+    Power(y, k, t); L.Over(t, k, t); L.Add(s, t, s); Power(y, k + 1, t); L.Scale(t, -1, t); L.Add(s, t, s);
+    FOR j := 1 TO 49 DO
+      L.Copy(one, q); FOR i := 1 TO k - 1 DO L.Times(q, 2 * j + i, q); L.Over(q, i, q) END; L.Over(q, k, q);
+      F.Bernoulli(j, t); L.Multiply(q, t, q); Power(y, 2 * j + k, u); L.Multiply(q, u, q); L.Add(s, q, s)
+    END;
+    IF ~ODD(k) THEN L.Negate(s) END
+  END;
+  L.Copy(s, r)
+END Psi;
+
+PROCEDURE Zero(VAR r: Number);
+VAR a, b: Number; i: INTEGER;
+BEGIN
+  IF ~known THEN L.FromReal(1.4616321449683622, zero); FOR i := 1 TO 7 DO Psi(0, zero, a); Psi(1, zero, b); L.Divide(a, b, a); L.Subtract(zero, a, zero) END; known := TRUE END;
+  L.Copy(zero, r)
+END Zero;
+
+(* Node i of the rule of Gauss and Legendre with 20 points, or its weight. *)
+PROCEDURE Legendre(i: INTEGER; weight: BOOLEAN; VAR r: Number);
+VAR x, p, q, t, u, d, one: Number; k, step: INTEGER;
+BEGIN
+  L.FromInt(1, one); L.FromReal(Math.Cos(3.141592653589793 * (FLT(i) + 0.75) / 20.5), x);
+  FOR step := 1 TO 8 DO
+    L.Copy(one, p); L.Copy(x, q);
+    FOR k := 2 TO 20 DO L.Multiply(x, q, t); L.Times(t, 2 * k - 1, t); L.Times(p, k - 1, u); L.Subtract(t, u, t); L.Over(t, k, t); L.Copy(q, p); L.Copy(t, q) END;
+    L.Multiply(x, q, t); L.Subtract(t, p, t); L.Times(t, 20, t); L.Multiply(x, x, u); L.Subtract(u, one, u); L.Divide(t, u, d);
+    IF step < 8 THEN L.Divide(q, d, t); L.Subtract(x, t, x) END
+  END;
+  IF weight THEN L.Negate(u); L.Multiply(u, d, u); L.Multiply(u, d, u); L.FromInt(2, t); L.Divide(t, u, r) ELSE L.Copy(x, r) END
+END Legendre;
+
+(* Entry i of a table, or the constant of this name with i = 0. *)
+PROCEDURE Value*(name: STRING; i: INTEGER; VAR r: Number): BOOLEAN;
+VAR k, old: INTEGER; found: BOOLEAN; a: Number;
+BEGIN
+  old := L.Digits(120); found := TRUE; L.FromInt(1, a);
+  IF name = "Pi" THEN L.Pi(r) ELSIF name = "Ln2" THEN L.FromInt(2, r); L.Ln(r, r) ELSIF name = "Ln10" THEN L.FromInt(10, r); L.Ln(r, r)
+  ELSIF name = "Euler" THEN F.Euler(r) ELSIF name = "HalfLn2Pi" THEN L.Pi(r); L.Scale(r, 1, r); L.Ln(r, r); L.Scale(r, -1, r) ELSIF name = "SqrtPi" THEN L.Pi(r); L.Sqrt(r, r)
+  ELSIF name = "Zero" THEN Zero(r) ELSIF name = "EiZero" THEN I.EiZero(r)
+  ELSIF name = "turns" THEN      (* 30 bits of 2 / pi, after 30 i bits *)
+    k := L.Digits(480); L.Pi(r); L.FromInt(2, a); L.Divide(a, r, r); L.FromInt(0, a);
+    FOR k := 0 TO i DO L.Subtract(r, a, r); L.Scale(r, 30, r); L.FromInt(L.Floor(r), a) END; L.Copy(a, r)
+  ELSIF name = "factor" THEN L.Copy(a, r); FOR k := 1 TO i DO L.Over(r, k, r) END
+  ELSIF name = "zeta" THEN IF i = 0 THEN L.FromInt(0, r) ELSIF i = 1 THEN F.Euler(r); L.Subtract(a, r, r) ELSE F.Zeta(i, r); L.Subtract(r, a, r); L.Over(r, i, r) END
+  ELSIF name = "stirling" THEN F.Bernoulli(i + 1, r); L.Over(r, (2 * i + 2) * (2 * i + 1), r)
+  ELSIF name = "bernoulli" THEN F.Bernoulli(i + 1, r)
+  ELSIF name = "psi" THEN Zero(a); Psi(i + 1, a, r)
+  ELSIF (name = "node") OR (name = "weight") THEN Legendre(i, name = "weight", r)
+  ELSE found := FALSE
+  END;
+  L.Keep(old)
+RETURN found
+END Value;
+
+BEGIN known := FALSE
+END Constants.

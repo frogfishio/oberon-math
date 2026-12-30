@@ -1,0 +1,476 @@
+(** Breaks symmetry: when a formula says the same about several objects, such as
+    pigeons or the vertices of a graph, only one order of them needs a search.
+    Sort asks that the objects come in order of one variable each, those where
+    it is true first. That a swap of two neighbours changes nothing is checked
+    clause by clause, never taken on trust.
+    Every model of the new formula is one of the original. When there is none,
+    FullProof turns a proof for the new formula into one for the original: a
+    plain DRAT proof that Numbers.Proof, or any other checker, reads as it is.
+
+    How that proof goes: it sorts the objects by insertion. A step looks at two
+    neighbours with the keys a and b. A new variable s says that they are in the
+    wrong order, ~a & b. Each variable x that the swap exchanges with y gets a
+    new name that means "if s then y else x". Each clause then holds in the new
+    names: if s is false it is the old clause, and if s is true it is the clause
+    that the swap makes of it, which is there because of the symmetry. *)
+MODULE Numbers.Breaking;
+IMPORT Common := Numbers, Sentences := Numbers.Text, Numbers.List, Numbers.Internal.Vector, F := Numbers.Formula, Numbers.SAT, Numbers.Proof;
+
+CONST
+  (** The call did what it says. With any other status its results are unchanged, unless their description says more. *)
+  Ok* = Common.Ok;
+  (** Swapping two neighbours changes the formula. *)
+  NotInterchangeable* = 48;
+  (** The proof would get more than MaxLines lines or too many variables, the clauses need more room than can be counted, or the new ones do not fit
+      into Formula.MaxLength. *)
+  TooLarge* = Common.TooLarge;
+  (** There is no memory to compare the clauses. If FullProof, or the proof of Solve, cannot grow, the program traps: see SAT.NoMemory. *)
+  NoMemory* = Common.NoMemory;
+  (* STOPGAP: the whole proof is one STRING, which traps when it cannot grow. A proof that is given out in parts replaces it. *)
+  (** The longest proof that FullProof writes, in lines. Sort refuses an order that would need more. *)
+  MaxLines* = 20000000;  (* LIMITS.md#lines-of-a-sorted-proof *)
+
+TYPE
+  (** A formula and the orders asked for. A plain value. *)
+  Order* = RECORD
+    original, formula: F.Formula;
+    sorts: List.List;                              (* for each: count, width, key, length of the formula before it *)
+    tables: List.List;                             (* the objects of all sorts *)
+    lines, fresh: INTEGER                          (* of the proof: its lines and its new variables *)
+  END;
+
+  Work = RECORD
+    clauses: Vector.Vector;                        (* each: size, the next one with its hash, literals without repeats *)
+    bucket, mark: Vector.Vector;                   (* mark: for each literal, the last search that asked for it *)
+    partner: Vector.Vector;                        (* for each variable: what the swap makes of it, or 0 for itself *)
+    moved: Vector.Vector;                          (* the variables that a swap moves *)
+    name, base: Vector.Vector;                     (* the name of each variable in the proof now, and before this sort *)
+    old: Vector.Vector;                            (* the names before this step, in the order of moved *)
+    variables, buckets, stamp, fresh, s: INTEGER;
+    full: BOOLEAN; refusal: INTEGER;                (* no room any more, and why *)
+    text: STRING; block: ARRAY 4096 OF CHAR; used: INTEGER  (* LIMITS.md#blocks-of-text-and-bytes *)
+  END;
+  Worker = POINTER TO Work;
+
+(** What a status of this module means, in a sentence for a person. *)
+PROCEDURE Describe*(status: INTEGER): STRING;
+VAR text: STRING;
+BEGIN
+  IF status = Ok THEN text := "The objects can be sorted."
+  ELSIF status = NotInterchangeable THEN text := "The formula is not the same after two neighbours are swapped."
+  ELSIF status = TooLarge THEN text := "The formula is too large, or the proof would be too long."
+  ELSE text := Sentences.Describe(status)
+  END
+RETURN text
+END Describe;
+
+(* ---- Memory ---- *)
+
+PROCEDURE Add(VAR w: Work; VAR v: Vector.Vector; value: INTEGER);
+BEGIN IF ~w.full THEN IF Vector.Reserve(v, v.count + 1) THEN Vector.Add(v, value) ELSE w.full := TRUE; w.refusal := Vector.Refusal(v.count + 1) END END
+END Add;
+
+PROCEDURE Fill(VAR w: Work; VAR v: Vector.Vector; count: INTEGER);
+BEGIN WHILE ~w.full & (v.count < count) DO Add(w, v, 0) END
+END Fill;
+
+PROCEDURE Close(w: Worker);
+BEGIN
+  Vector.Free(w.clauses); Vector.Free(w.bucket); Vector.Free(w.mark); Vector.Free(w.partner); Vector.Free(w.moved);
+  Vector.Free(w.name); Vector.Free(w.base); Vector.Free(w.old); FREE(w)
+END Close;
+
+(* ---- Clauses ---- *)
+
+PROCEDURE Side(literal: INTEGER): INTEGER;         (* a cell for each literal *)
+BEGIN IF literal < 0 THEN literal := 1 - 2 * literal ELSE literal := 2 * literal END
+RETURN literal
+END Side;
+
+PROCEDURE Hash(literal: INTEGER): INTEGER;         (* added up over a clause, so that order does not count *)
+VAR side: INTEGER;
+BEGIN side := Side(literal)
+RETURN (side * 7919 + 13) MOD 1000003 * 5 + side
+END Hash;
+
+(* What the swap makes of a literal. *)
+PROCEDURE Image(VAR w: Work; literal: INTEGER): INTEGER;
+VAR other: INTEGER;
+BEGIN
+  other := Vector.Get(w.partner, ABS(literal));
+  IF other # 0 THEN IF literal < 0 THEN literal := -other ELSE literal := other END END
+RETURN literal
+END Image;
+
+PROCEDURE Moves(VAR w: Work; c: INTEGER): BOOLEAN;
+VAR i: INTEGER; moves: BOOLEAN;
+BEGIN
+  moves := FALSE; i := c + 2;
+  WHILE ~moves & (i < c + 2 + Vector.Get(w.clauses, c)) DO moves := Image(w, Vector.Get(w.clauses, i)) # Vector.Get(w.clauses, i); INC(i) END  (* LIMITS.md#counts-of-the-method *)
+RETURN moves
+END Moves;
+
+PROCEDURE Next(VAR w: Work; c: INTEGER): INTEGER;
+RETURN c + 2 + Vector.Get(w.clauses, c)
+END Next;
+
+(* Take over the literals of f up to end. *)
+PROCEDURE Load(VAR w: Work; f: F.Formula; end: INTEGER);
+VAR i, c, size, hash, literal, b: INTEGER;
+BEGIN
+  w.variables := F.Variables(f); w.buckets := 16 + F.Clauses(f); w.clauses.count := 0; w.bucket.count := 0; w.stamp := 1;
+  w.mark.count := 0; w.partner.count := 0; w.moved.count := 0;
+  Fill(w, w.bucket, w.buckets); Fill(w, w.mark, 2 * w.variables + 2); Fill(w, w.partner, w.variables + 1);
+  i := 0;
+  WHILE ~w.full & (i < end) DO
+    c := w.clauses.count; Add(w, w.clauses, 0); Add(w, w.clauses, 0); size := 0; hash := 0; INC(w.stamp); literal := F.Literal(f, i); INC(i);
+    WHILE literal # 0 DO
+      IF Vector.Get(w.mark, Side(literal)) # w.stamp THEN Vector.Set(w.mark, Side(literal), w.stamp); INC(size); hash := hash + Hash(literal); Add(w, w.clauses, literal) END;
+      literal := F.Literal(f, i); INC(i)
+    END;
+    IF ~w.full THEN
+      b := hash MOD w.buckets; Vector.Set(w.clauses, c, size); Vector.Set(w.clauses, c + 1, Vector.Get(w.bucket, b)); Vector.Set(w.bucket, b, c + 1)
+    END
+  END
+END Load;
+
+(* The swap makes a clause of the formula out of clause c. *)
+PROCEDURE HasImage(VAR w: Work; c: INTEGER): BOOLEAN;
+VAR i, size, hash, d: INTEGER; found: BOOLEAN;
+BEGIN
+  size := Vector.Get(w.clauses, c); hash := 0; INC(w.stamp);
+  FOR i := c + 2 TO c + 1 + size DO d := Image(w, Vector.Get(w.clauses, i)); hash := hash + Hash(d); Vector.Set(w.mark, Side(d), w.stamp) END;
+  d := Vector.Get(w.bucket, hash MOD w.buckets) - 1; found := FALSE;
+  WHILE ~found & (d >= 0) DO
+    IF Vector.Get(w.clauses, d) = size THEN
+      i := 0; WHILE (i < size) & (Vector.Get(w.mark, Side(Vector.Get(w.clauses, d + 2 + i))) = w.stamp) DO INC(i) END; found := i = size
+    END;
+    d := Vector.Get(w.clauses, d + 1) - 1
+  END
+RETURN found
+END HasImage;
+
+(* ---- Swaps ---- *)
+
+(* The swap of the objects in rows i and i + 1, which start at "from" in the
+   table. FALSE if it makes two things of one variable. *)
+PROCEDURE SetSwap(VAR w: Work; table: List.List; from, width, i: INTEGER): BOOLEAN;
+VAR c, x, y, was: INTEGER; good: BOOLEAN;
+
+  PROCEDURE Pair(x, y: INTEGER);
+  BEGIN
+    was := Vector.Get(w.partner, x);
+    IF was = 0 THEN Vector.Set(w.partner, x, y); Add(w, w.moved, x) ELSIF was # y THEN good := FALSE END
+  END Pair;
+
+BEGIN
+  FOR c := 0 TO w.moved.count - 1 DO Vector.Set(w.partner, Vector.Get(w.moved, c), 0) END; w.moved.count := 0; good := TRUE;
+  FOR c := 0 TO width - 1 DO
+    x := List.Get(table, from + i * width + c); y := List.Get(table, from + (i + 1) * width + c);
+    IF (x # 0) & (y # 0) & (x # y) THEN Pair(x, y); Pair(y, x) END
+  END
+RETURN good
+END SetSwap;
+
+(* How many clauses the swap moves, or -1 if one of them becomes a clause that
+   is not there. *)
+PROCEDURE Moved(VAR w: Work): INTEGER;
+VAR c, count: INTEGER;
+BEGIN
+  c := 0; count := 0;
+  WHILE (count >= 0) & (c < w.clauses.count) DO
+    IF Moves(w, c) THEN IF HasImage(w, c) THEN INC(count) ELSE count := -1 END END; c := Next(w, c)
+  END
+RETURN count
+END Moved;
+
+(* ---- Asking for an order ---- *)
+
+(** No order yet: the formula is f. *)
+PROCEDURE Start*(f: F.Formula; VAR b: Order);
+VAR new: Order;
+BEGIN new.original := f; new.formula := f; b := new
+END Start;
+
+(** Ask that count objects come in order. The table has a row for each of them,
+    and in it the variables that belong to the object, or 0 where there is none.
+    Swapping two objects exchanges the variables in the same place of their rows
+    and leaves alone what stands opposite a 0. The variable at place "key", from
+    0, is the one that decides: objects for which it is true come first.
+    Another Sort may follow if the formula with this order is still the same
+    after its swaps.
+    NotInterchangeable: the swap of row "at", from 0, and the next one changes the
+    formula, or the table gives no clear swap. Otherwise "at" is -1. Unless the
+    status is Ok, b is unchanged.
+    A table that is not made of count rows, a variable that the formula does not
+    have, and an object without a key are programming errors and trap. So does
+    a help variable as a key, one that AtMost or its like took for itself: call
+    Formula.Adopt before Start if you mean it. Elsewhere in a row it may stand,
+    and must if the swap exchanges it. *)
+PROCEDURE Sort*(VAR b: Order; table: List.List; count, key: INTEGER; VAR at: INTEGER): INTEGER;
+VAR w: Worker; width, i, j, x, moved, lines, fresh, status: INTEGER; good: BOOLEAN; new: Order;
+BEGIN
+  ASSERT(count >= 1); ASSERT(List.Count(table) MOD count = 0); width := List.Count(table) DIV count; ASSERT((key >= 0) & (key < width));
+  FOR i := 0 TO List.Count(table) - 1 DO x := List.Get(table, i); ASSERT((x >= 0) & (x <= F.Variables(b.formula)) & ((x > 0) OR (i MOD width # key))) END;
+  at := -1; status := Ok; NEW(w); lines := b.lines; fresh := b.fresh;
+  IF w = NIL THEN status := NoMemory
+  ELSE
+    Load(w^, b.formula, F.Length(b.formula)); i := 0;
+    WHILE ~w.full & (status = Ok) & (i < count - 1) DO
+      good := SetSwap(w^, table, 0, width, i);
+      IF good & ~w.full THEN
+        FOR j := 0 TO count - 1 DO                     (* it exchanges their two keys and no other one *)
+          x := List.Get(table, j * width + key);
+          IF j = i THEN good := good & (Vector.Get(w.partner, x) = List.Get(table, (j + 1) * width + key))
+          ELSIF (j # i + 1) & (Image(w^, x) # x) THEN good := FALSE
+          END
+        END;
+        IF good THEN moved := Moved(w^); good := moved >= 0 END;
+        IF good THEN                                   (* insertion makes this swap count - 1 - i times *)
+          lines := lines + (count - 1 - i) * (4 * moved + 8 * w.moved.count + 9); fresh := fresh + (count - 1 - i) * (w.moved.count + 1);
+          IF (lines > MaxLines) OR (fresh > F.MaxVariables - F.Variables(b.formula)) THEN status := TooLarge END
+        END
+      END;
+      IF ~good THEN status := NotInterchangeable; at := i END; INC(i)
+    END;
+    lines := lines + 9 * (count - 1) * (count - 2) DIV 2;
+    IF (status = Ok) & ((lines > MaxLines) OR (F.Length(b.formula) > F.MaxLength - 3 * (count - 1))) THEN status := TooLarge END;  (* a clause of two literals. LIMITS.md#counts-of-the-method *)
+    IF w.full THEN status := w.refusal; at := -1 END; Close(w)
+  END;
+  IF status = Ok THEN
+    new := b; new.lines := lines; new.fresh := fresh;
+    List.Add(new.sorts, count); List.Add(new.sorts, width); List.Add(new.sorts, key); List.Add(new.sorts, F.Length(b.formula));
+    List.Append(new.tables, table);
+    FOR i := 0 TO count - 2 DO F.Implies(new.formula, List.Get(table, (i + 1) * width + key), List.Get(table, i * width + key)) END;  (* LIMITS.md#counts-of-the-method *)
+    b := new
+  END
+RETURN status
+END Sort;
+
+(** The original formula, and after its clauses those that ask for the orders. *)
+PROCEDURE Formula*(b: Order; VAR f: F.Formula);
+BEGIN f := b.formula
+END Formula;
+
+(** How many lines FullProof puts before the proof that it is given. *)
+PROCEDURE Lines*(b: Order): INTEGER;
+RETURN b.lines
+END Lines;
+
+(* ---- Writing ---- *)
+
+PROCEDURE Give(VAR text: STRING): STRING;            (* the only reference, so + can extend it in place *)
+VAR result: STRING;
+BEGIN result := text; text := ""
+RETURN result
+END Give;
+
+PROCEDURE Flush(VAR w: Work);
+BEGIN w.block[w.used] := 0X; w.used := 0; w.text := Give(w.text) + STR(w.block)
+END Flush;
+
+PROCEDURE Put(VAR w: Work; c: CHAR);
+BEGIN IF w.used = LEN(w.block) - 1 THEN Flush(w) END; w.block[w.used] := c; INC(w.used)
+END Put;
+
+PROCEDURE PutNumber(VAR w: Work; x: INTEGER);
+VAR ten: INTEGER;
+BEGIN
+  IF x < 0 THEN Put(w, "-"); x := -x END; ten := 1; WHILE x DIV ten >= 10 DO ten := 10 * ten END;  (* LIMITS.md#counts-of-the-method *)
+  WHILE ten > 0 DO Put(w, CHR(ORD("0") + x DIV ten MOD 10)); ten := ten DIV 10 END
+END PutNumber;
+
+PROCEDURE PutLiteral(VAR w: Work; x: INTEGER);
+BEGIN PutNumber(w, x); Put(w, " ")
+END PutLiteral;
+
+PROCEDURE EndLine(VAR w: Work);
+BEGIN Put(w, "0"); Put(w, 0AX)
+END EndLine;
+
+PROCEDURE PutDelete(VAR w: Work);
+BEGIN Put(w, "d"); Put(w, " ")
+END PutDelete;
+
+(* A literal of the formula by its name in the proof. *)
+PROCEDURE Named(VAR w: Work; literal: INTEGER): INTEGER;
+VAR name: INTEGER;
+BEGIN name := Vector.Get(w.name, ABS(literal)); IF literal < 0 THEN name := -name END
+RETURN name
+END Named;
+
+(* ---- One step ---- *)
+
+(* New names for what the swap moves, and s. The old names stay in w.old. *)
+PROCEDURE Rename(VAR w: Work);
+VAR i, v: INTEGER;
+BEGIN
+  w.old.count := 0; INC(w.fresh); w.s := w.fresh;
+  FOR i := 0 TO w.moved.count - 1 DO v := Vector.Get(w.moved, i); Add(w, w.old, Vector.Get(w.name, v)); INC(w.fresh); Vector.Set(w.name, v, w.fresh) END
+END Rename;
+
+(* What s and the new names mean. The new variable comes first in each clause,
+   so that it is RAT. A swap moves variables two by two: partners are next to
+   each other in w.moved. The names a and b are those of the keys. *)
+PROCEDURE Definitions(VAR w: Work; a, b: INTEGER; delete: BOOLEAN);
+VAR i, x, y, new: INTEGER;
+
+  PROCEDURE Three(p, q, r: INTEGER);
+  BEGIN IF delete THEN PutDelete(w) END; PutLiteral(w, p); PutLiteral(w, q); IF r # 0 THEN PutLiteral(w, r) END; EndLine(w)
+  END Three;
+
+BEGIN
+  Three(-w.s, -a, 0); Three(-w.s, b, 0); Three(w.s, a, -b);
+  FOR i := 0 TO w.moved.count - 1 DO
+    x := Vector.Get(w.old, i); y := Vector.Get(w.old, i + 1 - 2 * (i MOD 2)); new := Vector.Get(w.name, Vector.Get(w.moved, i));
+    Three(new, w.s, -x); Three(-new, w.s, x); Three(new, -w.s, -y); Three(-new, -w.s, y)
+  END
+END Definitions;
+
+(* Clause c in the names of now. *)
+PROCEDURE PutClause(VAR w: Work; c: INTEGER);
+VAR i: INTEGER;
+BEGIN FOR i := c + 2 TO Next(w, c) - 1 DO PutLiteral(w, Named(w, Vector.Get(w.clauses, i))) END
+END PutClause;
+
+(* Every clause that moves in the new names: first or s, then without it. *)
+PROCEDURE Derive(VAR w: Work);
+VAR c: INTEGER;
+BEGIN
+  c := 0;
+  WHILE c < w.clauses.count DO
+    IF Moves(w, c) THEN
+      PutClause(w, c); PutLiteral(w, w.s); EndLine(w); PutClause(w, c); EndLine(w); PutDelete(w); PutClause(w, c); PutLiteral(w, w.s); EndLine(w)
+    END;
+    c := Next(w, c)
+  END
+END Derive;
+
+PROCEDURE DeleteClauses(VAR w: Work);
+VAR c: INTEGER;
+BEGIN
+  c := 0; WHILE c < w.clauses.count DO IF Moves(w, c) THEN PutDelete(w); PutClause(w, c); EndLine(w) END; c := Next(w, c) END
+END DeleteClauses;
+
+(* Exchange the old names with the new ones. *)
+PROCEDURE Turn(VAR w: Work);
+VAR i, v, name: INTEGER;
+BEGIN
+  FOR i := 0 TO w.moved.count - 1 DO v := Vector.Get(w.moved, i); name := Vector.Get(w.name, v); Vector.Set(w.name, v, Vector.Get(w.old, i)); Vector.Set(w.old, i, name) END
+END Turn;
+
+(* One sort. The objects 0 to m - 1 are in order when object m is inserted. It
+   is at i + 1 when the step looks at i and i + 1. *)
+PROCEDURE PutSort(VAR w: Work; table: List.List; from, count, width, key: INTEGER);
+VAR m, i, v, fresh: INTEGER;
+
+  PROCEDURE Key(i: INTEGER): INTEGER;
+  RETURN Vector.Get(w.name, List.Get(table, from + i * width + key))
+  END Key;
+
+  PROCEDURE Ordered(i, j: INTEGER);                  (* object i is not after object j *)
+  BEGIN PutLiteral(w, Key(i)); PutLiteral(w, -Key(j))
+  END Ordered;
+
+  PROCEDURE DeriveOrder(i, j: INTEGER);
+  BEGIN Ordered(i, j); PutLiteral(w, w.s); EndLine(w); Ordered(i, j); EndLine(w); PutDelete(w); Ordered(i, j); PutLiteral(w, w.s); EndLine(w)
+  END DeriveOrder;
+
+  PROCEDURE DeleteOrder(i, j: INTEGER);
+  BEGIN PutDelete(w); Ordered(i, j); EndLine(w)
+  END DeleteOrder;
+
+  PROCEDURE Step(define: BOOLEAN);
+  VAR a, b: INTEGER;
+  BEGIN
+    ASSERT(SetSwap(w, table, from, width, i)); a := Key(i); b := Key(i + 1); Rename(w);
+    IF define THEN Definitions(w, a, b, FALSE)
+    ELSE
+      Derive(w); DeriveOrder(i, i + 1); IF i > 0 THEN DeriveOrder(i - 1, i + 1) END; IF i + 1 < m THEN DeriveOrder(i + 1, i + 2) END;
+      Turn(w); DeleteClauses(w); IF i > 0 THEN DeleteOrder(i - 1, i) END; IF i + 1 < m THEN DeleteOrder(i + 1, i + 2); DeleteOrder(i, i + 2) END;
+      Turn(w); Definitions(w, a, b, TRUE)
+    END
+  END Step;
+
+BEGIN
+  (* All definitions come first: a checker looks through every clause for each
+     of them, and now there are few. *)
+  w.base.count := 0; FOR v := 0 TO w.variables DO Add(w, w.base, Vector.Get(w.name, v)) END; ASSERT(~w.full);
+  fresh := w.fresh; FOR m := 1 TO count - 1 DO FOR i := m - 1 TO 0 BY -1 DO Step(TRUE) END END;
+  w.fresh := fresh; FOR v := 0 TO w.variables DO Vector.Set(w.name, v, Vector.Get(w.base, v)) END;
+  FOR m := 1 TO count - 1 DO FOR i := m - 1 TO 0 BY -1 DO Step(FALSE) END END
+END PutSort;
+
+(* ---- The whole proof ---- *)
+
+(* The proof with the names that the variables have in the end. Variables of
+   its own get new ones. What is not a number stays as it is. *)
+PROCEDURE PutProof(VAR w: Work; proof: STRING);
+VAR at, start, value: INTEGER;
+BEGIN
+  at := 0;
+  WHILE at < LEN(proof) DO
+    IF proof[at] <= " " THEN Put(w, proof[at]); INC(at)
+    ELSIF proof[at] = "c" THEN WHILE (at < LEN(proof)) & (proof[at] # 0AX) & (proof[at] # 0DX) DO Put(w, proof[at]); INC(at) END
+    ELSE
+      start := at; IF proof[at] = "-" THEN INC(at) END; value := 0;
+      WHILE (at < LEN(proof)) & (proof[at] >= "0") & (proof[at] <= "9") & (value <= F.MaxVariables) DO value := 10 * value + ORD(proof[at]) - ORD("0"); INC(at) END;
+      IF (value >= 1) & (value <= F.MaxVariables) THEN
+        IF proof[start] = "-" THEN Put(w, "-") END;
+        IF value <= w.variables THEN PutNumber(w, Vector.Get(w.name, value)) ELSE PutNumber(w, value - w.variables + w.fresh) END
+      ELSE
+        IF at = start THEN INC(at) END; WHILE start < at DO Put(w, proof[start]); INC(start) END
+      END
+    END
+  END
+END PutProof;
+
+(** Proof shows that the formula from Formula has no model. The result shows it
+    for the original one. *)
+PROCEDURE FullProof*(b: Order; proof: STRING): STRING;
+VAR w: Worker; i, from, count, width, v: INTEGER; text: STRING;
+BEGIN
+  NEW(w); ASSERT(w # NIL); w.variables := F.Variables(b.formula); w.fresh := w.variables;
+  FOR v := 0 TO w.variables DO Add(w^, w.name, v) END; from := 0;
+  FOR i := 0 TO List.Count(b.sorts) - 1 BY 4 DO
+    count := List.Get(b.sorts, i); width := List.Get(b.sorts, i + 1);
+    Load(w^, b.formula, List.Get(b.sorts, i + 3)); ASSERT(~w.full);
+    PutSort(w^, b.tables, from, count, width, List.Get(b.sorts, i + 2)); from := from + count * width
+  END;
+  ASSERT(~w.full); PutProof(w^, proof); Flush(w^); text := w.text; Close(w)
+RETURN text
+END FullProof;
+
+(* ---- Solving ---- *)
+
+(** The same as Solve, within limits. *)
+PROCEDURE SolveWithin*(b: Order; limits: SAT.Limits; VAR answer: SAT.Answer): INTEGER;
+VAR new: SAT.Answer; verdict, status, at: INTEGER;
+BEGIN
+  verdict := SAT.SolveWithin(b.formula, limits, new); status := Proof.Ok;
+  IF (verdict = SAT.Unsatisfiable) & limits.proof THEN new.proof := FullProof(b, new.proof); status := Proof.Check(b.original, new.proof, at)
+  ELSIF verdict = SAT.Satisfiable THEN IF ~F.Satisfied(b.original, new.model) THEN status := Proof.NotImplied END
+  END;
+  IF status # Proof.Ok THEN
+    verdict := SAT.Undecided; new.verdict := verdict; new.proof := "";
+    IF status = Proof.Unfinished THEN new.reason := SAT.ProofLimit
+    ELSIF status = Proof.TooLarge THEN new.reason := SAT.TooLarge
+    ELSIF status = Proof.NoMemory THEN new.reason := SAT.NoMemory
+    ELSE new.reason := SAT.Internal
+    END
+  END;
+  answer := new
+RETURN verdict
+END SolveWithin;
+
+(** Solve the formula with the orders, and answer for the original one: a model
+    of it, or a proof for it, which was checked here against it. When the check
+    reaches its own limit the answer is undecided because of ProofLimit. TooLarge
+    and NoMemory can come from the check as well.
+    The limits are those of SAT.Defaults. *)
+PROCEDURE Solve*(b: Order; VAR answer: SAT.Answer): INTEGER;
+VAR limits: SAT.Limits;
+BEGIN SAT.Defaults(limits)
+RETURN SolveWithin(b, limits, answer)
+END Solve;
+END Numbers.Breaking.

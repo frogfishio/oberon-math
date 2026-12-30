@@ -1,0 +1,17 @@
+MODULE Numbers.Internal.Notation;
+(* Internal to @oberon/math: what several readers of text refuse alike. *)
+
+PROCEDURE IsDigit(c: CHAR): BOOLEAN;
+RETURN (c >= "0") & (c <= "9")
+END IsDigit;
+
+(* After a number: at "at" stands e5, E5, e+5 or e-5. In 1e5 people read a power of 10, and the grammar would read
+   1 times a variable e5. So it is refused; 1 e5 with a space is the variable. *)
+PROCEDURE IsPowerOfTen*(text: STRING; at: INTEGER): BOOLEAN;
+VAR found: BOOLEAN;
+BEGIN
+  found := at + 1 < LEN(text); IF found THEN found := (text[at] = "e") OR (text[at] = "E") END;
+  IF found THEN INC(at); IF ((text[at] = "+") OR (text[at] = "-")) & (at + 1 < LEN(text)) THEN INC(at) END; found := IsDigit(text[at]) END
+RETURN found
+END IsPowerOfTen;
+END Numbers.Internal.Notation.

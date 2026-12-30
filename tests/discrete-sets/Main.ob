@@ -1,0 +1,177 @@
+(* Bit sets and lists against a plain array of flags, which shares no code
+   with them. The random steps are seeded, so every run is the same. *)
+MODULE Main;
+IMPORT Bits := Numbers.BitSet, List := Numbers.List, Random;
+
+CONST Size = 1500;
+
+TYPE Flags = ARRAY Size OF BOOLEAN;
+
+VAR seed: Random.State;
+
+PROCEDURE Below(bound: INTEGER): INTEGER;
+VAR value: INTEGER;
+BEGIN ASSERT(Random.Below(seed, bound, value))
+RETURN value
+END Below;
+
+(* Every question about s has the answer that the flags give. *)
+PROCEDURE Same(s: Bits.Set; flags: Flags);
+VAR i, count, last, member: INTEGER; again: Bits.Set;
+BEGIN
+  count := 0; last := Bits.None; member := Bits.Next(s, Bits.None);
+  FOR i := 0 TO Size - 1 DO
+    ASSERT(Bits.Contains(s, i) = flags[i]);
+    IF flags[i] THEN ASSERT(member = i); member := Bits.Next(s, i); INC(count); last := i END
+  END;
+  ASSERT(member = Bits.None); ASSERT(Bits.Count(s) = count); ASSERT(Bits.Last(s) = last);
+  ASSERT(Bits.IsEmpty(s) = (count = 0));
+  Bits.FromFlags(flags, again); ASSERT(Bits.Equal(s, again)); ASSERT(Bits.Equal(again, s));
+  IF last # Bits.None THEN Bits.Exclude(again, last); ASSERT(~Bits.Equal(s, again)); ASSERT(~Bits.Equal(again, s)) END
+END Same;
+
+PROCEDURE Fill(VAR s: Bits.Set; VAR flags: Flags; top, steps: INTEGER);
+VAR i, step, first, last: INTEGER;
+BEGIN
+  Bits.Clear(s); FOR i := 0 TO Size - 1 DO flags[i] := FALSE END;
+  FOR step := 1 TO steps DO
+    i := Below(top);
+    IF Below(4) = 0 THEN Bits.Exclude(s, i); flags[i] := FALSE
+    ELSIF Below(8) = 0 THEN
+      first := i; last := first + Below(200) - 5; IF last >= top THEN last := top - 1 END;
+      Bits.IncludeRange(s, first, last); FOR i := first TO last DO flags[i] := TRUE END
+    ELSE Bits.Include(s, i); flags[i] := TRUE
+    END
+  END
+END Fill;
+
+PROCEDURE Pairs;
+VAR a, b, r: Bits.Set; x, y, z: Flags; round, i: INTEGER; subset, disjoint: BOOLEAN;
+BEGIN
+  FOR round := 1 TO 120 DO
+    Fill(a, x, 1 + Below(Size), Below(60)); Fill(b, y, 1 + Below(Size), Below(60)); Same(a, x);
+    IF round MOD 3 = 0 THEN Bits.Union(a, b, b); FOR i := 0 TO Size - 1 DO y[i] := x[i] OR y[i] END END;
+    Same(b, y);
+    subset := TRUE; disjoint := TRUE;
+    FOR i := 0 TO Size - 1 DO
+      IF x[i] & ~y[i] THEN subset := FALSE END; IF x[i] & y[i] THEN disjoint := FALSE END
+    END;
+    ASSERT(Bits.IsSubset(a, b) = subset); ASSERT(Bits.IsDisjoint(a, b) = disjoint);
+    Bits.Union(a, b, r); FOR i := 0 TO Size - 1 DO z[i] := x[i] OR y[i] END; Same(r, z);
+    Bits.Intersection(a, b, r); FOR i := 0 TO Size - 1 DO z[i] := x[i] & y[i] END; Same(r, z);
+    Bits.Difference(a, b, r); FOR i := 0 TO Size - 1 DO z[i] := x[i] & ~y[i] END; Same(r, z);
+    Bits.SymmetricDifference(a, b, r); FOR i := 0 TO Size - 1 DO z[i] := x[i] # y[i] END; Same(r, z);
+    Bits.Difference(a, a, a); ASSERT(Bits.IsEmpty(a))              (* the result may be an operand *)
+  END
+END Pairs;
+
+PROCEDURE Edges;
+VAR s, t: Bits.Set; i: INTEGER;
+BEGIN
+  ASSERT(Bits.IsEmpty(s)); ASSERT(Bits.Count(s) = 0); ASSERT(Bits.Last(s) = Bits.None);
+  ASSERT(Bits.Format(s) = "{}"); ASSERT(Bits.IsSubset(s, s)); ASSERT(Bits.IsDisjoint(s, s));
+  ASSERT(~Bits.Contains(s, -1)); ASSERT(~Bits.Contains(s, 9223372036854775807));
+  ASSERT(Bits.Next(s, 9223372036854775807) = Bits.None); ASSERT(Bits.Next(s, -5) = Bits.None);
+  FOR i := 5 TO 9 DO Bits.Include(s, i) END; Bits.Include(s, 0); Bits.Include(s, 3); Bits.Include(s, 11); Bits.Include(s, 12);
+  ASSERT(Bits.Format(s) = "{0, 3, 5..9, 11, 12}");
+  ASSERT(Bits.Next(s, -5) = 0); ASSERT(Bits.Next(s, 12) = Bits.None);
+  t := s; Bits.Include(t, 700); ASSERT(~Bits.Contains(s, 700)); ASSERT(Bits.Next(t, 12) = 700);    (* a copy is a copy *)
+  Bits.IncludeRange(s, 9, 8); ASSERT(Bits.Count(s) = 9);
+  Bits.FromSet({1, 63}, s); ASSERT(Bits.Format(s) = "{1, 63}");
+  (* Far apart, past every size at which the storage changes. *)
+  Bits.Clear(s); Bits.Include(s, 1000000); Bits.Include(s, 40000); Bits.Include(s, 511); Bits.Include(s, 512);
+  Bits.Include(s, 5000); Bits.Include(s, 1000063); Bits.Exclude(s, 40000); Bits.Exclude(s, 2000000);
+  ASSERT(Bits.Format(s) = "{511, 512, 5000, 1000000, 1000063}");
+  Bits.IncludeRange(s, 100, 600000); ASSERT(Bits.Count(s) = 599903);
+  Bits.IncludeRange(s, 0, 1000000); ASSERT(Bits.Count(s) = 1000002); ASSERT(Bits.Last(s) = 1000063)
+END Edges;
+
+(* The same small set, stretched: member i becomes start + i * scale. So every question about a set with members up to
+   the largest there can be has its answer in the flags. *)
+PROCEDURE Stretched(start, scale: INTEGER);
+VAR a, b, r, before: Bits.Set; x, y, old, flags: Flags; step, i, k, count: INTEGER;
+
+  PROCEDURE Agree(s: Bits.Set; flags: Flags);
+  VAR i, member, count: INTEGER; text: Bits.Set;
+  BEGIN
+    count := 0; member := Bits.Next(s, Bits.None);
+    FOR i := 0 TO Size - 1 DO
+      ASSERT(Bits.Contains(s, start + i * scale) = flags[i]);
+      IF flags[i] THEN ASSERT(member = start + i * scale); member := Bits.Next(s, member); INC(count); Bits.Include(text, start + i * scale) END
+    END;
+    ASSERT(member = Bits.None); ASSERT(Bits.Count(s) = count); ASSERT(Bits.Equal(s, text)); ASSERT(Bits.Format(s) = Bits.Format(text));
+    IF count > 0 THEN ASSERT(Bits.Next(text, Bits.Last(s)) = Bits.None); ASSERT(Bits.Contains(s, Bits.Last(s))) ELSE ASSERT(Bits.Last(s) = Bits.None) END
+  END Agree;
+
+BEGIN
+  FOR i := 0 TO Size - 1 DO x[i] := FALSE; y[i] := FALSE END;
+  FOR step := 1 TO 600 DO
+    i := Below(Size); IF Below(3) = 0 THEN Bits.Exclude(a, start + i * scale); x[i] := FALSE ELSE Bits.Include(a, start + i * scale); x[i] := TRUE END;
+    i := Below(Size); IF Below(3) > 0 THEN Bits.Exclude(b, start + i * scale); y[i] := FALSE ELSE Bits.Include(b, start + i * scale); y[i] := TRUE END;
+    IF step = 200 THEN before := a; old := x END;
+    IF step MOD 100 = 0 THEN
+      Agree(a, x); Agree(b, y);
+      FOR k := 0 TO 3 DO
+        count := 0;
+        FOR i := 0 TO Size - 1 DO
+          IF k = 0 THEN flags[i] := x[i] OR y[i] ELSIF k = 1 THEN flags[i] := x[i] & y[i] ELSIF k = 2 THEN flags[i] := x[i] & ~y[i] ELSE flags[i] := x[i] # y[i] END;
+          INC(count, ORD(x[i] & y[i]))
+        END;
+        IF k = 0 THEN Bits.Union(a, b, r) ELSIF k = 1 THEN Bits.Intersection(a, b, r) ELSIF k = 2 THEN Bits.Difference(a, b, r) ELSE Bits.SymmetricDifference(a, b, r) END;
+        Agree(r, flags); IF (k = 1) OR (k = 2) THEN ASSERT(Bits.IsSubset(r, a)) END; IF k = 2 THEN ASSERT(Bits.IsDisjoint(r, b)); ASSERT(Bits.IsDisjoint(a, b) = (count = 0)) END
+      END
+    END
+  END;
+  Agree(before, old);                                      (* 400 changes later the copy is what it was *)
+  FOR i := 0 TO Size - 1 DO Bits.Exclude(a, start + i * scale) END; ASSERT(Bits.IsEmpty(a)); ASSERT(Bits.Count(a) = 0)
+END Stretched;
+
+(* Ranges, across the borders of the storage and in pieces, and the largest member. *)
+PROCEDURE Ranges;
+CONST Top = Bits.MaxMember;
+VAR s, t, r: Bits.Set; i: INTEGER;
+BEGIN
+  Bits.IncludeRange(s, Top - 1000, Top); Bits.Include(s, 3); ASSERT(Bits.Count(s) = 1002); ASSERT(Bits.Last(s) = Top); ASSERT(Bits.Next(s, 3) = Top - 1000);
+  ASSERT(Bits.Next(s, Top) = Bits.None); ASSERT(Bits.Next(s, Top - 1) = Top); ASSERT(~Bits.Contains(s, Top + 1));
+  ASSERT(Bits.Format(s) = "{3, 9223372036854774806..9223372036854775806}");
+  FOR i := 1 TO 300 DO Bits.IncludeRange(t, (i - 1) * 10007, i * 10007 - 1) END;
+  Bits.IncludeRange(r, 0, 300 * 10007 - 1); ASSERT(Bits.Equal(r, t)); ASSERT(Bits.Count(r) = 300 * 10007); ASSERT(Bits.Next(t, 0) = 1);
+  Bits.Union(s, r, t); Bits.Difference(t, r, t); ASSERT(Bits.Format(t) = "{9223372036854774806..9223372036854775806}");
+  Bits.Clear(s); Bits.IncludeRange(s, 32700, 32767); t := s; Bits.Include(s, 32768); ASSERT(Bits.Format(s) = "{32700..32768}");       (* the first far one *)
+  Bits.Exclude(s, 32768); ASSERT(Bits.Equal(s, t)); ASSERT(Bits.Equal(t, s)); ASSERT(Bits.Last(s) = 32767)
+END Ranges;
+
+(* A set that is filled one by one, in a mixed order. If each change copied the set, this would take hours. *)
+PROCEDURE Many;
+CONST N = 2000003;
+VAR s, t: Bits.Set; i: INTEGER;
+BEGIN
+  FOR i := 0 TO N - 1 DO Bits.Include(s, i * 777777 MOD N) END;
+  Bits.IncludeRange(t, 0, N - 1); ASSERT(Bits.Equal(s, t)); ASSERT(Bits.Count(s) = N)
+END Many;
+
+PROCEDURE Lists;
+VAR a, b: List.List; i: INTEGER;
+BEGIN
+  ASSERT(List.Count(a) = 0); ASSERT(List.Format(a) = "");
+  List.Add(a, 3); List.Add(a, -4); ASSERT(List.Format(a) = "3 -4");
+  b := a; List.Append(a, a); ASSERT(List.Format(a) = "3 -4 3 -4"); ASSERT(List.Count(b) = 2);
+  ASSERT(~List.Equal(a, b)); List.Append(b, b); ASSERT(List.Equal(a, b));
+  ASSERT(List.StartsWith(a, a)); List.Add(b, 9); ASSERT(List.StartsWith(b, a)); ASSERT(~List.StartsWith(a, b));
+  List.Clear(b); ASSERT(List.StartsWith(a, b)); List.Add(b, 4); ASSERT(~List.StartsWith(a, b));
+  List.Clear(a); ASSERT(List.Count(a) = 0);
+  List.Add(a, -9223372036854775807 - 1); List.Add(a, 9223372036854775807);
+  FOR i := 2 TO 999 DO List.Add(a, i * i - 5000) END;
+  b := a; List.Add(b, 1); ASSERT(List.StartsWith(b, a)); ASSERT(~List.Equal(a, b));
+  ASSERT(List.Get(a, 0) = -9223372036854775807 - 1); ASSERT(List.Get(a, 1) = 9223372036854775807);
+  FOR i := 2 TO 999 DO ASSERT(List.Get(a, i) = i * i - 5000) END;
+  ASSERT((List.Count(a) = 1000) & (List.Count(b) = 1001) & (List.Get(b, 1000) = 1))
+END Lists;
+
+PROCEDURE main(): INTEGER;
+BEGIN Random.Seed(seed, 5); Edges; Lists; Pairs;
+  Stretched(0, 1); Stretched(500, 3); Stretched(1023 * 1024, 1); Stretched(7, 65536); Stretched(0, 6148914691236517); Stretched(Bits.MaxMember - Size + 1, 1);
+  Ranges; Many
+RETURN 0
+END main;
+END Main.

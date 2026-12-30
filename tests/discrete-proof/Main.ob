@@ -1,0 +1,174 @@
+(* The proof checker by itself: small proofs written by hand, damaged proofs,
+   and random ones for formulas that have a model, which it must never accept. *)
+MODULE Main;
+IMPORT F := Numbers.Formula, SAT := Numbers.SAT, Proof := Numbers.Proof, D := Numbers.DIMACS, List := Numbers.List, Bits := Numbers.BitSet, Random, Text;
+
+CONST
+  (* All eight clauses over three variables. *)
+  Eight = "p cnf 3 8\n1 2 3 0\n1 2 -3 0\n1 -2 3 0\n1 -2 -3 0\n-1 2 3 0\n-1 2 -3 0\n-1 -2 3 0\n-1 -2 -3 0\n";
+  Four = "p cnf 2 4\n1 2 0\n1 -2 0\n-1 2 0\n-1 -2 0\n";
+
+VAR seed: Random.State;
+
+PROCEDURE Below(bound: INTEGER): INTEGER;
+VAR value: INTEGER;
+BEGIN ASSERT(Random.Below(seed, bound, value))
+RETURN value
+END Below;
+
+PROCEDURE Expect(formula, proof: STRING; want, place: INTEGER);
+VAR f: F.Formula; at: INTEGER;
+BEGIN ASSERT(D.Parse(formula, f, at) = D.Ok); ASSERT(Proof.Check(f, proof, at) = want); ASSERT(at = place)
+END Expect;
+
+PROCEDURE ByHand;
+VAR defined: STRING;
+BEGIN
+  Expect(Eight, "1 2 0\n1 0\n2 0\n0\n", Proof.Ok, -1);
+  Expect(Eight, "c a comment\n 1 2 0 1 0\r\n\td 3 1 2 0 d 1 -3 2 0\n2 0", Proof.Ok, -1);        (* line breaks mean nothing *)
+  Expect(Eight, "1 0\n", Proof.Truncated, 4);                       (* not RUP, but RAT, as every clause with -1 has a twin with 1 *)
+  Expect(Eight, "1 2 0\n0\n", Proof.NotImplied, 6);
+  Expect(Eight, "", Proof.Truncated, 0); Expect(Eight, "1 2 0\n", Proof.Truncated, 6); Expect(Eight, "1 2 0\nc", Proof.Truncated, 7);
+  Expect(Eight, "1 2 0\nd 1 0\n", Proof.Missing, 6); Expect(Eight, "d 1 2 0\n", Proof.Missing, 0);
+  Expect(Eight, "d 1 2 3 0\nd 1 2 3 0\n", Proof.Missing, 10); Expect(Eight, "d 0\n", Proof.Missing, 0);
+  Expect(Eight, "d 1 2 3 0\n1 2 0\n", Proof.NotImplied, 10);        (* the clause it needs is gone *)
+  Expect(Eight, "1 1 2 2 1 0\nd 2 1 0\n1 2 0\n1 0\n2 0\n", Proof.Ok, -1);
+  Expect(Eight, "1 -1 0\n9 1 0 1 9 2 0\nd 9 1 0\n", Proof.Truncated, 29);
+  Expect(Eight, "1 2 0 1 0 -2 0\n", Proof.Ok, -1);
+  Expect(Four, "0\n", Proof.NotImplied, 0); Expect(Four, "1 0\n", Proof.Ok, -1); Expect(Four, "-2 0\n", Proof.Ok, -1);
+  Expect("p cnf 1 2\n1 0\n-1 0\n", "", Proof.Ok, -1); Expect("p cnf 1 1\n0\n", "nonsense", Proof.Ok, -1);
+  Expect("p cnf 0 0\n", "0\n", Proof.NotImplied, 0);
+  (* A unit is lost with the clause it came from. *)
+  Expect("p cnf 3 3\n1 0\n-1 2 0\n-2 3 0\n", "2 0\nd 2 0\nd 1 0\n2 0\n", Proof.NotImplied, 16);
+  Expect("p cnf 4 4\n1 0\n-1 2 0\n-2 3 0\n-3 4 0\n", "d -1 2 0\n3 0\n", Proof.NotImplied, 9);
+  (* RAT. 3 is defined as "1 and 2" and then used. The definition is not RUP. *)
+  defined := "3 -1 -2 0\n-3 1 0\n-3 2 0\n";
+  Expect(Four, defined + "1 0\n", Proof.Ok, -1); Expect("p cnf 2 0\n", defined, Proof.Truncated, LEN(defined));
+  Expect("p cnf 2 0\n", defined + "-1 -2 3 0\n", Proof.Truncated, LEN(defined) + 10);
+  Expect("p cnf 2 0\n", defined + "3 0\n", Proof.NotImplied, LEN(defined));
+  Expect("p cnf 2 0\n", "3 -1 -2 0\n-3 1 0\n-3 2 0\n1 3 0\n", Proof.NotImplied, 24);   (* 1 is not free: -3 1 is no help *)
+  Expect("p cnf 2 1\n-1 2 0\n", "1 2 0\n", Proof.NotImplied, 0);
+  Expect("p cnf 2 1\n-1 -2 0\n", "1 2 0\n2 1 0\n0\n", Proof.NotImplied, 12);
+  (* What is not a proof. *)
+  Expect(Four, "x", Proof.Syntax, 0); Expect(Four, "1", Proof.Syntax, 0); Expect(Four, "1 2", Proof.Syntax, 0); Expect(Four, "d", Proof.Syntax, 0);
+  Expect(Four, "d1 2 0", Proof.Syntax, 0); Expect(Four, "1 -0", Proof.Syntax, 0); Expect(Four, "1 00", Proof.Syntax, 0); Expect(Four, "01 0", Proof.Syntax, 0);
+  Expect(Four, "2 1 0\n-", Proof.Syntax, 6); Expect(Four, "2 1 0\n1 2x 0", Proof.Syntax, 6); Expect(Four, "16000003 0", Proof.Syntax, 0);
+  Expect(Four, "99999999999999999999999999999999 0", Proof.Syntax, 0); Expect(Four, "\u{fc} 0", Proof.Syntax, 0); Expect(Four, "1 +2 0", Proof.Syntax, 0)
+END ByHand;
+
+(* A random formula with the model that every variable is true or, for some, false. *)
+PROCEDURE Hopeful(VAR f: F.Formula; variables: INTEGER);
+VAR model: Bits.Set; clause, none: List.List; i, k, x: INTEGER; empty: F.Formula;
+BEGIN
+  f := empty; FOR i := 1 TO variables DO IF Below(2) = 0 THEN Bits.Include(model, i) END END;
+  FOR i := 1 TO variables * 3 DO
+    clause := none; FOR k := 1 TO 1 + Below(3) DO x := 1 + Below(variables); IF Below(2) = 0 THEN x := -x END; List.Add(clause, x) END;
+    k := 0; WHILE (k < List.Count(clause)) & ~F.IsTrue(model, List.Get(clause, k)) DO INC(k) END;
+    IF k < List.Count(clause) THEN F.Clause(f, clause) END
+  END;
+  ASSERT(F.Satisfied(f, model))
+END Hopeful;
+
+(* No text is a proof for a formula with a model. Lines that are right are
+   gathered, so that the clauses at hand grow by many RUP and RAT steps. *)
+PROCEDURE Never;
+VAR f: F.Formula; proof, line, reply: STRING; round, i, k, n, x, at, status, added: INTEGER;
+BEGIN
+  added := 0;
+  FOR round := 1 TO 250 DO
+    n := 2 + Below(5); Hopeful(f, n); proof := "";
+    FOR i := 1 TO 40 DO
+      line := ""; IF Below(4) = 0 THEN line := "d " END;
+      FOR k := 1 TO Below(4) DO x := 1 + Below(n + 2); IF Below(2) = 0 THEN x := -x END; line := line + (Text.FromInt(x) + " ") END;
+      reply := proof + (line + "0\n"); status := Proof.Check(f, reply, at);
+      ASSERT(status # Proof.Ok); ASSERT((status = Proof.NotImplied) OR (status = Proof.Missing) OR (status = Proof.Truncated));
+      IF status = Proof.Truncated THEN ASSERT(at = LEN(reply)); proof := reply; INC(added) ELSE ASSERT(at = LEN(proof)) END
+    END
+  END;
+  ASSERT(added > 2000)
+END Never;
+
+(* The proof of one formula is refused for another that has a model, also when
+   only one clause is missing. *)
+PROCEDURE Stolen;
+VAR f, g, empty: F.Formula; answer: SAT.Answer; clause, none: List.List; round, i, k, x, at, tries, skip: INTEGER; proof, part: STRING;
+BEGIN
+  tries := 0;
+  FOR round := 1 TO 120 DO
+    f := empty;
+    FOR i := 1 TO 54 DO
+      clause := none; FOR k := 1 TO 3 DO x := 1 + Below(12); IF Below(2) = 0 THEN x := -x END; List.Add(clause, x) END; F.Clause(f, clause)
+    END;
+    IF SAT.Solve(f, answer) = SAT.Unsatisfiable THEN
+      proof := answer.proof; ASSERT(Proof.Check(f, proof, at) = Proof.Ok);
+      FOR skip := 0 TO 53 DO
+        g := empty; k := 0; clause := none;
+        FOR i := 0 TO F.Length(f) - 1 DO
+          x := F.Literal(f, i);
+          IF x # 0 THEN List.Add(clause, x) ELSE IF k # skip THEN F.Clause(g, clause) END; INC(k); clause := none END
+        END;
+        IF SAT.Solve(g, answer) = SAT.Satisfiable THEN INC(tries); ASSERT(Proof.Check(g, proof, at) # Proof.Ok) END
+      END;
+      (* Damage: any character changed or left out never traps. *)
+      FOR i := 1 TO 30 DO
+        k := Below(LEN(proof)); ASSERT(Text.Substr(proof, 0, k, part)); part := part + STR(CHR(32 + Below(96)));
+        IF Below(2) = 0 THEN ASSERT(Text.Substr(proof, k + 1, LEN(proof) - k - 1, proof)); proof := part + proof ELSE proof := part END;
+        at := Proof.Check(f, proof, x); ASSERT((at = Proof.Ok) OR (at = Proof.Syntax) OR (at = Proof.NotImplied) OR (at = Proof.Missing) OR (at = Proof.Truncated)); ASSERT((at = Proof.Ok) = (x = -1)); ASSERT(x <= LEN(proof));
+        IF LEN(proof) = 0 THEN proof := "0\n" END
+      END
+    END
+  END;
+  ASSERT(tries > 100)
+END Stolen;
+
+(* Clauses are looked up by a number that others can have as well. Among 8000
+   clauses of the same length, one that is not there is still not found. *)
+PROCEDURE Crowd;
+VAR f: F.Formula; clause, none: List.List; a, b, c, i, at: INTEGER; line: STRING;
+BEGIN
+  FOR a := 1 TO 40 DO FOR b := a + 1 TO 40 DO FOR c := b + 1 TO 40 DO
+    IF (a + b + c) MOD 5 # 0 THEN clause := none; List.Add(clause, a); List.Add(clause, b); List.Add(clause, c); F.Clause(f, clause) END
+  END END END;
+  FOR i := 1 TO 40 DO
+    a := 1 + Below(10); b := a + 1 + Below(10); c := b + 1 + Below(10); line := "d " + Text.FromInt(c) + " " + Text.FromInt(a) + " " + Text.FromInt(b) + " 0\n";
+    IF (a + b + c) MOD 5 = 0 THEN ASSERT(Proof.Check(f, line, at) = Proof.Missing)
+    ELSE ASSERT(Proof.Check(f, line + line, at) = Proof.Missing); ASSERT(at = LEN(line))
+    END
+  END
+END Crowd;
+
+(* Finding a clause to delete does not take longer when there are many: with 16384 places for
+   120000 clauses it took 5 steps, and now less than 2. All of them are found, and once each. *)
+PROCEDURE Many;
+CONST Clauses = 120000; Deleted = 10000;
+VAR f: F.Formula; clause, none: List.List; limits: Proof.Limits; i, at: INTEGER; proof, part, line: STRING;
+BEGIN
+  FOR i := 0 TO Clauses - 1 DO clause := none; List.Add(clause, 1 + i MOD 400); List.Add(clause, 401 + i DIV 400); F.Clause(f, clause) END;
+  proof := ""; part := "";
+  FOR i := 0 TO Deleted - 1 DO
+    at := i * 7919 MOD Clauses; line := "d " + Text.FromInt(401 + at DIV 400) + " " + Text.FromInt(1 + at MOD 400) + " 0\n"; part := part + line; IF i MOD 100 = 99 THEN proof := proof + part; part := "" END
+  END;
+  limits.steps := 2 * Deleted; ASSERT(Proof.CheckWithin(f, proof, limits, at) = Proof.Truncated); ASSERT(at = LEN(proof));
+  Proof.Defaults(limits); ASSERT(Proof.CheckWithin(f, proof + line, limits, at) = Proof.Missing); ASSERT(at = LEN(proof))
+END Many;
+
+(* A limit on the work, at every point. *)
+PROCEDURE Limits;
+VAR f: F.Formula; limits: Proof.Limits; at, status, steps: INTEGER;
+BEGIN
+  ASSERT(D.Parse(Eight, f, at) = D.Ok); steps := 0;
+  REPEAT
+    limits.steps := steps; status := Proof.CheckWithin(f, "1 2 0\n1 0\n2 0\n0\n", limits, at); INC(steps);
+    ASSERT((status = Proof.Ok) OR (status = Proof.Unfinished))
+  UNTIL status = Proof.Ok;
+  ASSERT(steps > 10);
+  FOR at := 0 TO 8 DO ASSERT(LEN(Proof.Describe(at)) > 0) END;
+  (* each status has a sentence of its own *)
+  ASSERT((Proof.Describe(Proof.Unfinished) # Proof.Describe(Proof.TooLarge)) & (Proof.Describe(Proof.TooLarge) # Proof.Describe(Proof.NoMemory)) & (Proof.Describe(Proof.NoMemory) # Proof.Describe(Proof.Unfinished)))
+END Limits;
+
+PROCEDURE main(): INTEGER;
+BEGIN Random.Seed(seed, 8); ByHand; Crowd; Many; Limits; Never; Stolen
+RETURN 0
+END main;
+END Main.

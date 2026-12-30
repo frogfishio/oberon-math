@@ -1,0 +1,68 @@
+(* A program that computes how much is left for a search comes to 0, and by a mistake of one to less than 0. Both allow nothing: every
+   call here that takes Limits says so with its status or verdict, and none stops the program. tests/algebra-limits has the others. *)
+MODULE Main;
+IMPORT Bits := Numbers.BitSet, Breaking := Numbers.Breaking, Cases := Numbers.Cases, Catalogue := Numbers.Catalogue, Certificate := Numbers.Certificate, Clique := Numbers.Clique,
+  D := Numbers.DIMACS, F := Numbers.Formula, Graph := Numbers.Graph, List := Numbers.List, Optimum := Numbers.Optimum, Program := Numbers.Program, Proof := Numbers.Proof, SAT := Numbers.SAT,
+  Symmetry := Numbers.Symmetry;
+
+CONST Least = -9223372036854775807 - 1;
+
+(* Three pigeons in two holes. *)
+PROCEDURE Pigeons(VAR f: F.Formula);
+VAR i, j: INTEGER;
+BEGIN
+  FOR i := 0 TO 2 DO F.Either(f, 2 * i + 1, 2 * i + 2) END;
+  FOR j := 1 TO 2 DO F.Either(f, -j, -(2 + j)); F.Either(f, -j, -(4 + j)); F.Either(f, -(2 + j), -(4 + j)) END
+END Pigeons;
+
+PROCEDURE Solvers(low: INTEGER);
+VAR f, g: F.Formula; limits: SAT.Limits; answer, fresh: SAT.Answer; solver: SAT.Solver; order: Breaking.Order; run: Cases.Run; none, split: List.List; proof: Proof.Limits; text: D.Limits; at, i: INTEGER;
+BEGIN
+  Pigeons(f); SAT.Defaults(limits); ASSERT((fresh.verdict = 0) & (fresh.reason = 0));                                       (* nothing was asked yet *)
+  ASSERT(SAT.Solve(f, answer) = SAT.Unsatisfiable); ASSERT(answer.reason = 0);
+  proof.steps := low; ASSERT(Proof.CheckWithin(f, answer.proof, proof, at) = Proof.Unfinished);                             (* a proof *)
+  limits.conflicts := low; ASSERT(SAT.SolveWithin(f, limits, answer) = SAT.Undecided); ASSERT((answer.verdict = SAT.Undecided) & (answer.reason = SAT.ConflictLimit) & (answer.conflicts = 0));   (* conflicts *)
+  ASSERT(SAT.Continue(solver, f, none, limits, answer) = SAT.Undecided); limits.conflicts := 1000; ASSERT(SAT.Continue(solver, f, none, limits, answer) = SAT.Unsatisfiable); SAT.Close(solver);
+  limits.conflicts := low; Breaking.Start(f, order); ASSERT(Breaking.SolveWithin(order, limits, answer) = SAT.Undecided);
+  List.Add(split, 1); Cases.Start(f, split, run); ASSERT(Cases.NextWithin(run, limits) IN {Cases.Ok, Cases.Unfinished});
+  SAT.Defaults(limits); limits.proofLength := low; ASSERT(SAT.SolveWithin(f, limits, answer) = SAT.Undecided); ASSERT(answer.reason = SAT.ProofLimit);                          (* the proof is too long *)
+  FOR i := 0 TO 2 DO
+    D.Defaults(text); IF i = 0 THEN text.variables := low ELSIF i = 1 THEN text.clauses := low ELSE text.literals := low END;
+    ASSERT(D.ParseWithin(D.Format(f), text, g, at) = D.TooLarge)                                                            (* a text *)
+  END;
+  text.variables := low; text.clauses := low; text.literals := low; ASSERT(D.ParseWithin(D.Format(f), text, g, at) = D.TooLarge); ASSERT(F.Length(g) = 0)
+END Solvers;
+
+PROCEDURE Programs(low: INTEGER);
+VAR p: Program.Program; limits: Optimum.Limits; answer, fresh: Certificate.Answer; at: INTEGER;
+BEGIN
+  ASSERT(Certificate.Check(p, fresh) = Certificate.Nothing);                                                                (* nothing was asked yet *)
+  ASSERT(Program.Variable(p, "x") # Program.Variable(p, "y")); ASSERT(Program.Add(p, "3 x + 2 y <= 12", at) = Program.Ok); ASSERT(Program.Add(p, "x + 3 y <= 9", at) = Program.Ok); ASSERT(Program.Largest(p, "x + y", at) = Program.Ok);
+  Optimum.Defaults(limits); limits.steps := low; ASSERT(Optimum.SolveWithin(p, limits, answer) = Optimum.Undecided);         (* steps *)
+  ASSERT((answer.verdict = Optimum.Undecided) & (answer.reason = Optimum.StepLimit) & (answer.steps = 0)); ASSERT(Certificate.Check(p, answer) = Certificate.Nothing);
+  Optimum.Defaults(limits); limits.quick := low; ASSERT(Optimum.SolveWithin(p, limits, answer) = Optimum.Optimal); ASSERT(Certificate.Check(p, answer) = Certificate.Ok)           (* without quick exchanges, which is allowed *)
+END Programs;
+
+PROCEDURE Graphs(low: INTEGER);
+VAR g: Graph.Graph; limits: Clique.Limits; symmetry: Symmetry.Limits; next: Catalogue.Limits; best: Bits.Set; all: Clique.Listing; an: Symmetry.Analysis; c: Catalogue.Catalogue; none: List.List; count: INTEGER;
+BEGIN
+  Graph.Paley(13, g); Clique.Defaults(limits); limits.steps := low;
+  ASSERT(Clique.MaximumWithin(g, limits, best) = Clique.Unfinished); ASSERT(Graph.IsClique(g, best));                       (* cliques *)
+  ASSERT(Clique.MaximumIndependentWithin(g, limits, best) = Clique.Unfinished); ASSERT(Graph.IsIndependent(g, best));
+  ASSERT(Clique.CountWithin(g, 3, limits, count) = Clique.Unfinished); ASSERT(count = 0);
+  Clique.StartListingWithin(g, 3, limits, all); ASSERT(~Clique.Next(all, best)); ASSERT(Clique.Status(all) = Clique.Unfinished);                                                  (* a list *)
+  Clique.Defaults(limits); limits.memory := low; ASSERT(Clique.MaximumWithin(g, limits, best) = Clique.TooLarge); ASSERT(Clique.CountWithin(g, 3, limits, count) = Clique.TooLarge);
+  Symmetry.Defaults(symmetry); symmetry.steps := low; ASSERT(Symmetry.AnalyseWithin(g, none, symmetry, an) = Symmetry.Unfinished);                                                (* symmetries *)
+  Symmetry.Defaults(symmetry); symmetry.memory := low; ASSERT(Symmetry.AnalyseWithin(g, none, symmetry, an) = Symmetry.TooLarge);
+  Catalogue.Start(3, 3, c); ASSERT(Catalogue.Extend(c) = Catalogue.Ok); ASSERT(Catalogue.Extend(c) = Catalogue.Ok); count := Catalogue.Order(c);
+  next.steps := low; ASSERT(Catalogue.ExtendWithin(c, next) = Catalogue.Unfinished); ASSERT(Catalogue.Order(c) = count)     (* a catalogue *)
+END Graphs;
+
+PROCEDURE main(): INTEGER;
+VAR i: INTEGER; low: ARRAY 3 OF INTEGER;
+BEGIN
+  low[0] := 0; low[1] := -1; low[2] := Least;
+  FOR i := 0 TO 2 DO Solvers(low[i]); Programs(low[i]); Graphs(low[i]) END
+RETURN 0
+END main;
+END Main.

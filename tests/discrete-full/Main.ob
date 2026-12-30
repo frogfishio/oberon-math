@@ -1,0 +1,23 @@
+(* A formula with more numbers in its clauses than one table of pages holds is
+   solved like any other. Only what an INT32 cannot point to is too large, and
+   that is not a lack of memory and must not be called so. *)
+MODULE Main;
+IMPORT BitSet := Numbers.BitSet, Formula := Numbers.Formula, SAT := Numbers.SAT, Cases := Numbers.Cases, Breaking := Numbers.Breaking, List := Numbers.List, Vector := Numbers.Internal.Vector;
+
+PROCEDURE main(): INTEGER;
+VAR f, empty: Formula.Formula; clause, none, table: List.List; answer: SAT.Answer; run: Cases.Run; order: Breaking.Order; long: Vector.Vector; i, at: INTEGER;
+BEGIN
+  FOR i := 0 TO 33599999 DO ASSERT(Vector.Reserve(long, i + 1)); Vector.Add(long, 40000000 - i) END;                    (* past the end of the first table, one by one *)
+  FOR i := 0 TO 33599999 DO ASSERT(Vector.Get(long, i) = 40000000 - i) END;                    (* no place is used twice *)
+  FOR i := 33554431 TO 33554433 DO Vector.Set(long, i, -i) END; FOR i := 33554430 TO 33554434 DO ASSERT(Vector.Get(long, i) = 40000000 - i - 40000000 * ORD(ABS(i - 33554432) <= 1)) END;
+  ASSERT(~Vector.Reserve(long, Vector.MaxCount + 1)); ASSERT(Vector.Refusal(Vector.MaxCount + 1) = SAT.TooLarge); ASSERT(Vector.Refusal(Vector.MaxCount) = SAT.NoMemory); Vector.Free(long);
+  FOR i := 1 TO 6 DO List.Add(clause, i) END; FOR i := 1 TO 4200000 DO Formula.Clause(f, clause) END;      (* 42 million numbers, the first table holds 33,554,432 *)
+  ASSERT(SAT.Solve(f, answer) = SAT.Satisfiable);
+  Cases.Start(f, none, run); ASSERT(Cases.Next(run) = Cases.Satisfiable);
+  List.Add(table, 1); List.Add(table, 2); Breaking.Start(f, order);
+  ASSERT(Breaking.Sort(order, table, 2, 0, at) = Breaking.Ok); ASSERT(at = -1);
+  List.Clear(clause); List.Add(clause, -16777216); f := empty; Formula.Clause(f, clause); ASSERT(Formula.Variables(f) = 16777216);      (* its two literals are the first that need the second table *)
+  ASSERT(SAT.Solve(f, answer) = SAT.Satisfiable); ASSERT(~BitSet.Contains(answer.model, 16777216))
+RETURN 0
+END main;
+END Main.

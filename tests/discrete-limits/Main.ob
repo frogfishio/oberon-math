@@ -1,0 +1,76 @@
+(* The SAT solver at its limits, on a formula that needs restarts and the
+   deletion of learned clauses, and asked again after it stopped. *)
+MODULE Main;
+IMPORT F := Numbers.Formula, SAT := Numbers.SAT, Proof := Numbers.Proof, Bits := Numbers.BitSet, List := Numbers.List, Text;
+
+(* The clauses once more, read without Formula.Satisfied. *)
+PROCEDURE Holds(f: F.Formula; model: Bits.Set): BOOLEAN;
+VAR i, x: INTEGER; clause, all: BOOLEAN;
+BEGIN
+  all := TRUE; clause := FALSE;
+  FOR i := 0 TO F.Length(f) - 1 DO
+    x := F.Literal(f, i);
+    IF x = 0 THEN all := all & clause; clause := FALSE
+    ELSIF x > 0 THEN clause := clause OR Bits.Contains(model, x)
+    ELSE clause := clause OR ~Bits.Contains(model, -x)
+    END
+  END
+RETURN all
+END Holds;
+
+PROCEDURE Check(f: F.Formula; answer: SAT.Answer; verdict: INTEGER; satisfiable: BOOLEAN);
+VAR at: INTEGER;
+BEGIN
+  ASSERT((verdict = answer.verdict) & (answer.reason = 0));
+  IF verdict = SAT.Satisfiable THEN
+    ASSERT(Holds(f, answer.model)); ASSERT(answer.proof = ""); ASSERT(Bits.Last(answer.model) <= F.Variables(f));
+    ASSERT(~Bits.Contains(answer.model, 0))
+  ELSE
+    ASSERT(verdict = SAT.Unsatisfiable); ASSERT(Proof.Check(f, answer.proof, at) = Proof.Ok); ASSERT(Bits.IsEmpty(answer.model))
+  END;
+  ASSERT((verdict = SAT.Satisfiable) = satisfiable)
+END Check;
+
+(* One pigeon more than there are holes. Hard enough to need restarts and the
+   deletion of clauses. *)
+PROCEDURE Pigeons(holes: INTEGER; VAR f: F.Formula);
+VAR i, j: INTEGER; group, none: List.List; new: F.Formula;
+BEGIN
+  FOR i := 0 TO holes DO group := none; FOR j := 1 TO holes DO List.Add(group, i * holes + j) END; F.Clause(new, group) END;
+  FOR j := 1 TO holes DO group := none; FOR i := 0 TO holes DO List.Add(group, i * holes + j) END; F.AtMostOne(new, group) END;
+  f := new
+END Pigeons;
+
+PROCEDURE Limits;
+VAR f, g: F.Formula; limits: SAT.Limits; answer: SAT.Answer; solver: SAT.Solver; none, one: List.List; calls, verdict, at, total: INTEGER;
+BEGIN
+  Pigeons(7, f); SAT.Defaults(limits);
+  limits.conflicts := 0; ASSERT(SAT.SolveWithin(f, limits, answer) = SAT.Undecided); ASSERT(answer.reason = SAT.ConflictLimit);
+  ASSERT((answer.conflicts = 0) & (answer.proof = "") & Bits.IsEmpty(answer.model));
+  (* Asked again and again, it goes on from where it was. *)
+  limits.conflicts := 300; calls := 0; total := 0;
+  REPEAT
+    verdict := SAT.Continue(solver, f, none, limits, answer); INC(calls); total := total + answer.conflicts; ASSERT(answer.conflicts <= 300)
+  UNTIL verdict # SAT.Undecided;
+  Check(f, answer, verdict, FALSE); ASSERT((calls > 5) & (total > 2500)); ASSERT(Text.Contains(answer.proof, "\nd "));
+  (* Another formula: the solver starts again by itself. *)
+  F.Either(g, 1, 2); verdict := SAT.Continue(solver, g, none, limits, answer); Check(g, answer, verdict, TRUE);
+  List.Add(one, -1); List.Add(one, -2); ASSERT(SAT.Continue(solver, g, one, limits, answer) = SAT.Unsatisfiable);
+  ASSERT(List.Count(answer.core) = 2); ASSERT(Proof.Check(g, answer.proof, at) # Proof.Ok);
+  ASSERT(SAT.Continue(solver, g, none, limits, answer) = SAT.Satisfiable);
+  one := none; List.Add(one, 5); List.Add(one, 1); List.Add(one, -5);
+  ASSERT(SAT.Continue(solver, g, one, limits, answer) = SAT.Unsatisfiable); ASSERT(List.Count(answer.core) = 2);
+  F.Require(g, 5); F.Require(g, -5); ASSERT(Proof.Check(g, answer.proof, at) = Proof.Ok);
+  SAT.Close(solver); SAT.Close(solver);
+  (* The length of the proof. *)
+  SAT.Defaults(limits); limits.proofLength := 5000;
+  ASSERT(SAT.SolveWithin(f, limits, answer) = SAT.Undecided); ASSERT((answer.reason = SAT.ProofLimit) & (answer.proof = ""));
+  limits.proof := FALSE; Pigeons(5, f); ASSERT(SAT.SolveWithin(f, limits, answer) = SAT.Unsatisfiable); ASSERT(answer.proof = "");
+  FOR at := 0 TO 5 DO ASSERT(LEN(SAT.Why(at)) > 0) END
+END Limits;
+
+PROCEDURE main(): INTEGER;
+BEGIN Limits
+RETURN 0
+END main;
+END Main.

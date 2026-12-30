@@ -1,0 +1,27 @@
+MODULE Main;
+(* Numbers.Internal.Transform, on which other modules build. Numbers.FFT is judged in linear-fft. *)
+IMPORT Grid := Numbers.Internal.Grid, Transform := Numbers.Internal.Transform;
+
+(* What modules that build on the transform rely on: tails go in and come out. n times
+   the number v (1 + i), where v = 1 + 2^-70 is no REAL, gives n v (1 + i) and then 0, and v alone in
+   place 1 of 4 gives v, -i v, -v and i v. *)
+PROCEDURE Tails;
+CONST Tail = 8.470329472543003E-22;     (* 2^-70 *)
+VAR g: Grid.Grid; n, i, k: INTEGER; x, y: REAL;
+BEGIN
+  FOR n := 1 TO 40 DO
+    Grid.Open(g, 4, n); FOR k := 0 TO n - 1 DO FOR i := 0 TO 2 BY 2 DO Grid.Put(g, i, k, 1.0); Grid.Put(g, i + 1, k, Tail) END END; Transform.Forward(g);
+    FOR k := 0 TO n - 1 DO
+      FOR i := 0 TO 2 BY 2 DO x := 0.0; y := 0.0; IF k = 0 THEN x := FLT(n); y := x * Tail END; ASSERT(ABS((Grid.Get(g, i, k) - x) + (Grid.Get(g, i + 1, k) - y)) <= 1.0E-29 * FLT(n)) END
+    END;
+    Grid.Close(g)
+  END;
+  Grid.Open(g, 4, 4); Grid.Put(g, 0, 1, 1.0); Grid.Put(g, 1, 1, Tail); Transform.Forward(g);
+  ASSERT((Grid.Get(g, 0, 0) = 1.0) & (Grid.Get(g, 1, 0) = Tail) & (Grid.Get(g, 2, 1) = -1.0) & (Grid.Get(g, 3, 1) = -Tail) & (Grid.Get(g, 0, 2) = -1.0) & (Grid.Get(g, 1, 2) = -Tail) & (Grid.Get(g, 2, 3) = 1.0) & (Grid.Get(g, 3, 3) = Tail)); Grid.Close(g)
+END Tails;
+
+PROCEDURE main(): INTEGER;
+BEGIN Tails
+RETURN 0
+END main;
+END Main.

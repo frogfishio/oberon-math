@@ -1,0 +1,475 @@
+MODULE Numbers.Internal.Wide;
+(* Private to this package; it may change in any version.
+
+   Numbers of about 32 digits, held as the unevaluated sum of two REALs. The
+   other modules compute in this format and round once at the end. That is why
+   their results are correctly rounded in nearly every case.
+
+   Results come last and may be the same variable as an operand. Operands must
+   be finite. A product loses its extra digits when it leaves 1.0E-290 to
+   1.0E+300, so Exp and Round carry a power of two apart from the value.
+   The sum and product steps are those of Dekker and Knuth. They need REAL
+   arithmetic without fused or reassociated operations, as the compiler gives. *)
+IMPORT Math;
+
+CONST
+  (* BEGIN constants *)
+  PiHi* = 3.141592653589793; PiLo* = 1.2246467991473532E-16;
+  Ln2Hi* = 0.6931471805599453; Ln2Lo* = 2.3190468138462996E-17;
+  Ln10Hi* = 2.302585092994046; Ln10Lo* = -2.1707562233822494E-16;
+  EulerHi* = 0.5772156649015329; EulerLo* = -4.942915152430645E-18;
+  HalfLn2PiHi* = 0.9189385332046728; HalfLn2PiLo* = -3.8782941580672414E-17;
+  SqrtPiHi* = 1.772453850905516; SqrtPiLo* = -7.666586499825799E-17;
+  (* END constants *)
+  Splitter = 134217729.0;   (* 2^27 + 1 *)
+  Small = 1.0E-35;          (* below this only the first term counts *)
+
+TYPE
+  Real* = RECORD hi*, lo*: REAL END;   (* lo is at most half a unit of hi *)
+
+VAR
+  factor: ARRAY 36 OF Real;            (* 1 / k!. LIMITS.md#terms-of-a-method *)
+  turns: ARRAY 48 OF INTEGER;          (* 2 / pi in pieces of 30 bits. LIMITS.md#terms-of-a-method *)
+
+PROCEDURE Set*(hi, lo: REAL; VAR r: Real);
+BEGIN r.hi := hi; r.lo := lo END Set;
+
+(* r = a + b exactly. *)
+PROCEDURE Sum*(a, b: REAL; VAR r: Real);
+VAR s, t: REAL;
+BEGIN
+  s := a + b; t := s - a;
+  r.lo := (a - (s - t)) + (b - t); r.hi := s
+END Sum;
+
+(* The same for |a| >= |b|. *)
+PROCEDURE Quick(a, b: REAL; VAR r: Real);
+VAR s: REAL;
+BEGIN s := a + b; r.lo := b - (s - a); r.hi := s END Quick;
+
+(* r = a * b exactly. *)
+PROCEDURE Product*(a, b: REAL; VAR r: Real);
+VAR p, t, a1, a2, b1, b2: REAL;
+BEGIN
+  p := a * b;
+  t := Splitter * a; a1 := t - (t - a); a2 := a - a1;
+  t := Splitter * b; b1 := t - (t - b); b2 := b - b1;
+  r.lo := ((a1 * b1 - p) + a1 * b2 + a2 * b1) + a2 * b2; r.hi := p
+END Product;
+
+PROCEDURE Add*(a, b: Real; VAR r: Real);
+VAR s, t: Real;
+BEGIN
+  Sum(a.hi, b.hi, s); Sum(a.lo, b.lo, t);
+  Quick(s.hi, s.lo + t.hi, s);
+  Quick(s.hi, s.lo + t.lo, r)
+END Add;
+
+PROCEDURE AddReal*(a: Real; b: REAL; VAR r: Real);
+VAR s: Real;
+BEGIN Sum(a.hi, b, s); Quick(s.hi, s.lo + a.lo, r) END AddReal;
+
+PROCEDURE Negate*(a: Real; VAR r: Real);
+BEGIN r.hi := -a.hi; r.lo := -a.lo END Negate;
+
+PROCEDURE Subtract*(a, b: Real; VAR r: Real);
+VAR n: Real;
+BEGIN Negate(b, n); Add(a, n, r) END Subtract;
+
+PROCEDURE Multiply*(a, b: Real; VAR r: Real);
+VAR p: Real;
+BEGIN
+  Product(a.hi, b.hi, p);
+  Quick(p.hi, p.lo + (a.hi * b.lo + a.lo * b.hi), r)
+END Multiply;
+
+PROCEDURE MultiplyReal*(a: Real; b: REAL; VAR r: Real);
+VAR p: Real;
+BEGIN Product(a.hi, b, p); Quick(p.hi, p.lo + a.lo * b, r) END MultiplyReal;
+
+PROCEDURE Divide*(a, b: Real; VAR r: Real);
+VAR q1, q2: REAL; rest, t: Real;
+BEGIN
+  q1 := a.hi / b.hi; MultiplyReal(b, q1, t); Subtract(a, t, rest);
+  q2 := rest.hi / b.hi; MultiplyReal(b, q2, t); Subtract(rest, t, rest);
+  Quick(q1, q2, t); AddReal(t, rest.hi / b.hi, r)
+END Divide;
+
+PROCEDURE DivideReal*(a: Real; b: REAL; VAR r: Real);
+VAR w: Real;
+BEGIN Set(b, 0.0, w); Divide(a, w, r) END DivideReal;
+
+(* r = a / b for two REALs. *)
+PROCEDURE Ratio*(a, b: REAL; VAR r: Real);
+VAR v, w: Real;
+BEGIN Set(a, 0.0, v); Set(b, 0.0, w); Divide(v, w, r) END Ratio;
+
+(* Multiply by a power of two. *)
+PROCEDURE Scale*(VAR r: Real; n: INTEGER);
+BEGIN PACK(r.hi, n); PACK(r.lo, n) END Scale;
+
+PROCEDURE Sqrt*(a: Real; VAR r: Real);
+VAR q: REAL; t: Real;
+BEGIN
+  IF a.hi <= 0.0 THEN Set(0.0, 0.0, r)
+  ELSIF a.hi > 1.0E+290 THEN t := a; Scale(t, -200); Sqrt(t, r); Scale(r, 100)      (* the square of q could overflow *)
+  ELSIF a.hi < 1.0E-250 THEN t := a; Scale(t, 200); Sqrt(t, r); Scale(r, -100)       (* and lose digits *)
+  ELSE
+    q := Math.Sqrt(a.hi); Product(q, q, t); Subtract(a, t, t);
+    Quick(q, t.hi / (2.0 * q), r)
+  END
+END Sqrt;
+
+(* The REAL nearest to a * 2^n, also where the result is subnormal. *)
+PROCEDURE Round*(a: Real; n: INTEGER): REAL;
+VAR x, step: REAL; t: Real; e: INTEGER;
+BEGIN
+  x := a.hi + a.lo;
+  IF (x # 0.0) & Math.IsFinite(x) THEN
+    IF n > 5000 THEN n := 5000 ELSIF n < -5000 THEN n := -5000 END;  (* LIMITS.md#results-outside-the-reals *)
+    step := x; UNPK(step, e);
+    IF e + n < -1080 THEN x := 0.0 * x
+    ELSIF e + n < -1022 THEN
+      (* Round to a multiple of 2^-1074 before scaling, which is then exact. *)
+      step := 4503599627370496.0; PACK(step, -1074 - n);
+      IF a.hi < 0.0 THEN step := -step END;
+      Sum(step, a.hi, t); x := (t.hi + (t.lo + a.lo)) - step;
+      IF (x = 0.0) & (a.hi < 0.0) THEN x := -0.0 END;
+      PACK(x, n)
+    ELSE PACK(x, n)
+    END
+  END
+RETURN x
+END Round;
+
+(* exp(a) - 1 for |a| <= 0.36, with full relative precision. *)
+PROCEDURE SmallExpm1(a: Real; VAR r: Real);
+VAR s, x: Real; k: INTEGER;
+BEGIN
+  x := a;
+  IF ABS(x.hi) < Small THEN r := x
+  ELSE
+    s := factor[26];
+    FOR k := 25 TO 1 BY -1 DO Multiply(s, x, s); Add(s, factor[k], s) END;
+    Multiply(s, x, r)
+  END
+END SmallExpm1;
+
+(* exp(a) = r * 2^n with r between 0.7 and 1.5. *)
+PROCEDURE Exp*(a: Real; VAR r: Real; VAR n: INTEGER);
+VAR t, ln2: Real; k: INTEGER;
+BEGIN
+  IF a.hi > 1.0E+15 THEN Set(1.0, 0.0, r); n := 1000000000000000  (* LIMITS.md#results-outside-the-reals *)
+  ELSIF a.hi < -1.0E+15 THEN Set(1.0, 0.0, r); n := -1000000000000000  (* LIMITS.md#results-outside-the-reals *)
+  ELSE
+    k := FLOOR(a.hi / Ln2Hi + 0.5); Set(Ln2Hi, Ln2Lo, ln2);
+    MultiplyReal(ln2, FLT(k), t); Subtract(a, t, t);
+    SmallExpm1(t, t); AddReal(t, 1.0, r); n := k
+  END
+END Exp;
+
+(* exp(a) - 1 for a at most 700, with full relative precision. *)
+PROCEDURE Expm1*(a: Real; VAR r: Real);
+VAR n: INTEGER; t: Real;
+BEGIN
+  IF ABS(a.hi) <= 0.35 THEN SmallExpm1(a, r)
+  ELSIF a.hi < -100.0 THEN Set(-1.0, 0.0, r)
+  ELSE Exp(a, t, n); Scale(t, n); AddReal(t, -1.0, r)
+  END
+END Expm1;
+
+(* ln(1 + a) for a between -0.3 and 0.42. One step of Halley's method, which
+   triples the digits, from a REAL approximation. *)
+PROCEDURE SmallLog1p(a: Real; VAR r: Real);
+VAR u, y: REAL; x, e, up, down: Real;
+BEGIN
+  x := a;
+  IF ABS(x.hi) < Small THEN r := x
+  ELSE
+    u := 1.0 + x.hi;
+    IF u = 1.0 THEN y := x.hi ELSE y := Math.Log(u) * x.hi / (u - 1.0) END;
+    Set(y, 0.0, e); SmallExpm1(e, e);
+    Subtract(x, e, up); Add(x, e, down); AddReal(down, 2.0, down);
+    Divide(up, down, up); Quick(y, 2.0 * up.hi, r); AddReal(r, 2.0 * up.lo, r)
+  END
+END SmallLog1p;
+
+(* ln(a * 2^n) for a > 0. *)
+PROCEDURE LogScaled*(a: Real; n: INTEGER; VAR r: Real);
+VAR x: REAL; k: INTEGER; m, ln2: Real;
+BEGIN
+  x := a.hi; UNPK(x, k); m := a;
+  IF x > 1.41 THEN INC(k) END;  (* LIMITS.md#changes-of-formula *)
+  IF k < -900 THEN Scale(m, 100); Scale(m, -k - 100) ELSE Scale(m, -k) END;
+  AddReal(m, -1.0, m); SmallLog1p(m, m);
+  Set(Ln2Hi, Ln2Lo, ln2); MultiplyReal(ln2, FLT(k + n), ln2); Add(ln2, m, r)
+END LogScaled;
+
+PROCEDURE Log*(a: Real; VAR r: Real);
+BEGIN LogScaled(a, 0, r) END Log;
+
+(* ln(1 + a) for a > -1, with full relative precision. *)
+PROCEDURE Log1p*(a: Real; VAR r: Real);
+VAR t: Real;
+BEGIN
+  IF (a.hi > -0.29) & (a.hi < 0.41) THEN SmallLog1p(a, r)
+  ELSE AddReal(a, 1.0, t); Log(t, r)
+  END
+END Log1p;
+
+(* ln(1 + a) - a for a > -1, with full relative precision. *)
+PROCEDURE Log1pMinus*(a: Real; VAR r: Real);
+VAR s, t, x: Real; k: INTEGER;
+BEGIN
+  x := a;
+  IF ABS(x.hi) > 0.001 THEN Log1p(x, t); Subtract(t, x, r)
+  ELSE
+    (* -a^2/2 + a^3/3 - ... *)
+    Ratio(1.0, 13.0, s);
+    FOR k := 12 TO 2 BY -1 DO  (* LIMITS.md#terms-of-a-method *)
+      Multiply(s, x, s); Negate(s, s); Ratio(1.0, FLT(k), t); Add(s, t, s)
+    END;
+    Multiply(s, x, s); Multiply(s, x, s); Negate(s, r)
+  END
+END Log1pMinus;
+
+(* Sine and cosine of a for |a| <= 0.8. *)
+PROCEDURE SmallSinCos*(a: Real; VAR s, c: Real);
+VAR x, y: Real; k: INTEGER;
+BEGIN
+  x := a; Multiply(x, x, y); Negate(y, y);
+  IF ABS(x.hi) < Small THEN s := x; Set(1.0, 0.0, c)
+  ELSE
+    s := factor[31]; c := factor[32];
+    FOR k := 15 TO 1 BY -1 DO
+      Multiply(c, y, c); Add(c, factor[2 * k], c);
+      Multiply(s, y, s); Add(s, factor[2 * k - 1], s)
+    END;
+    Multiply(s, x, s);
+    Multiply(c, y, c); AddReal(c, 1.0, c)
+  END
+END SmallSinCos;
+
+(* Turn (s, c) by m quarter turns. *)
+PROCEDURE Turn*(m: INTEGER; VAR s, c: Real);
+VAR t: Real;
+BEGIN
+  m := m MOD 4;
+  IF ODD(m) THEN t := s; s := c; Negate(t, c) END;
+  IF m >= 2 THEN Negate(s, s); Negate(c, c) END  (* LIMITS.md#counts-of-the-method *)
+END Turn;
+
+(* Sine and cosine of pi * a, exact at multiples of 1/2. *)
+PROCEDURE SinCosPi*(a: Real; VAR s, c: Real);
+VAR t, u: Real; m, k: INTEGER;
+BEGIN
+  t := a; m := 0;
+  FOR k := 1 TO 2 DO  (* LIMITS.md#counts-of-the-method *)
+    (* The first pass takes the whole part of hi, the second that of lo. *)
+    IF ABS(t.hi) >= 1.8014398509481984E+16 THEN Quick(t.lo, 0.0, t) END;  (* LIMITS.md#form-of-a-real *)
+    IF ABS(t.hi) < 1.8014398509481984E+16 THEN  (* LIMITS.md#form-of-a-real *)
+      m := (m + FLOOR(2.0 * t.hi + 0.5) MOD 4) MOD 4;
+      AddReal(t, -0.5 * FLT(FLOOR(2.0 * t.hi + 0.5)), t)
+    END
+  END;
+  Set(PiHi, PiLo, u); Multiply(t, u, t);
+  SmallSinCos(t, s, c); Turn(m, s, c)
+END SinCosPi;
+
+(* The same for finite x from 0.5 on. The quarter turns in x are counted in
+   whole numbers, with 200 bits kept after the point, as Payne and Hanek do. *)
+PROCEDURE Reduced(x: REAL; VAR s, c: Real);
+CONST Size = 12; Piece = 1073741824;  (* LIMITS.md#terms-of-a-method *)
+VAR z: ARRAY Size OF INTEGER; (* most significant first *)
+    m, e, first, i, low, high, carry, point, quarter: INTEGER; r, u: Real; negative: BOOLEAN;
+
+  (* The bit of weight 2^at in z * 2^-point. *)
+  PROCEDURE Bit(at: INTEGER): INTEGER;
+  VAR k: INTEGER;
+  BEGIN k := at + point RETURN ASR(z[Size - 1 - k DIV 30], k MOD 30) MOD 2 END Bit;
+
+BEGIN
+  UNPK(x, e); PACK(x, 52); m := FLOOR(x); e := e - 52;
+  high := m DIV Piece; low := m MOD Piece;
+  (* Pieces that only add multiples of 4 to the count are left out. *)
+  first := 0; WHILE e - 30 * (first + 1) >= 2 DO INC(first) END;  (* LIMITS.md#counts-of-the-method *)
+  FOR i := 0 TO Size - 1 DO z[i] := 0 END;
+  FOR i := 0 TO Size - 3 DO
+    INC(z[i + 2], turns[first + i] * low); INC(z[i + 1], turns[first + i] * high)
+  END;
+  carry := 0;
+  FOR i := Size - 1 TO 0 BY -1 DO
+    carry := carry + z[i]; z[i] := carry MOD Piece; carry := carry DIV Piece
+  END;
+  point := 30 * (first + Size - 2) - e;
+  quarter := 2 * Bit(1) + Bit(0); negative := Bit(-1) = 1;
+  Set(0.0, 0.0, r);
+  (* Clear the count, and take 1 - fraction where the fraction is above 1/2. *)
+  first := Size - 1 - point DIV 30;
+  z[first] := z[first] MOD LSL(1, point MOD 30);
+  IF negative THEN
+    INC(quarter); carry := 0;
+    FOR i := Size - 1 TO first + 1 BY -1 DO
+      carry := carry - z[i]; z[i] := carry MOD Piece; carry := carry DIV Piece
+    END;
+    z[first] := LSL(1, point MOD 30) + carry - z[first]
+  END;
+  FOR i := Size - 1 TO first BY -1 DO
+    Set(FLT(z[i]), 0.0, u); Scale(u, 30 * (Size - 1 - i) - point); Add(r, u, r)
+  END;
+  IF negative THEN Negate(r, r) END;
+  Set(0.5 * PiHi, 0.5 * PiLo, u); Multiply(r, u, r);
+  SmallSinCos(r, s, c); Turn(quarter, s, c)
+END Reduced;
+
+(* Sine and cosine of x for any finite x > 0. *)
+PROCEDURE SinCos*(x: REAL; VAR s, c: Real);
+VAR r: Real;
+BEGIN IF x < 0.5 THEN Set(x, 0.0, r); SmallSinCos(r, s, c) ELSE Reduced(x, s, c) END END SinCos;
+
+(* The angle in 0 to pi/4 whose sine is s and cosine is c, where one of them
+   may be inexact in the last digits. y is the angle to about 16 digits. *)
+PROCEDURE Refine(y: REAL; s, c: Real; VAR r: Real);
+VAR a, u, v, d: Real;
+BEGIN
+  (* sin(a - y) is so small that it equals a - y up to its cube. *)
+  Set(y, 0.0, a); SmallSinCos(a, u, v);
+  Multiply(s, v, v); Multiply(c, u, u); Subtract(v, u, d);
+  AddReal(d, y, r)
+END Refine;
+
+(* The arc sine of s for s from 0 to 0.71. *)
+PROCEDURE SmallAsin(s: Real; VAR r: Real);
+VAR c: Real;
+BEGIN
+  Multiply(s, s, c); Negate(c, c); AddReal(c, 1.0, c); Sqrt(c, c);
+  Refine(Math.Atan2(s.hi, c.hi), s, c, r)
+END SmallAsin;
+
+PROCEDURE Acos*(x: REAL; VAR r: Real);
+VAR t, half: Real;
+BEGIN
+  Set(0.5 * PiHi, 0.5 * PiLo, half);
+  IF ABS(x) <= 0.7 THEN
+    Set(ABS(x), 0.0, t); SmallAsin(t, t);
+    IF x > 0.0 THEN Negate(t, t) END;
+    Add(half, t, r)
+  ELSE
+    (* acos(x) = 2 asin(sqrt((1 - x) / 2)) *)
+    Sum(1.0, -ABS(x), t); Scale(t, -1); Sqrt(t, t); SmallAsin(t, t); Scale(t, 1);
+    IF x < 0.0 THEN Scale(half, 1); Subtract(half, t, r) ELSE r := t END
+  END
+END Acos;
+
+(* For x from 0 to 1. *)
+PROCEDURE Asin*(x: REAL; VAR r: Real);
+VAR t, half: Real;
+BEGIN
+  IF x <= 0.7 THEN Set(x, 0.0, t); SmallAsin(t, r)
+  ELSE Acos(x, t); Set(0.5 * PiHi, 0.5 * PiLo, half); Subtract(half, t, r)
+  END
+END Asin;
+
+(* For x > 0, infinity included. *)
+PROCEDURE Atan*(x: REAL; VAR r: Real);
+VAR t, h, half: Real;
+BEGIN
+  Set(0.5 * PiHi, 0.5 * PiLo, half);
+  IF x > 1.0E+40 THEN r := half
+  ELSE
+    IF x > 1.0 THEN Ratio(1.0, x, t) ELSE Set(x, 0.0, t) END;
+    (* sin = t / h and cos = 1 / h, with h the root of 1 + t^2. *)
+    Multiply(t, t, h); AddReal(h, 1.0, h); Sqrt(h, h);
+    Divide(t, h, t); SmallAsin(t, t);
+    IF x > 1.0 THEN Subtract(half, t, r) ELSE r := t END
+  END
+END Atan;
+
+BEGIN
+  (* BEGIN tables *)
+  turns[0] := 683565275;
+  turns[1] := 618938706;
+  turns[2] := 670080351;
+  turns[3] := 301282525;
+  turns[4] := 808900773;
+  turns[5] := 429114425;
+  turns[6] := 17299781;
+  turns[7] := 598466235;
+  turns[8] := 827878857;
+  turns[9] := 115581988;
+  turns[10] := 927694873;
+  turns[11] := 154069513;
+  turns[12] := 879003455;
+  turns[13] := 568242635;
+  turns[14] := 78028027;
+  turns[15] := 679622133;
+  turns[16] := 196006177;
+  turns[17] := 244958978;
+  turns[18] := 449936889;
+  turns[19] := 20550102;
+  turns[20] := 241226958;
+  turns[21] := 524929093;
+  turns[22] := 1043265508;
+  turns[23] := 674963448;
+  turns[24] := 637532033;
+  turns[25] := 427884274;
+  turns[26] := 1011232104;
+  turns[27] := 174923629;
+  turns[28] := 228570057;
+  turns[29] := 1018207092;
+  turns[30] := 1025047962;
+  turns[31] := 509602349;
+  turns[32] := 491384497;
+  turns[33] := 1052663575;
+  turns[34] := 754195687;
+  turns[35] := 931811986;
+  turns[36] := 983236311;
+  turns[37] := 991033557;
+  turns[38] := 874600460;
+  turns[39] := 809958523;
+  turns[40] := 451607603;
+  turns[41] := 1002572207;
+  turns[42] := 282621607;
+  turns[43] := 596730206;
+  turns[44] := 965132825;
+  turns[45] := 429413873;
+  turns[46] := 310485250;
+  turns[47] := 234870912;
+  Set(1.0, 0.0, factor[0]);
+  Set(1.0, 0.0, factor[1]);
+  Set(0.5, 0.0, factor[2]);
+  Set(0.16666666666666666, 9.25185853854297E-18, factor[3]);
+  Set(0.041666666666666664, 2.3129646346357427E-18, factor[4]);
+  Set(0.008333333333333333, 1.1564823173178714E-19, factor[5]);
+  Set(0.001388888888888889, -5.300543954373577E-20, factor[6]);
+  Set(0.0001984126984126984, 1.7209558293420705E-22, factor[7]);
+  Set(2.48015873015873E-05, 2.1511947866775882E-23, factor[8]);
+  Set(2.7557319223985893E-06, -1.858393274046472E-22, factor[9]);
+  Set(2.755731922398589E-07, 2.3767714622250297E-23, factor[10]);
+  Set(2.505210838544172E-08, -1.448814070935912E-24, factor[11]);
+  Set(2.08767569878681E-09, -1.20734505911326E-25, factor[12]);
+  Set(1.6059043836821613E-10, 1.2585294588752098E-26, factor[13]);
+  Set(1.1470745597729725E-11, 2.0655512752830745E-28, factor[14]);
+  Set(7.647163731819816E-13, 7.03872877733453E-30, factor[15]);
+  Set(4.779477332387385E-14, 4.399205485834081E-31, factor[16]);
+  Set(2.8114572543455206E-15, 1.6508842730861433E-31, factor[17]);
+  Set(1.5619206968586225E-16, 1.1910679660273754E-32, factor[18]);
+  Set(8.22063524662433E-18, 2.2141894119604265E-34, factor[19]);
+  Set(4.110317623312165E-19, 1.4412973378659527E-36, factor[20]);
+  Set(1.9572941063391263E-20, -1.3643503830087908E-36, factor[21]);
+  Set(8.896791392450574E-22, -7.911402614872376E-38, factor[22]);
+  Set(3.868170170630684E-23, -8.843177655482344E-40, factor[23]);
+  Set(1.6117375710961184E-24, -3.6846573564509766E-41, factor[24]);
+  Set(6.446950284384474E-26, -1.9330404233703465E-42, factor[25]);
+  Set(2.4795962632247976E-27, -1.2953730964765229E-43, factor[26]);
+  Set(9.183689863795546E-29, 1.4303150396787322E-45, factor[27]);
+  Set(3.279889237069838E-30, 1.5117542744029879E-46, factor[28]);
+  Set(1.1309962886447716E-31, 1.0498015412959506E-47, factor[29]);
+  Set(3.7699876288159054E-33, 2.5870347832750324E-49, factor[30]);
+  Set(1.216125041553518E-34, 5.586290567888806E-51, factor[31]);
+  Set(3.8003907548547434E-36, 1.7457158024652518E-52, factor[32]);
+  Set(1.151633562077195E-37, -6.09957445788454E-54, factor[33]);
+  Set(3.387157535521162E-39, 5.09056148151085E-56, factor[34]);
+  Set(9.67759295863189E-41, 3.202295548645562E-57, factor[35]);
+  (* END tables *)
+END Numbers.Internal.Wide.

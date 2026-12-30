@@ -1,0 +1,464 @@
+(** The gamma, error, incomplete gamma and beta functions and their inverses.
+
+   No call traps. A NaN argument, or one outside the stated domain, gives a NaN.
+   A pole gives a signed infinity where the function goes one way, else a NaN.
+   Every pair of a lower part P and an upper part Q adds up to 1. Take the one
+   you need: 1 - P has lost its digits when P is near 1. *)
+MODULE Numbers.Special;
+IMPORT Math, N := Numbers, W := Numbers.Internal.Wide, K := Numbers.Internal.Kernel, Q := Numbers.Internal.Integrals;
+
+CONST
+  Tiny = 1.0E-20;  (* LIMITS.md#parts-too-small-to-count *)
+  Beyond = 1.0E+60;        (* from here the waves of SinIntegral and CosIntegral are their first term. LIMITS.md#parts-too-small-to-count *)
+  FarOut = 1.0E+40;        (* from here a Fresnel integral is 1/2 *)
+  Branch = -0.36787944117144233;      (* the REAL nearest to -1 / e. LIMITS.md#facts-of-mathematics *)
+
+PROCEDURE Wide(x: REAL; VAR r: W.Real);
+BEGIN W.Set(x, 0.0, r) END Wide;
+
+(* A finite whole number, as every REAL from 2^52 on is. *)
+PROCEDURE IsWhole(x: REAL): BOOLEAN;
+VAR whole: BOOLEAN;
+BEGIN
+  whole := ABS(x) >= 4503599627370496.0;  (* LIMITS.md#form-of-a-real *)
+  IF ~whole THEN whole := FLT(FLOOR(x)) = x END
+RETURN whole
+END IsWhole;
+
+(* ---- Gamma and its logarithm ---- *)
+
+(** Gamma(x); (n - 1)! for a whole n > 0. Infinity from 171.63 on and at 0.0,
+   -Infinity at -0.0. NaN at the negative whole numbers. *)
+PROCEDURE Gamma*(x: REAL): REAL;
+VAR y: REAL; a, b, s, c: W.Real; n: INTEGER;
+BEGIN
+  IF ABS(x) < Tiny THEN y := 1.0 / x
+  ELSIF (x # x) OR (x < 0.0) & ((x = -N.Infinity) OR IsWhole(x)) THEN y := N.NaN
+  ELSIF x > 180.0 THEN y := N.Infinity  (* LIMITS.md#results-outside-the-reals *)
+  ELSIF x > 0.0 THEN Wide(x, a); K.Gamma(a, a, n); y := W.Round(a, n)
+  ELSIF x < -200.0 THEN y := 0.0; IF ODD(FLOOR(x)) THEN y := -y END  (* LIMITS.md#results-outside-the-reals *)
+  ELSE
+    (* Gamma(x) Gamma(1 - x) = pi / sin(pi x) *)
+    Wide(x, a); W.SinCosPi(a, s, c); W.Sum(1.0, -x, b); K.Gamma(b, b, n);
+    W.Multiply(s, b, s); W.Set(W.PiHi, W.PiLo, c); W.Divide(c, s, a); y := W.Round(a, -n)
+  END
+RETURN y
+END Gamma;
+
+(** ln |Gamma(x)|. Infinity at 0 and the negative whole numbers. Between those the
+   value has a zero, and right beside it only 30 digits after the point are good. *)
+PROCEDURE LogGamma*(x: REAL): REAL;
+VAR y: REAL; a, b, s, c: W.Real; n: INTEGER;
+BEGIN
+  IF x # x THEN y := N.NaN
+  ELSIF N.IsInfinite(x) OR (x <= 0.0) & IsWhole(x) THEN y := N.Infinity
+  ELSIF ABS(x) < Tiny THEN Wide(ABS(x), a); W.Log(a, a); y := -W.Round(a, 0)
+  ELSIF x > 1.0E+40 THEN  (* LIMITS.md#parts-too-small-to-count *)
+    (* x (ln x - 1); what is left out is far below the last place. *)
+    Wide(x, a); W.Log(a, b); W.AddReal(b, -1.0, b); UNPK(x, n);
+    W.MultiplyReal(b, x, b); y := W.Round(b, n)
+  ELSIF x > 0.0 THEN Wide(x, a); K.LogGamma(a, a); y := W.Round(a, 0)
+  ELSE
+    Wide(x, a); W.SinCosPi(a, s, c); IF s.hi < 0.0 THEN W.Negate(s, s) END;
+    W.Set(W.PiHi, W.PiLo, c); W.Divide(c, s, s); W.Log(s, s);
+    W.Sum(1.0, -x, b); K.LogGamma(b, b); W.Subtract(s, b, a); y := W.Round(a, 0)
+  END
+RETURN y
+END LogGamma;
+
+(** The derivative of LogGamma. -Infinity at 0.0, Infinity at -0.0, NaN at the
+   negative whole numbers. Right beside a negative zero, such as -0.5040830082644554, only 30 digits after
+   the point are good. *)
+PROCEDURE Digamma*(x: REAL): REAL;
+VAR y: REAL; a, b, s, c: W.Real;
+BEGIN
+  IF ABS(x) < Tiny THEN y := -1.0 / x
+  ELSIF (x # x) OR (x < 0.0) & ((x = -N.Infinity) OR IsWhole(x)) THEN y := N.NaN
+  ELSIF x = N.Infinity THEN y := x
+  ELSE
+    Wide(x, a);
+    IF x > 1.0E+30 THEN W.Log(a, a)  (* LIMITS.md#parts-too-small-to-count *)
+    ELSIF x > 0.0 THEN K.Polygamma(0, a, a)
+    ELSE
+      (* digamma(x) = digamma(1 - x) - pi / tan(pi x) *)
+      W.SinCosPi(a, s, c); W.Divide(c, s, c); W.Set(W.PiHi, W.PiLo, s); W.Multiply(c, s, c);
+      W.Sum(1.0, -x, b); K.Polygamma(0, b, b); W.Subtract(b, c, a)
+    END;
+    y := W.Round(a, 0)
+  END
+RETURN y
+END Digamma;
+
+(** The derivative of Digamma. Infinity at 0 and the negative whole numbers. *)
+PROCEDURE Trigamma*(x: REAL): REAL;
+VAR y: REAL; a, b, s, c: W.Real; n: INTEGER;
+BEGIN
+  IF (x # x) OR (x = -N.Infinity) THEN y := N.NaN
+  ELSIF (x <= 0.0) & IsWhole(x) THEN y := N.Infinity
+  ELSIF ABS(x) < Tiny THEN
+    (* 1 / x^2 *)
+    UNPK(x, n); W.Ratio(1.0, x, a); W.Multiply(a, a, a); y := W.Round(a, -2 * n)
+  ELSIF x > 1.0E+30 THEN y := 1.0 / x  (* LIMITS.md#parts-too-small-to-count *)
+  ELSE
+    Wide(x, a);
+    IF x > 0.0 THEN K.Polygamma(1, a, a)
+    ELSE
+      (* trigamma(x) + trigamma(1 - x) = (pi / sin(pi x))^2 *)
+      W.SinCosPi(a, s, c); W.Set(W.PiHi, W.PiLo, c); W.Divide(c, s, c); W.Multiply(c, c, c);
+      W.Sum(1.0, -x, b); K.Polygamma(1, b, b); W.Subtract(c, b, a)
+    END;
+    y := W.Round(a, 0)
+  END
+RETURN y
+END Trigamma;
+
+(* Every parameter of the functions below: any finite number above 0. *)
+PROCEDURE Fits(a: REAL): BOOLEAN;
+BEGIN RETURN (a > 0.0) & (a <= N.MaxReal) END Fits;
+
+(** Gamma(a) Gamma(b) / Gamma(a + b) for a, b > 0. *)
+PROCEDURE Beta*(a, b: REAL): REAL;
+VAR y: REAL; n: INTEGER; u, v: W.Real;
+BEGIN
+  y := N.NaN;
+  IF Fits(a) & Fits(b) THEN
+    Wide(a, u); Wide(b, v); K.LogBeta(u, v, u); W.Exp(u, u, n); y := W.Round(u, n)
+  END
+RETURN y
+END Beta;
+
+(** ln Beta(a, b), for the same a and b. -Infinity where it is below the REALs: only if both are above 9.7e307, and for a = b from 1.297e308 on.
+   It is 0 along a curve through a = b = 1, and right beside it only 30 digits after the point are good. *)
+PROCEDURE LogBeta*(a, b: REAL): REAL;
+VAR y: REAL; u, v: W.Real;
+BEGIN
+  y := N.NaN;
+  IF Fits(a) & Fits(b) THEN Wide(a, u); Wide(b, v); K.LogBeta(u, v, u); y := W.Round(u, 0) END
+RETURN y
+END LogBeta;
+
+(* ---- The error function ---- *)
+
+(** 2 / sqrt(pi) times the integral of exp(-t^2) from 0 to x. *)
+PROCEDURE Erf*(x: REAL): REAL;
+VAR y: REAL; n, m: INTEGER; a, p, q: W.Real;
+BEGIN
+  y := ABS(x);
+  IF x # x THEN y := x
+  ELSE
+    IF y > 6.0 THEN y := 1.0  (* LIMITS.md#results-outside-the-reals *)
+    ELSIF y = 0.0 THEN y := 0.0
+    ELSIF y < Tiny THEN
+      UNPK(y, n); Wide(2.0 * y, a); W.Set(W.SqrtPiHi, W.SqrtPiLo, p); W.Divide(a, p, a);
+      y := W.Round(a, n)
+    ELSE W.Product(y, y, a); W.Set(0.5, 0.0, p); K.IncompleteGamma(p, a, p, n, q, m); y := W.Round(p, n)
+    END;
+    IF N.IsNegative(x) THEN y := -y END
+  END
+RETURN y
+END Erf;
+
+(** 1 - Erf(x), accurate for large x too. Zero from 27.23 on. *)
+PROCEDURE Erfc*(x: REAL): REAL;
+VAR y: REAL; n, m: INTEGER; a, p, q: W.Real;
+BEGIN
+  y := ABS(x);
+  IF x # x THEN y := x
+  ELSIF y < Tiny THEN y := 1.0
+  ELSIF x > 28.0 THEN y := 0.0
+  ELSIF x < -6.0 THEN y := 2.0
+  ELSE
+    W.Product(y, y, a); W.Set(0.5, 0.0, p); K.IncompleteGamma(p, a, p, n, q, m);
+    IF x > 0.0 THEN y := W.Round(q, m)
+    ELSE W.Scale(p, n); W.AddReal(p, 1.0, p); y := W.Round(p, 0)
+    END
+  END
+RETURN y
+END Erfc;
+
+(* ---- Incomplete gamma ---- *)
+
+PROCEDURE GammaParts(a, x: REAL; upper: BOOLEAN): REAL;
+VAR y: REAL; n, m: INTEGER; u, v, p, q: W.Real;
+BEGIN
+  IF ~Fits(a) OR ~(x >= 0.0) THEN y := N.NaN
+  ELSIF x = 0.0 THEN y := FLT(ORD(upper))
+  ELSIF x = N.Infinity THEN y := FLT(ORD(~upper))
+  ELSE
+    Wide(a, u); Wide(x, v); K.IncompleteGamma(u, v, p, n, q, m);
+    IF upper THEN y := W.Round(q, m) ELSE y := W.Round(p, n) END
+  END
+RETURN y
+END GammaParts;
+
+(** The integral of t^(a - 1) exp(-t) from 0 to x, divided by Gamma(a), for x >= 0
+   and a > 0. *)
+PROCEDURE GammaP*(a, x: REAL): REAL;
+BEGIN RETURN GammaParts(a, x, FALSE) END GammaP;
+
+(** The integral of t^(a - 1) exp(-t) from x to infinity, divided by Gamma(a): 1 - GammaP(a, x) with all
+   its digits. *)
+PROCEDURE GammaQ*(a, x: REAL): REAL;
+BEGIN RETURN GammaParts(a, x, TRUE) END GammaQ;
+
+(* ---- Incomplete beta ---- *)
+
+PROCEDURE BetaParts(a, b, x: REAL; upper: BOOLEAN): REAL;
+VAR r: REAL; n, m: INTEGER; u, v, t, y, p, q: W.Real;
+BEGIN
+  IF ~Fits(a) OR ~Fits(b) OR ~((x >= 0.0) & (x <= 1.0)) THEN r := N.NaN
+  ELSIF x = 0.0 THEN r := FLT(ORD(upper))
+  ELSIF x = 1.0 THEN r := FLT(ORD(~upper))
+  ELSE
+    Wide(a, u); Wide(b, v); Wide(x, t); W.Sum(1.0, -x, y);
+    K.IncompleteBeta(u, v, t, y, p, n, q, m);
+    IF upper THEN r := W.Round(q, m) ELSE r := W.Round(p, n) END
+  END
+RETURN r
+END BetaParts;
+
+(** The integral of t^(a - 1) (1 - t)^(b - 1) from 0 to x, divided by Beta(a, b),
+   for x from 0 to 1 and a, b > 0. *)
+PROCEDURE BetaP*(a, b, x: REAL): REAL;
+BEGIN RETURN BetaParts(a, b, x, FALSE) END BetaP;
+
+(** The integral of t^(a - 1) (1 - t)^(b - 1) from x to 1, divided by Beta(a, b): 1 - BetaP(a, b, x) with
+   all its digits. *)
+PROCEDURE BetaQ*(a, b, x: REAL): REAL;
+BEGIN RETURN BetaParts(a, b, x, TRUE) END BetaQ;
+
+(* ---- Inverses ---- *)
+
+(* The logarithm of x where the lower part is p, or the upper part if upper. *)
+PROCEDURE SolveGamma(a: W.Real; p: REAL; upper: BOOLEAN; VAR t: W.Real);
+VAR u, v: W.Real;
+BEGIN
+  Wide(p, u); W.Sum(1.0, -p, v);
+  IF upper THEN K.InverseGamma(a, v, u, t) ELSE K.InverseGamma(a, u, v, t) END
+END SolveGamma;
+
+PROCEDURE GammaPoint(a, p: REAL; upper: BOOLEAN): REAL;
+VAR y: REAL; n: INTEGER; u, t: W.Real;
+BEGIN
+  IF ~Fits(a) OR ~((p >= 0.0) & (p <= 1.0)) THEN y := N.NaN
+  ELSIF p = FLT(ORD(upper)) THEN y := 0.0
+  ELSIF p = FLT(ORD(~upper)) THEN y := N.Infinity
+  ELSE Wide(a, u); SolveGamma(u, p, upper, t); W.Exp(t, t, n); y := W.Round(t, n)
+  END
+RETURN y
+END GammaPoint;
+
+(** The x with GammaP(a, x) = p, for p from 0 to 1. *)
+PROCEDURE InverseGammaP*(a, p: REAL): REAL;
+BEGIN RETURN GammaPoint(a, p, FALSE) END InverseGammaP;
+
+(** The x with GammaQ(a, x) = q, for q from 0 to 1. Take this one for a small upper tail. *)
+PROCEDURE InverseGammaQ*(a, q: REAL): REAL;
+BEGIN RETURN GammaPoint(a, q, TRUE) END InverseGammaQ;
+
+PROCEDURE BetaPoint(a, b, p: REAL; upper: BOOLEAN): REAL;
+VAR r: REAL; n, m: INTEGER; u, v, x, y, t: W.Real;
+BEGIN
+  IF ~Fits(a) OR ~Fits(b) OR ~((p >= 0.0) & (p <= 1.0)) THEN r := N.NaN
+  ELSIF p = FLT(ORD(upper)) THEN r := 0.0
+  ELSIF p = FLT(ORD(~upper)) THEN r := 1.0
+  ELSE
+    Wide(a, u); Wide(b, v); Wide(p, x); W.Sum(1.0, -p, y);
+    IF upper THEN K.InverseBeta(u, v, y, x, t) ELSE K.InverseBeta(u, v, x, y, t) END;
+    K.Unlogit(t, x, n, y, m); r := W.Round(x, n)
+  END
+RETURN r
+END BetaPoint;
+
+(** The x with BetaP(a, b, x) = p, for p from 0 to 1. *)
+PROCEDURE InverseBetaP*(a, b, p: REAL): REAL;
+BEGIN RETURN BetaPoint(a, b, p, FALSE) END InverseBetaP;
+
+(** The x with BetaQ(a, b, x) = q, for q from 0 to 1. Take this one for a small upper tail. *)
+PROCEDURE InverseBetaQ*(a, b, q: REAL): REAL;
+BEGIN RETURN BetaPoint(a, b, q, TRUE) END InverseBetaQ;
+
+(** The x with Erf(x) = y, for y from -1 to 1. *)
+PROCEDURE InverseErf*(y: REAL): REAL;
+VAR x: REAL; n: INTEGER; a, t: W.Real;
+BEGIN
+  x := ABS(y);
+  IF x > 1.0 THEN x := N.NaN
+  ELSIF ~(x > 0.0) THEN x := y
+  ELSE
+    IF x = 1.0 THEN x := N.Infinity
+    ELSIF x < Tiny THEN
+      UNPK(x, n); Wide(0.5 * x, a); W.Set(W.SqrtPiHi, W.SqrtPiLo, t); W.Multiply(a, t, a); x := W.Round(a, n)
+    ELSE (* Erf(x) = P(1/2, x^2) *)
+      Wide(0.5, a); SolveGamma(a, x, FALSE, t); W.Scale(t, -1); W.Exp(t, t, n); x := W.Round(t, n)
+    END;
+    IF y < 0.0 THEN x := -x END
+  END
+RETURN x
+END InverseErf;
+
+(** The x with Erfc(x) = q, for q from 0 to 2. *)
+PROCEDURE InverseErfc*(q: REAL): REAL;
+VAR x: REAL; n: INTEGER; a, t: W.Real;
+BEGIN
+  IF ~((q >= 0.0) & (q <= 2.0)) THEN x := N.NaN  (* LIMITS.md#where-a-result-exists *)
+  ELSIF q = 0.0 THEN x := N.Infinity
+  ELSIF q >= 0.5 THEN x := InverseErf(1.0 - q)    (* the difference is exact. LIMITS.md#changes-of-formula *)
+  ELSE Wide(0.5, a); SolveGamma(a, q, TRUE, t); W.Scale(t, -1); W.Exp(t, t, n); x := W.Round(t, n)
+  END
+RETURN x
+END InverseErfc;
+
+(* ---- Integrals of exponentials and waves ---- *)
+
+(** The exponential integral Ei(x), the integral of e^t / t from minus infinity to x. For
+   x > 0 it is the principal value. -Infinity at 0. For E1(x) call ExpIntegralE(1, x).
+   Right beside its zero at 0.3725 only 30 digits after the point are good. *)
+PROCEDURE ExpIntegral*(x: REAL): REAL;
+VAR y: REAL; n: INTEGER; a: W.Real;
+BEGIN
+  IF x # x THEN y := N.NaN ELSIF x = 0.0 THEN y := -N.Infinity ELSIF x > 800.0 THEN y := N.Infinity ELSIF x < -800.0 THEN y := -0.0  (* LIMITS.md#results-outside-the-reals *)
+  ELSIF x > 0.0 THEN Wide(x, a); Q.Rising(a, a, n); y := W.Round(a, n)
+  ELSE Wide(-x, a); Q.Falling(1, a, a, n); y := -W.Round(a, n)
+  END
+RETURN y
+END ExpIntegral;
+
+(** The integral of e^(-x t) / t^n from 1 to infinity, for n >= 0 and x >= 0. With n = 1 it
+   is E1. At x = 0 it is 1 / (n - 1), and Infinity for n below 2. *)
+PROCEDURE ExpIntegralE*(n: INTEGER; x: REAL): REAL;
+VAR y: REAL; e: INTEGER; a, b: W.Real;
+BEGIN
+  IF (n < 0) OR ~(x >= 0.0) THEN y := N.NaN ELSIF x > 800.0 THEN y := 0.0  (* LIMITS.md#results-outside-the-reals *)
+  ELSIF x = 0.0 THEN IF n < 2 THEN y := N.Infinity ELSE y := 1.0 / FLT(n - 1) END  (* LIMITS.md#where-a-result-exists *)
+  ELSIF n = 0 THEN y := x; UNPK(y, e); Wide(y, b); Wide(-x, a); W.Exp(a, a, n); W.Divide(a, b, a); y := W.Round(a, n - e)
+  ELSE Wide(x, a); Q.Falling(n, a, a, e); y := W.Round(a, e)
+  END
+RETURN y
+END ExpIntegralE;
+
+(** The integral of sin t / t from 0 to x. It goes to pi / 2 for large x. *)
+PROCEDURE SinIntegral*(x: REAL): REAL;
+VAR y: REAL; s, c: W.Real;
+BEGIN
+  y := ABS(x);
+  IF y < Tiny THEN y := x      (* and a zero keeps its sign *)
+  ELSIF y = y THEN
+    IF y > Beyond THEN y := 0.5 * N.Pi ELSE Q.Waves(y, s, c); y := W.Round(s, 0) END; IF x < 0.0 THEN y := -y END
+  END
+RETURN y
+END SinIntegral;
+
+(** The cosine integral Ci(x) for x > 0: minus the integral of cos t / t from x to infinity.
+   -Infinity at 0. Right beside a zero only 30 digits after the point are good. *)
+PROCEDURE CosIntegral*(x: REAL): REAL;
+VAR y: REAL; n: INTEGER; s, c, a: W.Real;
+BEGIN
+  IF ~(x >= 0.0) THEN y := N.NaN ELSIF x = 0.0 THEN y := -N.Infinity ELSIF x = N.Infinity THEN y := 0.0
+  ELSIF x > Beyond THEN W.SinCos(x, s, c); y := x; UNPK(y, n); Wide(y, a); W.Divide(s, a, a); y := W.Round(a, -n)      (* sin x / x *)
+  ELSE Q.Waves(x, s, c); y := W.Round(c, 0)
+  END
+RETURN y
+END CosIntegral;
+
+(** The Fresnel integral S(x), of sin(pi t^2 / 2) from 0 to x. It goes to 1/2 for large x. *)
+PROCEDURE FresnelS*(x: REAL): REAL;
+VAR y: REAL; n: INTEGER; s, c: W.Real;
+BEGIN
+  y := ABS(x);
+  IF y = 0.0 THEN y := x
+  ELSIF y = y THEN IF y > FarOut THEN y := 0.5 ELSE Q.Fresnel(y, s, c, n); y := W.Round(s, n) END; IF x < 0.0 THEN y := -y END
+  END
+RETURN y
+END FresnelS;
+
+(** The Fresnel integral C(x), of cos(pi t^2 / 2) from 0 to x. It goes to 1/2 for large x. *)
+PROCEDURE FresnelC*(x: REAL): REAL;
+VAR y: REAL; n: INTEGER; s, c: W.Real;
+BEGIN
+  y := ABS(x);
+  IF y < Tiny THEN y := x
+  ELSIF y = y THEN IF y > FarOut THEN y := 0.5 ELSE Q.Fresnel(y, s, c, n); y := W.Round(c, 0) END; IF x < 0.0 THEN y := -y END
+  END
+RETURN y
+END FresnelC;
+
+(** e^(x^2) Erfc(x). It falls slowly, as 1 / (x sqrt(pi)), where Erfc itself is long 0.
+   Infinity below -26.63. *)
+PROCEDURE ErfcScaled*(x: REAL): REAL;  (* LIMITS.md#parts-too-small-to-count *)
+VAR y: REAL; n: INTEGER; a, b: W.Real;
+BEGIN
+  y := ABS(x);
+  IF y < Tiny THEN y := 1.0 ELSIF x < -30.0 THEN y := N.Infinity  (* LIMITS.md#results-outside-the-reals *)
+  ELSIF y = N.Infinity THEN y := 0.0
+  ELSIF y > 1.0E+100 THEN UNPK(y, n); Wide(y, a); W.Set(W.SqrtPiHi, W.SqrtPiLo, b); W.Multiply(a, b, a); Wide(1.0, b); W.Divide(b, a, a); y := W.Round(a, -n)  (* LIMITS.md#parts-too-small-to-count *)
+  ELSIF y = y THEN
+    Q.ScaledRest(y, a);
+    IF x > 0.0 THEN y := W.Round(a, 0)
+    ELSE      (* Erfc(x) = 2 - Erfc(-x) *)
+      W.Product(x, x, b); W.Exp(b, b, n); W.Scale(b, 1); W.Scale(a, -n); W.Subtract(b, a, a); y := W.Round(a, n)
+    END
+  END
+RETURN y
+END ErfcScaled;
+
+(** Dawson's function, e^(-x^2) times the integral of e^(t^2) from 0 to x. *)
+PROCEDURE Dawson*(x: REAL): REAL;
+VAR y: REAL; a: W.Real;
+BEGIN
+  y := ABS(x);
+  IF y < Tiny THEN y := x ELSIF y > 1.0E+20 THEN y := 0.5 / x  (* LIMITS.md#parts-too-small-to-count *)
+  ELSIF y = y THEN Q.Dawson(y, a); y := W.Round(a, 0); IF x < 0.0 THEN y := -y END
+  END
+RETURN y
+END Dawson;
+
+(* ---- Lambert W ---- *)
+
+PROCEDURE Lambert(x: REAL; lower: BOOLEAN): REAL;
+VAR y: REAL; w: W.Real;
+BEGIN IF x = Branch THEN y := -1.0 ELSE Q.Lambert(x, lower, w); y := W.Round(w, 0) END RETURN y END Lambert;
+
+(** The w with w e^w = x, for x from -1 / e on: the solution from -1 up. LambertWLower gives
+   the other one. -1 / e is not a REAL: the one nearest to it lies just below and gives -1.0,
+   any smaller one a NaN. *)
+PROCEDURE LambertW*(x: REAL): REAL;
+VAR y: REAL;
+BEGIN IF ABS(x) < Tiny THEN y := x ELSIF ~(x >= Branch) THEN y := N.NaN ELSIF x = N.Infinity THEN y := x ELSE y := Lambert(x, FALSE) END RETURN y END LambertW;
+
+(** The other w with w e^w = x: from -1 down, for x from -1 / e to 0. -Infinity at 0. *)
+PROCEDURE LambertWLower*(x: REAL): REAL;
+VAR y: REAL;
+BEGIN IF ~((x >= Branch) & (x <= 0.0)) THEN y := N.NaN ELSIF x = 0.0 THEN y := -N.Infinity ELSE y := Lambert(x, TRUE) END RETURN y END LambertWLower;
+
+(* ---- Zeta ---- *)
+
+(* zeta(s), or zeta(s) - 1. *)
+PROCEDURE ZetaOf(s: REAL; less: BOOLEAN): REAL;
+VAR y, one: REAL; n: INTEGER; a: W.Real;
+BEGIN
+  one := FLT(ORD(~less));
+  IF (s # s) OR (s = 1.0) OR (s = -N.Infinity) THEN y := N.NaN
+  ELSIF s > 1100.0 THEN y := one  (* LIMITS.md#results-outside-the-reals *)
+  ELSIF s >= 0.0 THEN
+    W.Sum(s, -1.0, a); Q.ZetaRest(a, a, n);
+    IF less THEN y := W.Round(a, n) ELSE W.Scale(a, Math.Max(n, -300)); W.AddReal(a, 1.0, a); y := W.Round(a, 0) END
+  ELSIF s > -Tiny THEN y := one - 1.5                (* and half of s could be 0 *)
+  ELSIF IsWhole(0.5 * s) THEN y := one - 1.0
+  ELSE
+    Q.ZetaBelow(-s, a, n);
+    IF less & (n < 200) THEN W.Scale(a, Math.Max(n, -300)); W.AddReal(a, -1.0, a); n := 0 END; y := W.Round(a, n)  (* LIMITS.md#parts-too-small-to-count *)
+  END
+RETURN y
+END ZetaOf;
+
+(** The zeta function of Riemann, the sum of 1 / k^s from k = 1 on, continued to s below 1.
+   NaN at its pole s = 1. 0.0 at the negative even numbers. *)
+PROCEDURE Zeta*(s: REAL): REAL;
+BEGIN RETURN ZetaOf(s, FALSE) END Zeta;
+
+(** Zeta(s) - 1, which keeps its digits for large s, where Zeta(s) is 1.0. *)
+PROCEDURE ZetaMinusOne*(s: REAL): REAL;
+BEGIN RETURN ZetaOf(s, TRUE) END ZetaMinusOne;
+
+END Numbers.Special.

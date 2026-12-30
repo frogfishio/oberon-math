@@ -1,0 +1,173 @@
+MODULE Main;
+(* The factors multiply back to the matrix. The products are formed with about
+   32 digits, so the residuals below are those of the factors and not of the
+   test. They are compared with u * n, for u = 2^-53 and n the larger size. *)
+IMPORT SYSTEM, Grid := Numbers.Internal.Grid, M := Numbers.Matrix, L := Numbers.Linear, Math, Text, IO, C := IO.Console, Store := Numbers.Internal.Store;
+
+CONST
+  Unit = 1.1102230246251565E-16;
+  Infinity = SYSTEM.VAL(REAL, SYSTEM.VAL(UINT64, 7FF0000000000000H));
+
+VAR errorAt: INTEGER; seed: INTEGER; worst: ARRAY 4 OF REAL;     (* QR, orthogonality, LU, Cholesky *)
+
+PROCEDURE Uniform(): REAL;                      (* from -1 to 1 *)
+BEGIN seed := (seed * 1103515245 + 12345) MOD 2147483648
+RETURN FLT(seed) / 1073741824.0 - 1.0
+END Uniform;
+
+(* The largest element of |p * q - a|, column by column relative to size. *)
+PROCEDURE Residual(p, q, a, size: M.Matrix): REAL;
+VAR g, h, r: Grid.Grid; i, j: INTEGER; hi, lo, most: REAL;
+BEGIN
+  Store.Load(p, FALSE, g); DEFER Grid.Close(g); Store.Load(q, TRUE, h); DEFER Grid.Close(h); Store.Load(a, FALSE, r); DEFER Grid.Close(r);
+  most := 0.0; ASSERT((g.lines = r.lines) & (h.lines = r.size));
+  FOR i := 0 TO r.lines - 1 DO
+    FOR j := 0 TO r.size - 1 DO
+      hi := -Grid.Get(r, i, j); lo := 0.0; Grid.WideDot(g, i, h, j, hi, lo); hi := ABS(hi + lo);
+      IF hi # 0.0 THEN hi := hi / M.Item(size, j) END;
+      IF ~(hi <= most) THEN most := hi END
+    END
+  END
+RETURN most / Unit / FLT(Math.Max(1, Math.Max(g.lines, h.lines)))
+END Residual;
+
+(* The norm of each column. *)
+PROCEDURE Sizes(a: M.Matrix; VAR size: M.Matrix);
+VAR j: INTEGER; c: M.Matrix;
+BEGIN
+  M.Zero(M.Columns(a), 1, size);
+  FOR j := 0 TO M.Columns(a) - 1 DO M.Column(a, j, c); M.SetItem(size, j, M.Norm(c)) END
+END Sizes;
+
+PROCEDURE Constant(n: INTEGER; x: REAL; VAR v: M.Matrix);
+VAR i: INTEGER;
+BEGIN M.Zero(n, 1, v); FOR i := 0 TO n - 1 DO M.SetItem(v, i, x) END END Constant;
+
+PROCEDURE Note(k: INTEGER; x, limit: REAL);
+BEGIN IF ~(x <= worst[k]) THEN worst[k] := x END; ASSERT(x <= limit) END Note;
+
+(* zero below the diagonal, or above it *)
+PROCEDURE Triangle(a: M.Matrix; upper: BOOLEAN);
+VAR i, j: INTEGER;
+BEGIN
+  FOR i := 0 TO M.Rows(a) - 1 DO
+    FOR j := 0 TO M.Columns(a) - 1 DO IF (upper & (i > j)) OR (~upper & (i < j)) THEN ASSERT(M.Get(a, i, j) = 0.0) END END
+  END
+END Triangle;
+
+PROCEDURE Factor(a: M.Matrix);
+VAR q, r, t, one, size, l, u, p, pa: M.Matrix; i, j, m, n, s: INTEGER; count: REAL;
+BEGIN
+  m := M.Rows(a); n := M.Columns(a); s := Math.Min(m, n);
+  ASSERT(L.QR(a, q, r) = L.Ok);
+  ASSERT((M.Rows(q) = m) & (M.Columns(q) = s) & (M.Rows(r) = s) & (M.Columns(r) = n));
+  Triangle(r, TRUE); FOR i := 0 TO s - 1 DO ASSERT(M.Get(r, i, i) >= 0.0) END;
+  Sizes(a, size); Note(0, Residual(q, r, a, size), 4.0);
+  M.Transpose(q, t); M.Identity(s, one); Constant(s, 1.0, size); Note(1, Residual(t, q, one, size) * FLT(Math.Max(1, s)) / FLT(Math.Max(1, Math.Max(m, n))), 4.0);
+
+  ASSERT(L.LU(a, l, u, p) = L.Ok);
+  ASSERT((M.Rows(l) = m) & (M.Columns(l) = s) & (M.Rows(u) = s) & (M.Columns(u) = n) & (M.Rows(p) = m) & (M.Columns(p) = m));
+  Triangle(l, FALSE); Triangle(u, TRUE); FOR i := 0 TO s - 1 DO ASSERT(M.Get(l, i, i) = 1.0) END; ASSERT(M.Largest(l) <= 1.0);
+  FOR i := 0 TO m - 1 DO
+    count := 0.0; FOR j := 0 TO m - 1 DO ASSERT((M.Get(p, i, j) = 0.0) OR (M.Get(p, i, j) = 1.0)); count := count + M.Get(p, i, j) END;
+    ASSERT(count = 1.0)
+  END;
+  M.Transpose(p, t); M.Multiply(p, t, t); M.Identity(m, one); ASSERT(M.Equal(t, one));
+  M.Multiply(p, a, pa); Constant(n, M.Largest(u), size); Note(2, Residual(l, u, pa, size), 2.0)
+END Factor;
+
+PROCEDURE Positive(a: M.Matrix);
+VAR l, t, size: M.Matrix;
+BEGIN
+  ASSERT(L.Cholesky(a, l) = L.Ok); Triangle(l, FALSE); M.Transpose(l, t);
+  Constant(M.Rows(a), M.Largest(a), size); Note(3, Residual(l, t, a, size), 2.0)
+END Positive;
+
+(* kind 0 uniform, 1 of rank 1, 2 columns far apart, 3 graded, 4 Hilbert, 5 every other column zero *)
+PROCEDURE Make(m, n, kind: INTEGER; VAR a: M.Matrix);
+VAR i, j: INTEGER; x: REAL;
+BEGIN
+  M.Zero(m, n, a);
+  FOR i := 0 TO m - 1 DO
+    FOR j := 0 TO n - 1 DO
+      x := Uniform();
+      IF kind = 1 THEN x := FLT(i + 1) * FLT(j - 2)
+      ELSIF kind = 2 THEN PACK(x, (j MOD 5 - 2) * 400)
+      ELSIF kind = 3 THEN PACK(x, -9 * Math.Max(i, j))
+      ELSIF kind = 4 THEN x := 1.0 / FLT(i + j + 1)
+      ELSIF (kind = 5) & ODD(j) THEN x := 0.0
+      END;
+      M.Set(a, i, j, x)
+    END
+  END
+END Make;
+
+(* Copy the lower half on the upper one. *)
+PROCEDURE Even(VAR a: M.Matrix);
+VAR i, j: INTEGER;
+BEGIN FOR i := 0 TO M.Rows(a) - 1 DO FOR j := i + 1 TO M.Columns(a) - 1 DO M.Set(a, i, j, M.Get(a, j, i)) END END END Even;
+
+PROCEDURE Families;
+VAR kind, k: INTEGER; a, t: M.Matrix; m, n: ARRAY 12 OF INTEGER;
+BEGIN
+  m[0] := 1; n[0] := 1; m[1] := 2; n[1] := 2; m[2] := 5; n[2] := 5; m[3] := 9; n[3] := 4; m[4] := 4; n[4] := 9; m[5] := 24; n[5] := 24;
+  m[6] := 1; n[6] := 7; m[7] := 7; n[7] := 1; m[8] := 0; n[8] := 3; m[9] := 3; n[9] := 0; m[10] := 40; n[10] := 13; m[11] := 0; n[11] := 0;
+  FOR kind := 0 TO 5 DO FOR k := 0 TO 11 DO Make(m[k], n[k], kind, a); Factor(a) END END;
+  Make(1100, 2, 0, a); ASSERT(L.QR(a, a, t) = L.Ok);
+  FOR kind := 0 TO 3 DO
+    FOR k := 0 TO 11 DO
+      IF kind # 1 THEN
+        Make(n[k] + 3, n[k], 0, a); M.Transpose(a, t); M.Multiply(t, a, a);
+        IF kind = 3 THEN Make(n[k], 1, 3, t); M.FromDiagonal(t, t); M.Multiply(t, a, a); M.Multiply(a, t, a); Even(a) END;
+        Positive(a)
+      END
+    END
+  END;
+  FOR k := 1 TO 12 DO Make(k, k, 4, a); Positive(a) END
+END Families;
+
+PROCEDURE Statuses;
+VAR a, b, q, r, p, keep: M.Matrix; s: L.Solver; x: REAL; bad, n: INTEGER;
+BEGIN
+  ASSERT(M.Parse("7 8; 9 10", keep, errorAt) = M.Ok);
+  FOR bad := 0 TO 2 DO
+    M.Identity(3, a); x := Infinity; IF bad = 1 THEN x := -x ELSIF bad = 2 THEN x := x - x END; M.Set(a, 1, 1, x); M.Identity(3, b);
+    q := keep; r := keep; p := keep;
+    ASSERT((L.QR(a, q, r) = L.NotFinite) & (L.LU(a, q, r, p) = L.NotFinite) & (L.Cholesky(a, q) = L.NotFinite));
+    ASSERT((L.Solve(a, b, q) = L.NotFinite) & (L.Solve(b, a, q) = L.NotFinite) & (L.LeastSquares(a, b, q) = L.NotFinite));
+    ASSERT((L.Inverse(a, q) = L.NotFinite) & (L.Prepare(a, s) = L.NotFinite));
+    ASSERT(M.Equal(q, keep) & M.Equal(r, keep) & M.Equal(p, keep));
+    x := L.Determinant(a); ASSERT(x # x); x := L.Condition(a); ASSERT(x # x)
+  END;
+  q := keep;
+  ASSERT(M.Parse("1 2; 2.0000000000000004 5", a, errorAt) = M.Ok); ASSERT(L.Cholesky(a, q) = L.NotSymmetric);
+  ASSERT(M.Parse("1 2; 2 4", a, errorAt) = M.Ok); ASSERT(L.Cholesky(a, q) = L.NotPositive);
+  ASSERT(M.Parse("1 2; 2 3", a, errorAt) = M.Ok); ASSERT(L.Cholesky(a, q) = L.NotPositive);
+  ASSERT(M.Parse("-1", a, errorAt) = M.Ok); ASSERT(L.Cholesky(a, q) = L.NotPositive);
+  ASSERT(M.Parse("0", a, errorAt) = M.Ok); ASSERT(L.Cholesky(a, q) = L.NotPositive); ASSERT(M.Equal(q, keep));
+  ASSERT(M.Parse("4 2; 2 10", a, errorAt) = M.Ok); ASSERT(L.Cholesky(a, q) = L.Ok); ASSERT(M.Format(q) = "2.0 0.0; 1.0 3.0"); q := keep;
+  ASSERT(M.Parse("-3 1; 0 0", a, errorAt) = M.Ok); ASSERT(L.QR(a, q, r) = L.Ok); ASSERT((M.Format(q) = "-1.0 0.0; -0.0 1.0") & (M.Format(r) = "3.0 -1.0; 0.0 0.0")); q := keep; r := keep;
+  (* An answer beyond the largest REAL. *)
+  ASSERT(M.Parse("1e-300", a, errorAt) = M.Ok); ASSERT(M.Parse("1e300", b, errorAt) = M.Ok); ASSERT((L.Solve(a, b, q) = L.TooLarge) & M.Equal(q, keep));
+  ASSERT(M.Parse("5e-324", a, errorAt) = M.Ok); ASSERT((L.Inverse(a, q) = L.TooLarge) & M.Equal(q, keep));
+  ASSERT(M.Parse("1.7e308 1.7e308; 1.7e308 -1.7e308", a, errorAt) = M.Ok); ASSERT((L.QR(a, q, r) = L.TooLarge) & (L.LU(a, q, r, p) = L.TooLarge) & M.Equal(q, keep));
+  (* Nothing to solve. *)
+  M.Zero(0, 0, a); M.Zero(0, 2, b); ASSERT(L.Solve(a, b, q) = L.Ok); ASSERT((M.Rows(q) = 0) & (M.Columns(q) = 2));
+  ASSERT((L.Determinant(a) = 1.0) & (L.Condition(a) = 0.0)); M.Zero(3, 0, a); M.Zero(3, 1, b); ASSERT(L.LeastSquares(a, b, q) = L.Ok); ASSERT(M.Rows(q) = 0);
+  M.Identity(3, a); M.Zero(3, 0, b); ASSERT(L.Solve(a, b, q) = L.Ok); ASSERT((M.Rows(q) = 3) & (M.Columns(q) = 0));
+  (* More unknowns than equations. *)
+  ASSERT(M.Parse("1 2 3", a, errorAt) = M.Ok); ASSERT(M.Parse("1", b, errorAt) = M.Ok); ASSERT((L.LeastSquares(a, b, q) = L.Singular) & (L.Condition(a) = Infinity));
+  (* A determinant beyond REAL, as its parts. *)
+  M.Identity(4, a); M.Scale(1.0E+300, a, a); ASSERT(L.Determinant(a) = Infinity);
+  x := L.DeterminantParts(a, n); ASSERT((n = 3986) & (x >= 1.0) & (x < 2.0)); M.Zero(2, 2, a); ASSERT((L.DeterminantParts(a, n) = 0.0) & (n = 0));
+  ASSERT(M.Parse("0 1; 1 0", a, errorAt) = M.Ok); ASSERT(L.Determinant(a) = -1.0)
+END Statuses;
+
+PROCEDURE main(): INTEGER;
+VAR line: STRING; k: INTEGER;
+BEGIN
+  seed := 7; Families; Statuses; line := "largest residuals over u * n:";
+  FOR k := 0 TO 3 DO line := line + (" " + Text.FromReal(worst[k])) END; ASSERT(C.PrintLine(line) = IO.Ok)
+RETURN 0
+END main;
+END Main.

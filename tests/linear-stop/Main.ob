@@ -1,0 +1,66 @@
+MODULE Main;
+(* A wrong index or size stops the program at once and says why on stderr.
+   The argument is the number of the mistake to make. tests/stops.sh starts the program once for each
+   and compares the outcome with stops.txt. *)
+IMPORT M := Numbers.Matrix, D := Numbers.Draft, L := Numbers.Linear, S := Numbers.Spectrum, FFT := Numbers.FFT, Sparse := Numbers.Sparse, Process, Text;
+
+TYPE Holder = RECORD name: STRING; draft: D.Draft END;
+
+(* A draft in use, and copies of it *)
+PROCEDURE Drafts(k: INTEGER);
+VAR c, d: D.Draft; h: ARRAY 2 OF Holder; a: M.Matrix; r: REAL; n: INTEGER; few: ARRAY 5 OF REAL;
+BEGIN
+  IF k = 50 THEN D.Put(d, 0, 0, 1.0) END;
+  ASSERT(D.Start(2, 3, d) = D.Ok); D.Put(d, 0, 0, 1.0);
+  IF k = 51 THEN D.Put(d, 2, 0, 1.0) ELSIF k = 52 THEN r := D.Get(d, 0, 3) ELSIF k = 53 THEN D.PutRows(d, 1, 2, few) ELSIF k = 54 THEN D.PutRows(d, 0, 2, few)
+  ELSIF k = 55 THEN c := d; D.Put(d, 1, 1, 2.0); ASSERT(D.Finish(d, a) = D.Ok); ASSERT(M.Get(a, 1, 1) = 2.0); D.Put(c, 0, 0, 2.0)
+  ELSIF k = 56 THEN c := d; D.Put(d, 0, 0, 2.0); n := D.Finish(c, a) ELSIF k = 57 THEN c := d; D.Put(c, 0, 0, 2.0); D.Put(d, 0, 0, 3.0) ELSIF k = 58 THEN c := d; D.Drop(d); D.Append(c, 1.0) ELSIF k = 59 THEN c := d; D.Append(c, 2.0); r := D.Get(d, 0, 0)
+  ELSIF k = 60 THEN ASSERT(D.Start(1, 1, h[0].draft) = D.Ok); h[1] := h[0]; D.PutRows(h[1].draft, 0, 1, few); D.PutRows(h[0].draft, 0, 1, few)
+  ELSIF k = 61 THEN ASSERT(D.Start(1000, 1000, d) = D.Ok); c := d; D.Put(d, 0, 0, 1.0); d := c; n := D.Finish(d, a)
+  ELSIF k = 62 THEN ASSERT(D.Finish(d, a) = D.Ok); n := D.Finish(d, a) ELSIF k = 63 THEN ASSERT(D.Start(2, 0, d) = D.Ok); D.Append(d, 1.0)
+  ELSIF k = 64 THEN D.Append(d, 1.0); r := D.Get(d, 2, 0); D.Put(d, 2, 1, 1.0) ELSIF k = 65 THEN D.Append(d, 1.0); D.PutRows(d, 2, 1, few)
+  ELSIF k = 66 THEN M.Zero(2, 3, a); M.GetRows(a, 0, 2, few) ELSIF k = 67 THEN M.Zero(2, 3, a); M.GetRows(a, 2, 1, few) ELSIF k = 68 THEN n := D.Start(-1, 2, d)
+  ELSIF k = 69 THEN c := d; ASSERT(D.Finish(c, a) = D.Ok); n := D.Finish(d, a)
+  ELSIF k = 70 THEN c := d; ASSERT(D.Finish(d, a) = D.Ok); ASSERT(D.Start(2, 3, d) = D.Ok); D.Put(d, 0, 0, 5.0); D.Put(c, 0, 0, 6.0)   (* the same ticket again *)
+  ELSIF k = 71 THEN c := d; ASSERT(D.Start(2, 2, c) = D.Ok); D.Put(c, 1, 1, 4.0); ASSERT(D.Get(c, 1, 1) = 4.0); D.Put(d, 0, 0, 1.0)
+  ELSIF k = 72 THEN c := d; ASSERT(D.Edit(a, c) = D.Ok); r := D.Get(d, 0, 0)
+  (* The number that tells an old copy that its time is over lasts when all drafts are closed, and never starts again *)
+  ELSIF k = 73 THEN c := d; ASSERT(D.Finish(d, a) = D.Ok); ASSERT(D.Start(2, 3, h[0].draft) = D.Ok); D.Put(h[0].draft, 0, 0, 5.0); D.Drop(c); ASSERT(D.Get(h[0].draft, 0, 0) = 5.0); D.Put(c, 0, 0, 6.0)
+  ELSIF k = 74 THEN c := d; D.Drop(d); ASSERT(D.Start(2, 3, d) = D.Ok); D.Drop(d); ASSERT(D.Start(2, 3, d) = D.Ok); r := D.Get(c, 0, 0)
+  END
+END Drafts;
+
+PROCEDURE Mistake(k: INTEGER);
+VAR a, b, x, y: M.Matrix; r: REAL; n: INTEGER; s: L.Solver; list: Sparse.Triplets; t, u: Sparse.Matrix; w: Sparse.Solver; answer: Sparse.Answer; pairs: Sparse.Pairs;
+BEGIN
+  M.Zero(2, 3, a); M.Zero(2, 2, b); M.Zero(4, 1, x);
+  IF k = 0 THEN r := M.Get(a, 2, 0) ELSIF k = 1 THEN r := M.Get(a, 0, 3) ELSIF k = 2 THEN M.Set(a, -1, 0, 1.0)
+  ELSIF k = 3 THEN M.Set(a, 1, -1, 1.0) ELSIF k = 4 THEN r := M.Item(a, 0) ELSIF k = 5 THEN r := M.Item(x, 4)
+  ELSIF k = 6 THEN M.SetItem(x, -1, 0.0) ELSIF k = 7 THEN M.Multiply(a, b, y) ELSIF k = 8 THEN M.Add(a, b, y)
+  ELSIF k = 9 THEN r := M.Dot(a, b) ELSIF k = 10 THEN M.TakeRows(a, 1, 2, y) ELSIF k = 11 THEN M.TakeColumns(a, 4, 0, y)
+  ELSIF k = 12 THEN M.Stack(a, b, y) ELSIF k = 13 THEN M.Beside(a, x, y) ELSIF k = 14 THEN M.Zero(200000, 200000, y)
+  ELSIF k = 15 THEN M.Zero(-1, 2, y) ELSIF k = 16 THEN n := L.Solve(a, b, y) ELSIF k = 17 THEN n := L.Solve(b, x, y)
+  ELSIF k = 18 THEN n := L.LeastSquares(a, x, y) ELSIF k = 19 THEN r := L.Determinant(a) ELSIF k = 20 THEN n := L.Cholesky(a, y)
+  ELSIF k = 21 THEN n := L.Inverse(a, y) ELSIF k = 22 THEN M.Identity(2, b); n := L.Prepare(b, s); n := L.SolveWith(s, x, y)
+  ELSIF k = 23 THEN M.SetRow(a, 0, x) ELSIF k = 24 THEN M.SetColumn(a, 0, x) ELSIF k = 25 THEN M.FromDiagonal(a, y)
+  ELSIF k = 26 THEN n := S.Symmetric(a, x, y) ELSIF k = 27 THEN n := S.General(a, x, y, y) ELSIF k = 28 THEN n := S.Exponential(a, y)
+  ELSIF k = 29 THEN n := S.MinimumNorm(a, x, y) ELSIF k = 30 THEN n := FFT.Forward(a, y) ELSIF k = 31 THEN n := FFT.ForwardReal(b, y)
+  ELSIF k = 32 THEN n := FFT.InverseReal(b, 4, y) ELSIF k = 33 THEN n := FFT.Cyclic(b, x, y) ELSIF k = 34 THEN n := FFT.Convolve(x, a, y)
+  ELSE
+    Sparse.Start(2, 3, list); ASSERT(Sparse.Finish(list, t) = Sparse.Ok); Sparse.Start(2, 2, list); Sparse.Add(list, 0, 0, 1.0); ASSERT(Sparse.Finish(list, u) = Sparse.Ok);
+    IF k = 35 THEN Sparse.Add(list, 2, 0, 1.0) ELSIF k = 36 THEN Sparse.Add(list, 0, -1, 1.0) ELSIF k = 37 THEN Sparse.Start(-1, 2, list) ELSIF k = 38 THEN r := Sparse.Get(t, 0, 3)
+    ELSIF k = 39 THEN Sparse.Entry(u, 1, n, n, r) ELSIF k = 40 THEN Sparse.Multiply(t, a, y) ELSIF k = 41 THEN n := Sparse.Product(t, u, u) ELSIF k = 42 THEN n := Sparse.Combine(1.0, t, 1.0, u, u)
+    ELSIF k = 43 THEN n := Sparse.Solve(t, x, answer) ELSIF k = 44 THEN n := Sparse.Solve(u, x, answer) ELSIF k = 45 THEN n := Sparse.Iterate(u, x, answer) ELSIF k = 46 THEN n := Sparse.SolveWith(w, x, answer)
+    ELSIF k = 47 THEN n := Sparse.Lowest(t, 1, pairs) ELSIF k = 48 THEN Sparse.Start(40000000000, 2, list) ELSIF k = 49 THEN n := Sparse.Prepare(t, w)
+    ELSE Drafts(k)
+    END
+  END
+END Mistake;
+
+PROCEDURE main(): INTEGER;
+VAR text: STRING; k, at: INTEGER;
+BEGIN
+  ASSERT(Process.Argument(0, text) = Process.Ok); ASSERT(Text.ParseInt(text, k, at) = 0); Mistake(k)
+RETURN 0
+END main;
+END Main.

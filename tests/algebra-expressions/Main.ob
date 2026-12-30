@@ -1,0 +1,402 @@
+(* Formulas against their values. Random formulas are made together with their
+   value and derivative at some points, by plain REAL arithmetic with pairs
+   (value, derivative), which shares nothing with the library. The random steps
+   are seeded. *)
+MODULE Main;
+IMPORT Algebra := Numbers.Algebra, Expression := Numbers.Expression, Math, Random, Rational := Numbers.Rational, Text;
+
+CONST Points = 6; Yes = 0; No = 1; Unsure = 2;         (* there is a value *)
+
+TYPE
+  Pair = RECORD x, d: REAL; state: INTEGER; smooth, exact: BOOLEAN END;        (* smooth: there is a derivative too *)
+  Column = ARRAY Points OF Pair;
+
+VAR seed: Random.State; at: ARRAY Points OF REAL;
+
+PROCEDURE Below(bound: INTEGER): INTEGER;
+VAR value: INTEGER;
+BEGIN ASSERT(Random.Below(seed, bound, value))
+RETURN value
+END Below;
+
+PROCEDURE Read(text: STRING; VAR e: Expression.Expression);
+VAR at: INTEGER;
+BEGIN ASSERT(Expression.Parse(text, e, at) = Expression.Ok)
+END Read;
+
+(* ---- Pairs ---- *)
+
+PROCEDURE Known(x: REAL; VAR p: Pair);
+BEGIN p.x := x; p.d := 0.0; p.state := Yes; p.smooth := TRUE; p.exact := TRUE
+END Known;
+
+(* The state after an operation on a and b. *)
+PROCEDURE Join(a, b: Pair; VAR p: Pair);
+BEGIN p.state := a.state; IF (a.state # No) & (b.state # Yes) THEN p.state := b.state END; p.smooth := a.smooth & b.smooth; p.exact := a.exact & b.exact
+END Join;
+
+(* What is decided at x, for an operation that is not there on one side. *)
+PROCEDURE Decide(a: Pair; there, edge: BOOLEAN; distance: REAL; VAR p: Pair);
+BEGIN
+  IF p.state = Yes THEN IF ~a.exact & (ABS(distance) < 0.000001) THEN p.state := Unsure ELSIF ~there THEN p.state := No END; IF ABS(distance) < 0.000001 THEN p.smooth := p.smooth & ~edge END END
+END Decide;
+
+PROCEDURE Bound(VAR p: Pair);                          (* too large or too steep to compare *)
+BEGIN IF (p.state = Yes) & ~((ABS(p.x) < 100000.0) & (ABS(p.x) > 0.00001) & (ABS(p.d) < 100000.0) OR (p.x = 0.0) & p.exact) THEN p.state := Unsure END
+END Bound;
+
+PROCEDURE Apply(kind: INTEGER; a: Pair; VAR p: Pair; VAR name: STRING);
+VAR x: REAL;
+BEGIN
+  Join(a, a, p); x := a.x; p.x := 0.0; p.d := 0.0; IF p.state # Yes THEN x := 0.5 END; p.exact := FALSE;
+  IF kind = 0 THEN name := "sin"; p.x := Math.Sin(x); p.d := Math.Cos(x) * a.d
+  ELSIF kind = 1 THEN name := "cos"; p.x := Math.Cos(x); p.d := -Math.Sin(x) * a.d
+  ELSIF kind = 2 THEN name := "exp"; IF x > 20.0 THEN p.state := Unsure ELSE p.x := Math.Exp(x); p.d := p.x * a.d END
+  ELSIF kind = 3 THEN name := "log"; Decide(a, x > 0.0, TRUE, x, p); IF p.state = Yes THEN p.x := Math.Log(x); p.d := a.d / x END
+  ELSIF kind = 4 THEN name := "sqrt"; Decide(a, x >= 0.0, TRUE, x, p); IF p.state = Yes THEN p.x := Math.Sqrt(x); IF x > 0.0 THEN p.d := a.d / 2.0 / p.x END END
+  ELSIF kind = 5 THEN name := "abs"; Decide(a, TRUE, TRUE, x, p); IF p.state = Yes THEN p.x := ABS(x); p.exact := a.exact; IF x > 0.0 THEN p.d := a.d ELSE p.d := -a.d END END
+  ELSIF kind = 6 THEN name := "atan"; p.x := Math.Atan2(x, 1.0); p.d := a.d / (1.0 + x * x)
+  ELSIF kind = 7 THEN name := "asin"; Decide(a, ABS(x) <= 1.0, TRUE, ABS(x) - 1.0, p); IF (p.state = Yes) & p.smooth THEN p.x := Math.Atan2(x, Math.Sqrt(1.0 - x * x)); p.d := a.d / Math.Sqrt(1.0 - x * x) ELSIF p.state = Yes THEN p.x := x * 1.5707963267948966 END
+  ELSIF kind = 8 THEN name := "acos"; Decide(a, ABS(x) <= 1.0, TRUE, ABS(x) - 1.0, p); IF (p.state = Yes) & p.smooth THEN p.x := Math.Atan2(Math.Sqrt(1.0 - x * x), x); p.d := -a.d / Math.Sqrt(1.0 - x * x) ELSIF p.state = Yes THEN p.x := (1.0 - x) * 1.5707963267948966 END
+  ELSIF kind = 9 THEN name := "tan"; IF ABS(Math.Cos(x)) < 0.001 THEN p.state := Unsure ELSE p.x := Math.Tan(x); p.d := a.d / Math.Cos(x) / Math.Cos(x) END
+  ELSE name := "tanh"; IF ABS(x) > 15.0 THEN p.state := Unsure ELSE p.x := (Math.Exp(x) - Math.Exp(-x)) / (Math.Exp(x) + Math.Exp(-x)); p.d := a.d * (1.0 - p.x * p.x) END
+  END;
+  Bound(p)
+END Apply;
+
+(* a to a whole power or to a power of 1/2, 3/2 or -1/2. *)
+PROCEDURE Raise(a: Pair; n: INTEGER; halves: BOOLEAN; VAR p: Pair);
+VAR y: REAL; i: INTEGER;
+BEGIN
+  Join(a, a, p); p.x := 1.0; p.d := 0.0; p.exact := p.exact & ~halves;
+  IF halves THEN Decide(a, (a.x > 0.0) OR (a.x = 0.0) & (n > 0), TRUE, a.x, p); y := FLT(n) / 2.0; IF p.state = Yes THEN IF a.x = 0.0 THEN p.x := 0.0 ELSE p.x := Math.Pow(a.x, y); p.d := y * p.x / a.x * a.d END END
+  ELSIF n < 0 THEN Decide(a, a.x # 0.0, FALSE, a.x, p); IF p.state = Yes THEN FOR i := 1 TO -n DO p.x := p.x / a.x END; p.d := FLT(n) * p.x / a.x * a.d; p.exact := FALSE END
+  ELSIF p.state = Yes THEN y := 0.0; FOR i := 1 TO n DO y := p.x; p.x := p.x * a.x END; p.d := FLT(n) * y * a.d
+  END;
+  Bound(p)
+END Raise;
+
+PROCEDURE Sentence(depth: INTEGER; VAR text: STRING; VAR v: Column);
+VAR kind, i, n, sort: INTEGER; other, name: STRING; u: Column; a: Pair; halves: BOOLEAN;
+BEGIN
+  kind := Below(10); IF depth = 0 THEN kind := Below(3) END;
+  IF kind = 0 THEN n := Below(5); text := Text.FromInt(n); FOR i := 0 TO Points - 1 DO Known(FLT(n), v[i]) END
+  ELSIF kind <= 2 THEN text := "x"; FOR i := 0 TO Points - 1 DO Known(at[i], v[i]); v[i].d := 1.0 END
+  ELSIF kind <= 4 THEN sort := Below(11); Sentence(depth - 1, text, u); FOR i := 0 TO Points - 1 DO Apply(sort, u[i], v[i], name) END; text := name + "(" + text + ")"
+  ELSIF kind <= 6 THEN
+    Sentence(depth - 1, text, u); halves := Below(3) = 0; n := Below(7) - 2; IF halves THEN n := 2 * Below(3) - 1 END; FOR i := 0 TO Points - 1 DO Raise(u[i], n, halves, v[i]) END; text := "(" + text + ")^(" + Text.FromInt(n);
+    IF halves THEN text := text + "/2" END; text := text + ")"
+  ELSE
+    Sentence(depth - 1, text, u); Sentence(depth - 1, other, v); sort := Below(4);
+    IF sort = 0 THEN text := text + " + " + other ELSIF sort = 1 THEN text := text + " - (" + other + ")" ELSIF sort = 2 THEN text := "(" + text + ") (" + other + ")" ELSE text := "(" + text + ")/(" + other + ")" END;
+    FOR i := 0 TO Points - 1 DO
+      a := v[i]; IF sort = 3 THEN Raise(v[i], -1, FALSE, a) END; Join(u[i], a, v[i]);
+      IF sort = 0 THEN v[i].x := u[i].x + a.x; v[i].d := u[i].d + a.d ELSIF sort = 1 THEN v[i].x := u[i].x - a.x; v[i].d := u[i].d - a.d ELSE v[i].x := u[i].x * a.x; v[i].d := u[i].d * a.x + a.d * u[i].x END;
+      IF (sort <= 1) & ~v[i].exact & (ABS(v[i].x) < 0.001 * (ABS(u[i].x) + ABS(a.x))) & (v[i].state = Yes) THEN v[i].state := Unsure END; Bound(v[i])       (* digits were lost *)
+    END
+  END
+END Sentence;
+
+(* E has the values of v at all points: more says that it may have some where v has none. *)
+PROCEDURE Agrees(e: Expression.Expression; v: Column; more: BOOLEAN);
+VAR i, status: INTEGER; y: REAL;
+BEGIN
+  FOR i := 0 TO Points - 1 DO
+    IF v[i].state # Unsure THEN
+      status := Expression.RealAt(e, "x", at[i], y);
+      IF v[i].state = Yes THEN ASSERT(status = Expression.Ok); ASSERT(ABS(y - v[i].x) <= 0.0000001 * (1.0 + ABS(y)))
+      ELSIF ~more THEN ASSERT(status = Expression.Undefined)
+      END
+    END
+  END
+END Agrees;
+
+PROCEDURE Values;
+VAR i, j, status, good, none, steps: INTEGER; text, where: STRING; v, d: Column; e, f, g: Expression.Expression;
+BEGIN
+  good := 0; none := 0; steps := 0;
+  FOR i := 1 TO 600 DO
+    Sentence(1 + Below(4), text, v); Read(text, e); FOR j := 0 TO Points - 1 DO IF v[j].state = Yes THEN INC(good) ELSIF v[j].state = No THEN INC(none) END END;
+    Agrees(e, v, FALSE);                                                                                           (* read and evaluated *)
+    Read(Expression.Format(e), f); ASSERT(Expression.Format(f) = Expression.Format(e)); ASSERT(Expression.Same(e, f)); Agrees(f, v, FALSE);       (* printed *)
+    ASSERT(Expression.Simplify(e, f) = Expression.Ok); Agrees(f, v, FALSE);                                                (* the same value, and none where there was none *)
+    Read(Expression.Format(f), g); ASSERT(Expression.Simplify(g, g) = Expression.Ok); ASSERT(Expression.Same(f, g));                  (* nothing is left to do *)
+    ASSERT(Expression.Cancel(e, g, where) = Expression.Ok); Agrees(g, v, TRUE); IF where = "" THEN ASSERT(Expression.Same(f, g)); INC(steps) END;
+    ASSERT(Expression.Expand(e, g) = Expression.Ok); Agrees(g, v, FALSE);
+    ASSERT(Expression.Differentiate(e, "x", g) = Expression.Ok); d := v; FOR j := 0 TO Points - 1 DO d[j].x := v[j].d; IF ~v[j].smooth OR (v[j].state # Yes) THEN d[j].state := Unsure END END; Agrees(g, d, TRUE)
+  END;
+  ASSERT(good > 1500); ASSERT(none > 100); ASSERT(steps > 250)
+END Values;
+
+(* ---- Known answers ---- *)
+
+PROCEDURE Is(text, want: STRING);
+VAR e: Expression.Expression;
+BEGIN Read(text, e); ASSERT(Expression.Simplify(e, e) = Expression.Ok); ASSERT(Expression.Format(e) = want)
+END Is;
+
+PROCEDURE Rules;
+VAR e, f: Expression.Expression; where: STRING;
+BEGIN
+  Is("2 + 3 * 4", "14"); Is("(2/3)^(-2)", "9/4"); Is("x + x", "2 x"); Is("3 - 5 x + 2 x", "-3 x + 3"); Is("x x^2 y", "x^3 y"); Is("y + x + 1 + x^2", "x^2 + x + y + 1");
+  Is("x 2 pi", "2 pi x"); Is("x pi + x^2 + 3 y sqrt(2)", "x^2 + pi x + 3 sqrt(2) y");
+  Is("sqrt(8)", "2 sqrt(2)"); Is("sqrt(2) sqrt(3)", "sqrt(6)"); Is("sqrt(1/2)", "1/2 sqrt(2)"); Is("8^(2/3)", "4"); Is("sqrt(1000003 * 1000003)", "1000003"); Is("sqrt(-1)", "sqrt(-1)");
+  Is("sqrt(x^2)", "abs(x)"); Is("sqrt(x)^2", "sqrt(x)^2"); Is("(x^2)^(3/2)", "abs(x)^3"); Is("(x^3)^2", "x^6"); Is("sqrt(4 x)", "2 sqrt(x)"); Is("abs(x)^2", "x^2"); Is("(x y)^3", "x^3 y^3");
+  Is("cosh(log(x))/cosh(log(x))", "cosh(log(x))/cosh(log(x))");
+  Is("(x^2 + y^2)/(x^2 + y^2)", "(x^2 + y^2)/(x^2 + y^2)");              (* no value where both are 0 *)
+  Is("x/x", "x/x"); Is("1/x - 1/x", "0/x"); Is("0 x", "0"); Is("x^0", "1"); Is("0^0", "1"); Is("(1 + x^2)/(1 + x^2)", "1"); Is("exp(x)/exp(x)", "1");
+  Is("log(exp(x))", "x"); Is("exp(log(x))", "exp(log(x))"); Is("exp(x) exp(2 x)", "exp(3 x)"); Is("e^x", "exp(x)"); Is("log(e^2)", "2"); Is("log(4)", "log(4)");
+  Is("sin(x)^2 + cos(x)^2", "1"); Is("3 y sin(x)^2 + 3 y cos(x)^2 + y", "4 y"); Is("sin(-x) + sin(x)", "0"); Is("cos(-x)", "cos(x)"); Is("sin(pi/3)", "1/2 sqrt(3)"); Is("cos(5 pi/4)", "-1/2 sqrt(2)"); Is("tan(pi/6)", "1/3 sqrt(3)"); Is("sin(100 pi)", "0");
+  Is("tan(pi/2)", "tan(1/2 pi)"); Is("asin(1/2)", "1/6 pi"); Is("acos(-1/2)", "2/3 pi"); Is("atan(sqrt(3))", "1/3 pi"); Is("asin(2)", "asin(2)"); Is("abs(-3 x)", "3 abs(x)"); Is("abs(x^2 + 1)", "x^2 + 1");
+  Read("x^3/x", e); ASSERT(Expression.Cancel(e, f, where) = Expression.Ok); ASSERT(Expression.Format(f) = "x^2"); ASSERT(where = "1/x");
+  Read("sqrt(x)^2 + exp(log(y))", e); ASSERT(Expression.Cancel(e, f, where) = Expression.Ok); ASSERT(Expression.Format(f) = "x + y"); ASSERT(where = "sqrt(x)^2; log(y)");
+  Read("(x + y)^3 - (x - y)^3", e); ASSERT(Expression.Expand(e, f) = Expression.Ok); ASSERT(Expression.Format(f) = "6 x^2 y + 2 y^3");
+  Read("x^x", e); ASSERT(Expression.Differentiate(e, "x", f) = Expression.Ok); ASSERT(Expression.Format(f) = "x^x (x/x + log(x))");
+  Read("x^2 sin(x)", e); ASSERT(Expression.Differentiate(e, "x", f) = Expression.Ok); ASSERT(Expression.Format(f) = "x^2 cos(x) + 2 x sin(x)"); ASSERT(Expression.Differentiate(e, "y", f) = Expression.Ok); ASSERT(Expression.Format(f) = "0");
+  Read("x^2 + y", e); Read("y + 1", f); ASSERT(Expression.Substitute(e, "x", f, f) = Expression.Ok); ASSERT(Expression.Format(f) = "(y + 1)^2 + y")
+END Rules;
+
+PROCEDURE ExactIs(text: STRING; status: INTEGER; want: STRING);
+VAR e: Expression.Expression; q: Rational.Number;
+BEGIN Read(text, e); Rational.FromInteger(77, q); ASSERT(Expression.Exact(e, q) = status); ASSERT(Rational.Format(q) = want)
+END ExactIs;
+
+PROCEDURE Fails(text: STRING; status, place: INTEGER);
+VAR e: Expression.Expression; at: INTEGER;
+BEGIN Read("x + 1", e); ASSERT(Expression.Parse(text, e, at) = status); ASSERT(at = place); ASSERT(Expression.Format(e) = "x + 1")
+END Fails;
+
+PROCEDURE Others;
+VAR e, f: Expression.Expression; y: REAL; p, q: Algebra.Polynomial; at: INTEGER; limits: Expression.Limits; text, where: STRING; i, j: INTEGER;
+BEGIN
+  ExactIs("sqrt(2)^2 / 3", Expression.Ok, "2/3"); ExactIs("sin(pi/6) + 1/3", Expression.Ok, "5/6"); ExactIs("1/(1 - 1)", Expression.Undefined, "77"); ExactIs("0 log(0)", Expression.Undefined, "77"); ExactIs("sqrt(1/4 - 1)", Expression.Undefined, "77"); ExactIs("asin(3/2)", Expression.Undefined, "77"); ExactIs("tan(7 pi/2)", Expression.Undefined, "77");
+  ExactIs("sqrt(2)", Expression.Inexact, "77"); ExactIs("1/(sqrt(2) + sqrt(3) - sqrt(5 + 2 sqrt(6)))", Expression.Inexact, "77"); ExactIs("x + 1", Expression.Unbound, "77");                       (* that one has no value, but it is not known here *)
+  Fails("", Expression.Syntax, 0); Fails("x +", Expression.Syntax, 3); Fails("sin x", Expression.Syntax, 4); Fails("sine(x)", Expression.Syntax, 0); Fails("(x", Expression.Syntax, 2); Fails("x)", Expression.Syntax, 1); Fails("x ^", Expression.Syntax, 3); Fails("1.", Expression.Syntax, 2); Fails("sin()", Expression.Syntax, 4);
+  Fails("1e5", Expression.Syntax, 1); Fails("x + 2.5E5", Expression.Syntax, 7); Fails("x^2e5", Expression.Syntax, 3); Fails("3e-5 x", Expression.Syntax, 1); Read("2 e5 + 2e", e); ASSERT(Expression.Format(e) = "2 e5 + 2 e");      (* no powers of 10, and nothing else by mistake *)
+  ASSERT(Text.Repeat("(", 300000, text)); Read("x + 1", e); ASSERT(Expression.Parse(text, e, at) = Expression.Syntax); ASSERT(at = 300000); ASSERT(Text.Repeat(")", 300000, where));
+  ASSERT(Expression.Parse(text + "x + 1" + where, f, at) = Expression.Ok); ASSERT(Expression.Same(e, f)); ASSERT(Expression.Parse(text + "x + 1" + where + ")", f, at) = Expression.Syntax); ASSERT(at = 600005);
+  ASSERT(Text.Repeat("x^", 300000, text)); ASSERT(Expression.Parse(text, e, at) = Expression.Syntax); ASSERT(Expression.Parse(text + "x", e, at) = Expression.TooLarge);
+  ASSERT(Text.Repeat("sin(", 300000, text)); ASSERT(Expression.Parse(text + "x" + where, e, at) = Expression.TooLarge); ASSERT(Expression.Same(e, f));                 (* read and given back, but too deep to work with *)
+  ASSERT(Text.Repeat("(-", 300000, text)); ASSERT(Expression.Parse(text + "x" + where, f, at) = Expression.TooLarge); ASSERT(Expression.Parse(text + "7" + where, f, at) = Expression.Ok); ASSERT(Expression.Format(f) = "7");
+  ASSERT(Text.Repeat("7", 20000, text)); Read(text, e); ASSERT(Expression.Format(e) = text);
+  Read("2 * -x^2 + 2^-x^2", e); ASSERT(Expression.RealAt(e, "x", 3.0, y) = Expression.Ok); ASSERT(y = -17.998046875);     (* a sign before a base is about all of the power *)
+  y := 7.0; Read("exp(1000)", e); ASSERT(Expression.Real(e, y) = Expression.TooLarge); Read("x", e); ASSERT(Expression.Real(e, y) = Expression.Unbound); Read("log(x)", e); ASSERT(Expression.RealAt(e, "x", 0.0, y) = Expression.Undefined); ASSERT(y = 7.0);
+  Read("sin(pi) + 0.1 + 0.2 - 0.3", e); ASSERT(Expression.Real(e, y) = Expression.Ok); ASSERT(y = 0.0); Read("(x^2 - 1)/(x - 1)", e); ASSERT(Expression.RealAt(e, "x", 1.0000000001, y) = Expression.Ok); ASSERT(ABS(y - 2.0000000001) < 0.000000000000001);    (* exact until the end *)
+  ASSERT(Expression.Differentiate(e, "e", f) = Expression.Reserved); ASSERT(Expression.Differentiate(e, "2", f) = Expression.Syntax);
+  FOR i := 1 TO 40 DO                                  (* multiplied out here, and by Numbers.Algebra *)
+    text := "1"; FOR j := 0 TO Below(2) DO text := "(" + text + ") (" + Text.FromInt(Below(9) - 4) + " x y + " + Text.FromInt(1 + Below(5)) + " x/3 - y^2 + " + Text.FromInt(Below(4)) + ")^" + Text.FromInt(1 + Below(3)) + " + z" END;
+    Read(text, e); ASSERT(Algebra.Parse(text, p, at) = Algebra.Ok); ASSERT(Expression.ToPolynomial(e, q) = Expression.Ok); ASSERT(Algebra.Equal(p, q)); ASSERT(Expression.Expand(e, f) = Expression.Ok); ASSERT(Expression.ToPolynomial(f, q) = Expression.Ok); ASSERT(Algebra.Equal(p, q));
+    ASSERT(Expression.FromPolynomial(p, e) = Expression.Ok); ASSERT(Expression.Simplify(e, e) = Expression.Ok); ASSERT(Expression.Same(e, f))
+  END;
+  Read("1/x", e); ASSERT(Expression.ToPolynomial(e, q) = Expression.NotPolynomial); Read("sin(x)", e); ASSERT(Expression.ToPolynomial(e, q) = Expression.NotPolynomial); ASSERT(Algebra.Variable("pi", p) = Algebra.Ok); ASSERT(Expression.FromPolynomial(p, e) = Expression.Reserved);
+  Read("(x + y + z)^50", e); limits.steps := 10000; limits.terms := 100000; Read("7", f); ASSERT(Expression.ExpandWithin(e, limits, f) = Expression.Unfinished); limits.steps := 3; ASSERT(Expression.SimplifyWithin(e, limits, f) = Expression.Unfinished); ASSERT(Expression.Format(f) = "7");
+  Read("9^999999999", e); ASSERT(Expression.Simplify(e, f) = Expression.Unfinished); ASSERT(Expression.Real(e, y) = Expression.TooLarge); Read("7^(10^40)", e); ASSERT(Expression.Simplify(e, f) = Expression.Unfinished); ASSERT(Expression.Real(e, y) = Expression.TooLarge);
+  Read("sin(x) + 1", e); f := e; i := 0; REPEAT at := Expression.Substitute(f, "x", f, f); INC(i) UNTIL (at # Expression.Ok) OR (i > 20); ASSERT(at = Expression.TooLarge); ASSERT(Expression.Simplify(f, f) = Expression.Ok);          (* very deep, but no trap *)
+  ASSERT(Text.Repeat("(1+sin(", 100, text)); ASSERT(Text.Repeat("))", 100, where)); Read(text + "x" + where, e); ASSERT(Expression.RealAt(e, "x", 1.0, y) = Expression.Ok)
+END Others;
+
+(* Formulas with many operations inside each other. Each line took far longer than a lifetime when a level asked, or
+   wrote, what is below it more than once. *)
+PROCEDURE Deep;
+VAR e, f, d: Expression.Expression; p, q: Algebra.Polynomial; at: INTEGER; y: REAL; open, close: STRING;
+BEGIN
+  ASSERT(Text.Repeat("-1/(1+", 200, open)); ASSERT(Text.Repeat(")", 200, close)); Read(open + "x" + close, e); ASSERT(Text.Repeat("1/(1 - ", 199, open)); ASSERT(Expression.Format(e) = "-" + open + "1/(1 + x" + close);
+  ASSERT(Expression.Simplify(e, f) = Expression.Ok); ASSERT(Expression.RealAt(e, "x", 1.0, y) = Expression.Ok);
+  ASSERT(Text.Repeat("(1+", 200, open)); ASSERT(Text.Repeat(")^(1/3)", 200, close)); Read("(" + open + "x^2" + close + ")^0", e); ASSERT(Expression.Simplify(e, f) = Expression.Ok); ASSERT(Expression.Format(f) = "1");
+  Read("(" + open + "x" + close + ")^0", e); ASSERT(Expression.Simplify(e, f) = Expression.Ok); ASSERT(Expression.Format(f) # "1");               (* no value for x = -9 *)
+  ASSERT(Text.Repeat("x (1+", 60, open)); ASSERT(Text.Repeat(")", 60, close)); Read(open + "x" + close, e);                               (* Horner's form *)
+  ASSERT(Algebra.Parse(open + "x" + close, p, at) = Algebra.Ok); ASSERT(Expression.ToPolynomial(e, q) = Expression.Ok); ASSERT(Algebra.Equal(p, q));
+  ASSERT(Expression.Differentiate(e, "x", d) = Expression.Ok); ASSERT(LEN(Expression.Format(d)) > 10000); ASSERT(Expression.Parse(Expression.Format(d), f, at) = Expression.Ok); ASSERT(Expression.Same(d, f));
+  ASSERT(Expression.ToPolynomial(d, q) = Expression.Ok); ASSERT(Algebra.Derivative(p, "x", p) = Algebra.Ok); ASSERT(Algebra.Equal(p, q))
+END Deep;
+
+(* (u^a)^b for all small a and b, with u = 0 at some points: 1/x has no value at 0, so (1/x)^0 has none there either. Alone,
+   in a sum and in a product, and with b written so that only Simplify sees which number it is. *)
+PROCEDURE Powers;
+VAR base, a, b, form, j, none: INTEGER; u, v, inner, d: Column; text, name, sign: STRING; e, f: Expression.Expression; halfA, halfB: BOOLEAN; x: REAL;
+
+  PROCEDURE Exponent(n: INTEGER; half: BOOLEAN): STRING;
+  VAR text: STRING;
+  BEGIN text := Text.FromInt(n); IF half THEN text := text + "/2" END
+  RETURN text
+  END Exponent;
+
+BEGIN
+  none := 0;
+  FOR base := 0 TO 3 DO
+    FOR j := 0 TO Points - 1 DO
+      x := at[j]; Known(x, u[j]); u[j].d := 1.0;
+      IF base = 1 THEN name := "x (x + 1)"; u[j].x := x * (x + 1.0); u[j].d := 2.0 * x + 1.0 ELSIF base = 2 THEN name := "x^2"; u[j].x := x * x; u[j].d := 2.0 * x ELSIF base = 3 THEN name := "x - 1"; u[j].x := x - 1.0 ELSE name := "x" END
+    END;
+    FOR a := -3 TO 3 DO FOR b := -3 TO 3 DO FOR form := 0 TO 15 DO
+      halfA := form IN {4 .. 7, 12 .. 15}; halfB := form IN {8 .. 15}; sign := ""; IF form MOD 4 = 3 THEN sign := " + y - y" END;
+      IF (~halfA OR ODD(a)) & (~halfB OR ODD(b)) & ((form MOD 4 = 0) OR (base = (a + b + 6) MOD 4)) THEN
+        text := "((" + name + ")^(" + Exponent(a, halfA) + "))^(" + Exponent(b, halfB) + sign + ")"; IF form MOD 4 = 1 THEN text := "3 + " + text ELSIF form MOD 4 = 2 THEN text := "(x + 2) " + text + "/5" END;
+        FOR j := 0 TO Points - 1 DO
+          Raise(u[j], a, halfA, inner[j]); Raise(inner[j], b, halfB, v[j]); IF v[j].state = No THEN INC(none) END;
+          IF form MOD 4 = 1 THEN v[j].x := v[j].x + 3.0 ELSIF form MOD 4 = 2 THEN v[j].d := (v[j].x + (at[j] + 2.0) * v[j].d) / 5.0; v[j].x := v[j].x * (at[j] + 2.0) / 5.0 END;
+          d[j] := v[j]; d[j].x := v[j].d; IF ~v[j].smooth OR (v[j].state # Yes) THEN d[j].state := Unsure END
+        END;
+        Read(text, e); IF form MOD 4 # 3 THEN Agrees(e, v, FALSE) END;
+        ASSERT(Expression.Simplify(e, f) = Expression.Ok); Agrees(f, v, FALSE);                                             (* a power of a power *)
+        ASSERT(Expression.Expand(e, f) = Expression.Ok); Agrees(f, v, FALSE); ASSERT(Expression.Cancel(e, f, text) = Expression.Ok); Agrees(f, v, TRUE);
+        ASSERT(Expression.Differentiate(e, "x", f) = Expression.Ok); Agrees(f, d, TRUE)
+      END
+    END END END
+  END;
+  ASSERT(none > 500);
+  ExactIs("(1/(1 - 1))^0", Expression.Undefined, "77"); ExactIs("3 + (0^(-2))^0", Expression.Undefined, "77"); ExactIs("(1/(2 (1 - 1)))^0", Expression.Undefined, "77"); ExactIs("((1 - 1)^2)^0", Expression.Ok, "1"); Is("(1/x)^0", "(1/x)^0"); Is("(x^2)^0", "1"); Is("(1/(x^2 + 1))^0", "1");
+  Is("(x^(-1))^0", "(1/x)^0"); Is("(1/x)^(1 - 1)", "(1/x)^0"); Is("(1/(x (x + 1)))^0", "(1/x)^0 (1/(x + 1))^0");
+  Read("(1/x)^0 x", e); ASSERT(Expression.Simplify(e, e) = Expression.Ok); x := 7.0; ASSERT(Expression.RealAt(e, "x", 0.0, x) = Expression.Undefined); ASSERT(Expression.RealAt(e, "x", 2.0, x) = Expression.Ok); ASSERT(x = 2.0);
+  Read("(1/x)^0", e); ASSERT(Expression.Cancel(e, f, text) = Expression.Ok); ASSERT(Expression.Format(f) = "1"); ASSERT(text = "1/x")
+END Powers;
+
+(* Formulas as nobody would write them. *)
+PROCEDURE Loose(depth: INTEGER): STRING;
+VAR kind: INTEGER; text: STRING;
+BEGIN
+  kind := Below(10); IF depth = 0 THEN kind := Below(2) END;
+  IF kind = 0 THEN text := Text.FromInt(Below(5)) ELSIF kind = 1 THEN text := "x" ELSIF kind <= 3 THEN text := "(" + Loose(depth - 1) + ")" ELSIF kind = 4 THEN text := "-" + Loose(depth - 1) ELSIF kind = 5 THEN text := Loose(depth - 1) + "^" + Loose(depth - 1) ELSIF kind = 6 THEN text := "sqrt(" + Loose(depth - 1) + ")"
+  ELSE text := Loose(depth - 1); kind := Below(6); IF kind = 0 THEN text := text + " + " ELSIF kind = 1 THEN text := text + " - " ELSIF kind = 2 THEN text := text + " * " ELSIF kind = 3 THEN text := text + " " ELSE text := text + "/" END; text := text + Loose(depth - 1)
+  END
+RETURN text
+END Loose;
+
+(* What Format writes is read back as the same formula, however the first one was written or made. *)
+PROCEDURE Back(e: Expression.Expression);
+VAR f, g, h: Expression.Expression; one, two: INTEGER; limits: Expression.Limits;
+BEGIN
+  Read(Expression.Format(e), f); ASSERT(Expression.Same(e, f));                                                         (* the same text *)
+  Expression.Defaults(limits); limits.steps := 20000;                                                                   (* 4^4^4^4 has too many digits *)
+  one := Expression.SimplifyWithin(e, limits, g); two := Expression.SimplifyWithin(f, limits, h); ASSERT((one = two) OR (one = Expression.Unfinished) OR (two = Expression.Unfinished)); IF (one = Expression.Ok) & (two = Expression.Ok) THEN ASSERT(Expression.Same(g, h)) END
+END Back;
+
+PROCEDURE Texts;
+VAR e, f: Expression.Expression; i: INTEGER;
+
+  PROCEDURE Shows(text, written: STRING);
+  BEGIN Read(text, e); ASSERT(Expression.Format(e) = written); Back(e)                                                    (* fractions *)
+  END Shows;
+
+BEGIN
+  Shows("x^((1)/(2))", "sqrt(x)"); Shows("x^(1/2^1)", "sqrt(x)"); Shows("2/(3)", "2/3"); Shows("2 * 3^-1 x", "2/3 x"); Shows("x/(3)", "x/3"); Shows("x * 3^-1", "x/3"); Shows("-(1)/(4)", "-1/4"); Shows("x^(-(1/2))", "1/sqrt(x)"); Shows("x * -(1/2)", "x (-1/2)"); Shows("-(-(3))", "3"); Shows("1/3/(4)", "1/3/(4)"); Shows("x^2^-1", "sqrt(x)"); Shows("(x/2)^((2)/(4) y)", "(x/2)^(1/2 y)");
+  FOR i := 1 TO 4000 DO Read(Loose(1 + Below(5)), e); Back(e); Read(Loose(Below(3)), f); IF Expression.Substitute(e, "x", f, e) = Expression.Ok THEN Back(e) END END
+END Texts;
+
+(* Powers of sums against products that are multiplied out one factor at a time, also where a term may have no value. *)
+PROCEDURE Sums;
+VAR i, n: INTEGER; e, f, g: Expression.Expression; text, terms: STRING; limits: Expression.Limits; y: REAL;
+BEGIN
+  FOR i := 0 TO 9 DO
+    terms := "x + y"; IF i = 1 THEN terms := "x + y + sin(z)" ELSIF i = 2 THEN terms := "x + 1/x" ELSIF i = 3 THEN terms := "2 log(x) - 3 sqrt(y) + 1/2" ELSIF i = 4 THEN terms := "sqrt(2) + sqrt(3) + x" ELSIF i = 5 THEN terms := "x - 1/x + x^2 + 1/x^2" ELSIF i = 6 THEN terms := "sqrt(x) - x^(1/4) + 1"
+    ELSIF i = 7 THEN terms := "exp(x) + exp(-x) - 2" ELSIF i = 8 THEN terms := "abs(x) - x y + 3 y^2 - pi" ELSIF i = 9 THEN terms := "x^y + x^(-y) + 1" END;
+    text := "(" + terms + ")";
+    FOR n := 2 TO 5 DO
+      text := text + (" * (" + terms + ")"); Read(text, e); Read("7 (" + terms + ")^" + Text.FromInt(n) + " (x + 1)", f); Read("7 " + text + " (x + 1)", g);
+      ASSERT(Expression.Expand(f, f) = Expression.Ok); ASSERT(Expression.Expand(g, g) = Expression.Ok); ASSERT(Expression.Same(f, g));                                       (* the same sum *)
+      Read("(" + terms + ")^" + Text.FromInt(n), f); ASSERT(Expression.Expand(f, f) = Expression.Ok); ASSERT(Expression.Expand(e, e) = Expression.Ok); ASSERT(Expression.Same(e, f))
+    END
+  END;
+  Read("(1 + log(x) - 1/x)^6", e); ASSERT(Expression.Expand(e, f) = Expression.Ok); y := 7.0; ASSERT(Expression.RealAt(f, "x", 0.0, y) = Expression.Undefined);
+  Expression.Defaults(limits); limits.steps := 5000000; Read("(x + y + sin(z))^40", e); ASSERT(Expression.ExpandWithin(e, limits, f) = Expression.Ok)                       (* 861 terms *)
+END Sums;
+
+(* Real must not say Ok for a formula without a value, nor Undefined for one with a value, however well the numbers cancel. *)
+PROCEDURE Certain;
+CONST Ok = Expression.Ok; None = Expression.Undefined; Unknown = Expression.Inexact;
+VAR k: INTEGER; a, zero, one: STRING;
+
+  PROCEDURE Gives(text: STRING): INTEGER;
+  VAR e: Expression.Expression; y: REAL; status: INTEGER;
+  BEGIN Read(text, e); y := 7.0; status := Expression.Real(e, y); ASSERT((status = Ok) # (y = 7.0))
+  RETURN status
+  END Gives;
+
+BEGIN
+  FOR k := 1 TO 60 DO
+    a := Text.FromInt(1 + 7 * k MOD 41) + "/" + Text.FromInt(k MOD 13 + 5); zero := "(sin(2 (" + a + ")) - 2 sin(" + a + ") cos(" + a + "))"; one := "(1 + " + zero + ")";
+    ASSERT(Gives("1/" + zero) # Ok); ASSERT(Gives(zero + "^(-3)") # Ok);                                  (* 1/0 *)
+    ASSERT(Gives("1/(exp(" + a + ") - exp(" + a + " + 1)/e)") # Ok); ASSERT(Gives("1/(tan(" + a + ") cos(" + a + ") - sin(" + a + "))") # Ok);
+    ASSERT(Gives("1/(sqrt(" + a + ") sqrt(3) - sqrt(3 (" + a + ")))") # Ok);
+    ASSERT(Gives("log" + zero) # Ok); ASSERT(Gives("log(-" + zero + ")") # Ok);                           (* log(0) *)
+    ASSERT(Gives(zero + "^(-1/2)") # Ok); ASSERT(Gives("sqrt" + zero) # None); ASSERT(Gives("sqrt(-" + zero + ")") # None);
+    ASSERT(Gives("tan(atan(" + a + ") + atan(1/(" + a + ")))") # Ok);                                     (* at pi/2 *)
+    ASSERT(Gives("asin" + one) # None); ASSERT(Gives("acos(-" + one + ")") # None); ASSERT(Gives("(-3)^(1 + " + one + ")") # None);
+    ASSERT(Gives("asin(1 + 4096 " + zero + ")") # None); ASSERT(Gives("acos(-1 - 4096 " + zero + ")") # None);
+    ASSERT(Gives("asin(1/1000000 + " + one + ")") = None); ASSERT(Gives("sqrt(" + zero + " - 1/1000000)") = None);
+    (* A millionth beside the edge there is no doubt. *)
+    ASSERT(Gives("1/(1/1000000 + " + zero + ")") = Ok); ASSERT(Gives("log(1/1000000 + " + zero + ")") = Ok); ASSERT(Gives("sqrt(1/1000000 + " + zero + ")") = Ok);
+    ASSERT(Gives("tan(1/1000000 + atan(" + a + ") + atan(1/(" + a + ")))") = Ok); ASSERT(Gives("asin(" + one + " - 1/1000000)") = Ok); ASSERT(Gives("acos(1/1000000 - " + one + ")") = Ok)
+  END;
+  ASSERT(Gives("1/(sqrt(5 + 2 sqrt(6)) - sqrt(2) - sqrt(3))") = Unknown); ASSERT(Gives("(-3)^(sqrt(2) sqrt(3) - sqrt(6) + 2)") # None); ASSERT(Gives("(-3)^(1/2)") = None); ASSERT(Gives("log(-3)") = None);
+  ASSERT(Gives("1/log(tanh(21))") = Unknown);                                   (* tanh is 1 but for 18 digits *)
+  ASSERT(Gives("1/(abs(2^60 + sin(1)) - 2^60)") = Unknown);                     (* the sum is 2^60 in a REAL *)
+  ASSERT(Gives("tan(355/226)") = Ok); ASSERT(Gives("1/(1 - 1/3 - 2/3)") = None); ASSERT(Gives("asin(1)") = Ok); ASSERT(Gives("acos(-1)") = Ok); ASSERT(Gives("asin(1 + 1/10^40)") = None); ASSERT(Gives("log(1/10^400)") = Unknown)
+END Certain;
+
+(* Parts that are too small for a REAL, which are not 0, or too large. *)
+PROCEDURE Faint;
+CONST Ok = Expression.Ok; None = Expression.Undefined; Unknown = Expression.Inexact; Small = 1.355252715606881E-20;           (* 2^-66 *)
+
+  PROCEDURE Gives(text: STRING; x: REAL): INTEGER;
+  VAR e: Expression.Expression; y: REAL; status: INTEGER;
+  BEGIN Read(text, e); y := 7.0; status := Expression.RealAt(e, "x", x, y); ASSERT((status = Ok) # (y = 7.0))
+  RETURN status
+  END Gives;
+
+  PROCEDURE Near(text: STRING; x, want: REAL);
+  VAR e: Expression.Expression; y: REAL;
+  BEGIN Read(text, e); ASSERT(Expression.RealAt(e, "x", x, y) = Ok); ASSERT(ABS(y - want) <= 1.0E-12 * ABS(want))
+  END Near;
+
+  PROCEDURE Exactly(text: STRING): INTEGER;
+  VAR e: Expression.Expression; q: Rational.Number;
+  BEGIN Read(text, e)
+  RETURN Expression.Exact(e, q)
+  END Exactly;
+
+BEGIN
+  ASSERT(Gives("log(2 * exp(x))", -1000.0) = Unknown);                          (* -999.3 *)
+  ASSERT(Gives("log(exp(-x^2)/2)", 30.0) = Unknown); ASSERT(Gives("log(exp(x) + exp(x - 1))", -1000.0) = Unknown);
+  ASSERT(Gives("log(x * sin(x))", 1.0E-200) = Unknown);                         (* -921.0 *)
+  ASSERT(Gives("log((1/10)^(x + sqrt(2)) + (1/10)^(x + sqrt(3)))", 400.0) = Unknown);
+  ASSERT(Gives("log(x^20 + x^21)", Small) = Unknown); ASSERT(Gives("1/sqrt(x^20 + x^21)", Small) = Unknown);
+  ASSERT(Gives("sqrt(x^20 + x^21)", Small) = Unknown);                          (* 2e-199, not 0 *)
+  ASSERT(Gives("sin(exp(x)) exp(-x/2)^2", -1000.0) # Ok);                          (* 1, not 0 *)
+  ASSERT(Exactly("log(exp(-1000) + exp(-1001))") = Unknown);
+  (* The sign is known, however small they are. *)
+  ASSERT(Gives("sqrt(-exp(x))", -1000.0) = None);
+  ASSERT(Gives("sqrt(-x * sin(x))", 1.0E-200) = None); ASSERT(Gives("sqrt(-x^20 - x^21)", Small) = None); ASSERT(Gives("log(-exp(x) - exp(x - 1))", -1000.0) = None);
+  ASSERT(Gives("sqrt(atan(-exp(x)))", -1000.0) = None); ASSERT(Gives("sqrt(sin(-exp(x)))", -1000.0) = None); ASSERT(Exactly("sqrt(-exp(-1000) - exp(-1001))") = None); ASSERT(Gives("1/acos(x)", 1.0) = None);
+  ASSERT(Gives("1/(exp(x) + exp(x - 1))", -1000.0) = Expression.TooLarge); ASSERT(Gives("exp(-x)^3", -1000.0) = Expression.TooLarge);
+  Near("sqrt(exp(x) sin(1))", -1000.0, 6.535497021929814E-218); Near("log((1/10)^(x + sqrt(2)))", 400.0, -924.2903842646485);        (* the rules take these apart *)
+  Near("sin(1) exp(x)^2 / exp(x + 1)^2", 700.0, 0.1138807140643681); Near("exp(x)", -1000.0, 0.0); Near("1 + exp(x)", -1000.0, 1.0); Near("cosh(x)", 710.0, 1.1169973830808557E+308); Near("sinh(-x)", 710.0, -1.1169973830808557E+308)
+END Faint;
+
+(* Fractions that are 1/10^40 beside a number that counts, and the same as it once they are rounded. *)
+PROCEDURE Beside;
+CONST Ok = Expression.Ok; None = Expression.Undefined; Unknown = Expression.Inexact;
+
+  PROCEDURE Gives(text: STRING): INTEGER;                                       (* d is 1/10^40 *)
+  VAR e, d: Expression.Expression; y: REAL;
+  BEGIN Read(text, e); Read("1/10^40", d); ASSERT(Expression.Substitute(e, "d", d, e) = Ok)
+  RETURN Expression.RealAt(e, "x", 4.0, y)
+  END Gives;
+
+BEGIN
+  ASSERT(Gives("sqrt(2 - x^(1/2 + d))") = Unknown);                             (* no root, and the next two have a value *)
+  ASSERT(Gives("1/(x^(1/2 + d) - 2)") = Unknown); ASSERT(Gives("1/(x^(-1/2 - d) - 1/2)") = Unknown); ASSERT(Gives("1/(x^(1/2) - 2)") = None); ASSERT(Gives("1/(x^(-1/2) - 1/2)") = None);
+  ASSERT(Gives("asin(x - 3 + d)") = None); ASSERT(Gives("acos(3 - x - d)") = None); ASSERT(Gives("asin(x - 3 - d)") = Ok); ASSERT(Gives("acos(3 - x + d)") = Ok); ASSERT(Gives("1/acos(x - 3 - d)") # None);
+  ASSERT(Gives("log(4 - x + d)") = Ok); ASSERT(Gives("log(4 - x - d)") = None); ASSERT(Gives("sqrt(4 - x - d)") = None); ASSERT(Gives("1/(4 - x + d)") = Ok); ASSERT(Gives("1/log(x - 3 + d)") # None);
+  ASSERT(Gives("(-x)^(2 + d)") = None); ASSERT(Gives("(-x)^2") = Ok); ASSERT(Gives("(4 - x)^d") = Ok); ASSERT(Gives("(4 - x)^(-d)") = None); ASSERT(Gives("1/(x^d - 1)") # None);
+  ASSERT(Gives("sqrt((3 - x)^(1/d))") = Ok); ASSERT(Gives("sqrt((3 - x)^(1/d + 1))") = None);          (* even and odd *)
+  ASSERT(Gives("tan(pi/2)") = None); ASSERT(Gives("tan((1/2 + d) pi)") # None); ASSERT(Gives("1/sin(d x)") = Ok);
+  ASSERT(Gives("1/(cos(d x) - 1)") # None); ASSERT(Gives("1/(cosh(d x) - 1)") # None); ASSERT(Gives("1/(exp(d x) - 1)") # None); ASSERT(Gives("1/(1 - tanh(x/d))") # None)
+END Beside;
+
+PROCEDURE main(): INTEGER;
+BEGIN
+  at[0] := 0.0; at[1] := 1.0; at[2] := -1.0; at[3] := 0.5; at[4] := 2.375; at[5] := -1.75; Random.Seed(seed, 32); Certain; Faint; Beside; Random.Seed(seed, 31); Rules; Others; Deep; Powers; Texts; Sums; Values
+RETURN 0
+END main;
+END Main.

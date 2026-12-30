@@ -1,0 +1,275 @@
+(* Polynomials against arithmetic with numbers, and against identities that hold
+   only for right answers. The random steps are seeded, so every run is the
+   same. *)
+MODULE Main;
+IMPORT Algebra := Numbers.Algebra, Rational := Numbers.Rational, Random, Text;
+
+CONST Names = 4; Size = 12;
+
+TYPE Row = ARRAY Size OF Rational.Number; Matrix = ARRAY Size OF Row;
+
+VAR seed: Random.State; value: ARRAY Names OF Rational.Number;
+
+PROCEDURE Below(bound: INTEGER): INTEGER;
+VAR value: INTEGER;
+BEGIN ASSERT(Random.Below(seed, bound, value))
+RETURN value
+END Below;
+
+PROCEDURE Read(text: STRING; VAR p: Algebra.Polynomial);
+VAR at: INTEGER;
+BEGIN ASSERT(Algebra.Parse(text, p, at) = Algebra.Ok); ASSERT(at = -1)
+END Read;
+
+PROCEDURE Is(p: Algebra.Polynomial; text: STRING): BOOLEAN;
+VAR q: Algebra.Polynomial;
+BEGIN Read(text, q)
+RETURN Algebra.Equal(p, q)
+END Is;
+
+PROCEDURE Name(i: INTEGER): STRING;
+VAR name: STRING;
+BEGIN ASSERT(Text.Substr("wxyz", i, 1, name))
+RETURN name
+END Name;
+
+(* The value of p at the values of the table. *)
+PROCEDURE At(p: Algebra.Polynomial; VAR result: Rational.Number);
+VAR i: INTEGER; q, number: Algebra.Polynomial;
+BEGIN
+  q := p; FOR i := 0 TO Names - 1 DO Algebra.FromNumber(value[i], number); ASSERT(Algebra.Substitute(q, Name(i), number, q) = Algebra.Ok) END;
+  ASSERT(Algebra.ToNumber(q, result) = Algebra.Ok)
+END At;
+
+PROCEDURE NewValues;
+VAR i: INTEGER;
+BEGIN FOR i := 0 TO Names - 1 DO Rational.FromRatio(Below(41) - 20, 1 + Below(6), value[i]) END
+END NewValues;
+
+(* ---- Texts ---- *)
+
+(* A random text, and its value by arithmetic with fractions alone. *)
+PROCEDURE Sentence(depth: INTEGER; VAR text: STRING; VAR x: Rational.Number);
+VAR kind, i: INTEGER; other: STRING; y: Rational.Number;
+BEGIN
+  kind := Below(8); IF depth = 0 THEN kind := Below(3) END;
+  IF kind = 0 THEN i := Below(30); text := Text.FromInt(i); Rational.FromInteger(i, x)
+  ELSIF kind <= 2 THEN i := Below(Names); text := Name(i); x := value[i]
+  ELSE
+    Sentence(depth - 1, text, x);
+    IF kind = 3 THEN i := Below(4); text := "(" + text + ") ^ " + Text.FromInt(i); y := x; Rational.FromInteger(1, x); WHILE i > 0 DO Rational.Multiply(x, y, x); DEC(i) END
+    ELSIF kind = 4 THEN i := 1 + Below(9); text := "(" + text + ")/" + Text.FromInt(i); Rational.FromInteger(i, y); ASSERT(Rational.Divide(x, y, x) = Rational.Ok)
+    ELSE
+      Sentence(depth - 1, other, y);
+      IF kind = 5 THEN text := text + "+" + other; Rational.Add(x, y, x)
+      ELSIF kind = 6 THEN text := text + " - (" + other + ")"; Rational.Subtract(x, y, x)
+      ELSIF ODD(depth) THEN text := "(" + text + ") (" + other + ")"; Rational.Multiply(x, y, x)
+      ELSE text := "-(" + text + ") * (" + other + ")"; Rational.Multiply(x, y, x); Rational.Negate(x, x)
+      END
+    END
+  END
+END Sentence;
+
+(* Parentheses inside each other, far more than the stack of a program would hold. *)
+PROCEDURE Deep;
+CONST Many = 300000; Degree = 400;
+VAR open, close, text: STRING; p, q: Algebra.Polynomial; at, i: INTEGER; limits: Algebra.Limits;
+BEGIN
+  ASSERT(Text.Repeat("(", Many, open)); ASSERT(Text.Repeat(")", Many, close)); Read("x + 2", q);
+  Read(open + "x + 2" + close, p); ASSERT(Algebra.Equal(p, q)); ASSERT(Algebra.Parse(open + "x + 2" + close + ")", p, at) = Algebra.Syntax); ASSERT(at = 2 * Many + 5);
+  ASSERT(Algebra.Parse(open + "x + y)", p, at) = Algebra.Syntax); ASSERT(at = Many + 6); ASSERT(Algebra.Equal(p, q));
+  ASSERT(Text.Repeat("-(1 + ", Many, open)); Read(open + "x" + close, p); ASSERT(Algebra.Equal(p, q) = FALSE); Read("x", q); ASSERT(Algebra.Equal(p, q));   (* twice gives x again *)
+  ASSERT(Text.Repeat("(", Degree, text)); text := text + "1"; FOR i := 1 TO Degree DO text := text + " x + 1)" END; Read(text, p);      (* the scheme of Horner *)
+  text := "1"; FOR i := 1 TO Degree DO text := text + " + x^" + Text.FromInt(i) END; Read(text, q); ASSERT(Algebra.Equal(p, q));
+  Algebra.Defaults(limits); limits.terms := 1000; ASSERT(Algebra.ParseWithin(open + "x" + close, limits, p, at) = Algebra.Unfinished); ASSERT(Algebra.Equal(p, q))
+END Deep;
+
+PROCEDURE Texts;
+VAR i, at: INTEGER; text: STRING; x, y: Rational.Number; p, q: Algebra.Polynomial;
+BEGIN
+  FOR i := 1 TO 400 DO
+    NewValues; Sentence(1 + Below(4), text, x); Read(text, p); At(p, y); ASSERT(Rational.Equal(x, y));                    (* the text means its value *)
+    Read(Algebra.Format(p), q); ASSERT(Algebra.Equal(p, q))                                                          (* printed and read again *)
+  END;
+  ASSERT(Algebra.Format(p) = Algebra.Format(q));
+  Read("(x - 2 y)^3 / 2 - 0.25", p); ASSERT(Algebra.Format(p) = "1/2 x^3 - 3 x^2 y + 6 x y^2 - 4 y^3 - 1/4");             (* the form that is documented *)
+  Read("0 x", p); ASSERT(Algebra.Format(p) = "0"); ASSERT(Algebra.IsZero(p)); Read("-x^2", p); ASSERT(Algebra.Format(p) = "-x^2"); Read("(x^2 - 1)/(x - 1)", p); ASSERT(Is(p, "x + 1"));
+  Read("7^20000", p); Read(Algebra.Format(p), q); ASSERT(Algebra.Equal(p, q));                                          (* 16902 digits *)
+  q := p;
+  ASSERT(Algebra.Parse("", p, at) = Algebra.Syntax); ASSERT(at = 0); ASSERT(Algebra.Parse("x +", p, at) = Algebra.Syntax); ASSERT(at = 3);
+  ASSERT(Algebra.Parse("x + (y", p, at) = Algebra.Syntax); ASSERT(at = 6); ASSERT(Algebra.Parse("x $ y", p, at) = Algebra.Syntax); ASSERT(at = 2);
+  FOR i := 0 TO 5 DO                                    (* people read a power of 10, and the grammar would read a variable *)
+    IF i = 0 THEN text := "1e5" ELSIF i = 1 THEN text := "2E5" ELSIF i = 2 THEN text := "3e-5" ELSIF i = 3 THEN text := "4e+5" ELSIF i = 4 THEN text := "5e5 x" ELSE text := "6e05" END; ASSERT(Algebra.Parse(text, p, at) = Algebra.Syntax); ASSERT(at = 1)
+  END;
+  ASSERT(Algebra.Parse("2 e5 + 1.5 e - 5 + 2e", p, at) = Algebra.Ok); ASSERT(Is(p, "7/2 e + 2 e5 - 5")); p := q;
+  ASSERT(Algebra.Parse("x^y", p, at) = Algebra.Syntax); ASSERT(Algebra.Parse("x^-1", p, at) = Algebra.Syntax); ASSERT(Algebra.Parse("2^3^2", p, at) = Algebra.Syntax); ASSERT(Algebra.Parse("1.", p, at) = Algebra.Syntax);
+  ASSERT(Algebra.Parse("x)", p, at) = Algebra.Syntax); ASSERT(at = 1); ASSERT(Algebra.Parse("x/(y - y)", p, at) = Algebra.DivideByZero); ASSERT(at = 2);
+  ASSERT(Algebra.Parse("1/x", p, at) = Algebra.NotDivisible); ASSERT(Algebra.Parse("x^1000000001", p, at) = Algebra.TooLarge); ASSERT(Algebra.Parse("(x^999999999)^2", p, at) = Algebra.TooLarge);
+  ASSERT(Text.Repeat("(", 100000, text)); ASSERT(Algebra.Parse(text, p, at) = Algebra.Syntax); ASSERT(at = 100000); Deep;
+  text := ""; FOR i := 0 TO Algebra.MaxVariables DO text := text + " v" + Text.FromInt(i) END; ASSERT(Algebra.Parse(text, p, at) = Algebra.TooLarge);         (* one variable too many *)
+  ASSERT(Algebra.Equal(p, q))                                                                                    (* and nothing changed *)
+END Texts;
+
+(* ---- Arithmetic ---- *)
+
+(* A random polynomial in the first variables of the table. *)
+PROCEDURE Make(variables, power, terms: INTEGER; fractions: BOOLEAN; VAR p: Algebra.Polynomial);
+VAR text: STRING; i: INTEGER;
+BEGIN
+  text := "0";
+  WHILE terms > 0 DO
+    text := text + " + " + Text.FromInt(1 + Below(20)); IF ODD(Below(2)) THEN text := text + " * (0 - 1)" END; IF fractions THEN text := text + "/" + Text.FromInt(1 + Below(5)) END;
+    FOR i := 0 TO variables - 1 DO text := text + " " + Name(i) + "^" + Text.FromInt(Below(power + 1)) END; DEC(terms)
+  END;
+  Read(text, p)
+END Make;
+
+PROCEDURE Arithmetic;
+VAR i, n: INTEGER; a, b, c, d, h, q: Algebra.Polynomial; x, y, z: Rational.Number;
+BEGIN
+  FOR i := 1 TO 150 DO
+    NewValues; n := 1 + Below(Names); Make(n, 4, 1 + Below(6), TRUE, a); Make(n, 3, 1 + Below(6), TRUE, b); At(a, x); At(b, y);
+    ASSERT(Algebra.Add(a, b, c) = Algebra.Ok); At(c, z); Rational.Subtract(z, x, z); ASSERT(Rational.Equal(z, y));
+    ASSERT(Algebra.Subtract(c, b, c) = Algebra.Ok); ASSERT(Algebra.Equal(c, a));
+    ASSERT(Algebra.Multiply(a, b, c) = Algebra.Ok); At(c, z); Rational.Multiply(x, y, x); ASSERT(Rational.Equal(z, x));
+    IF ~Algebra.IsZero(b) THEN
+      ASSERT(Algebra.Divide(c, b, d) = Algebra.Ok); ASSERT(Algebra.Equal(d, a));                                           (* a b / b *)
+      Read("1", h); ASSERT(Algebra.Add(c, h, c) = Algebra.Ok);
+      IF Algebra.Variables(b) > 0 THEN ASSERT(Algebra.Divide(c, b, d) = Algebra.NotDivisible) END; ASSERT(Algebra.Equal(d, a));     (* a b + 1 *)
+      Make(1, 6, 4, TRUE, a); Make(1, 3, 3, TRUE, b);
+      IF ~Algebra.IsZero(b) THEN
+        ASSERT(Algebra.DivMod(a, b, q, d) = Algebra.Ok); ASSERT(Algebra.Degree(d, "w") < Algebra.Degree(b, "w"));
+        ASSERT(Algebra.Multiply(q, b, q) = Algebra.Ok); ASSERT(Algebra.Add(q, d, q) = Algebra.Ok); ASSERT(Algebra.Equal(q, a))         (* a = q b + d *)
+      END
+    END
+  END;
+  Read("0", c); ASSERT(Algebra.Divide(a, c, d) = Algebra.DivideByZero); ASSERT(Algebra.DivMod(a, c, d, d) = Algebra.DivideByZero); Read("x + y", a); ASSERT(Algebra.DivMod(a, a, d, d) = Algebra.WrongVariables);
+  Read("3 x^2 y - x y^3 + 5", a); ASSERT(Algebra.Degree(a, "x") = 2); ASSERT(Algebra.Degree(a, "y") = 3); ASSERT(Algebra.Degree(a, "z") = 0); ASSERT(Algebra.TotalDegree(a) = 4); ASSERT(Algebra.Terms(a) = 3);
+  ASSERT(Algebra.Variables(a) = 2); ASSERT(Algebra.VariableName(a, 1) = "y"); ASSERT(Algebra.Coefficient(a, "x", 1, b) = Algebra.Ok); ASSERT(Is(b, "-y^3")); ASSERT(Algebra.ToNumber(a, x) = Algebra.WrongVariables);
+  ASSERT(Algebra.Degree(c, "x") = -1); ASSERT(Algebra.TotalDegree(c) = -1); ASSERT(Algebra.Power(c, 0, b) = Algebra.Ok); ASSERT(Is(b, "1"));
+  ASSERT(Algebra.Variable("x_1", b) = Algebra.Ok); ASSERT(Is(b, "x_1")); ASSERT(Algebra.Variable("1x", b) = Algebra.Syntax); ASSERT(Is(b, "x_1"))
+END Arithmetic;
+
+(* ---- Common divisors ---- *)
+
+PROCEDURE Divides(b, a: Algebra.Polynomial);
+VAR q: Algebra.Polynomial;
+BEGIN ASSERT(Algebra.Divide(a, b, q) = Algebra.Ok)
+END Divides;
+
+PROCEDURE Divisors;
+VAR i, n, v: INTEGER; a, b, c, g, r, s, t, u: Algebra.Polynomial;
+BEGIN
+  FOR i := 1 TO 120 DO
+    n := 1 + Below(3); Make(n, 3, 1 + Below(4), ODD(i), a); Make(n, 3, 1 + Below(4), ODD(i), b); Make(n, 2, 1 + Below(4), FALSE, c);
+    IF ~Algebra.IsZero(a) & ~Algebra.IsZero(b) & ~Algebra.IsZero(c) THEN
+      ASSERT(Algebra.Multiply(a, c, a) = Algebra.Ok); ASSERT(Algebra.Multiply(b, c, b) = Algebra.Ok); ASSERT(Algebra.GCD(a, b, g) = Algebra.Ok);
+      ASSERT(Algebra.Divide(a, g, s) = Algebra.Ok); ASSERT(Algebra.Divide(b, g, t) = Algebra.Ok); Divides(c, g);                  (* it divides both, and c divides it *)
+      FOR v := 0 TO n - 1 DO                                                                                       (* nothing is left in common *)
+        IF (Algebra.Degree(s, Name(v)) > 0) & (Algebra.Degree(t, Name(v)) > 0) THEN ASSERT(Algebra.Resultant(s, t, Name(v), r) = Algebra.Ok); ASSERT(~Algebra.IsZero(r)) END
+      END;
+      IF n = 1 THEN
+        ASSERT(Algebra.ExtendedGCD(a, b, s, t, r) = Algebra.Ok); ASSERT(Algebra.Equal(r, g)); u := s;
+        ASSERT(Algebra.Multiply(s, a, s) = Algebra.Ok); ASSERT(Algebra.Multiply(t, b, t) = Algebra.Ok); ASSERT(Algebra.Add(s, t, s) = Algebra.Ok); ASSERT(Algebra.Equal(s, g));      (* s a + t b = g *)
+        ASSERT(Algebra.IsZero(u) OR (Algebra.Degree(u, "w") < Algebra.Degree(b, "w") - Algebra.Degree(g, "w")))
+      END
+    END
+  END;
+  Read("(x^4000 - 1) (y + 1) 3", a); Read("(x^6000 - 1) (y + 1) (y - 2)", b); ASSERT(Algebra.GCD(a, b, g) = Algebra.Ok); ASSERT(Is(g, "(x^2000 - 1) (y + 1)"));           (* too long for the quick way *)
+  (* Knuth, The Art of Computer Programming, volume 2, section 4.6.1 *)
+  Read("x^8 + x^6 - 3 x^4 - 3 x^3 + 8 x^2 + 2 x - 5", a); Read("3 x^6 + 5 x^4 - 4 x^2 - 9 x + 21", b);
+  ASSERT(Algebra.GCD(a, b, g) = Algebra.Ok); ASSERT(Is(g, "1")); ASSERT(Algebra.Resultant(a, b, "x", r) = Algebra.Ok); ASSERT(Is(r, "260708"));
+  Read("4 x y", a); Read("6 x^2", b); ASSERT(Algebra.GCD(a, b, g) = Algebra.Ok); ASSERT(Is(g, "2 x")); Read("1/6 x^2", b); ASSERT(Algebra.GCD(a, b, g) = Algebra.Ok); ASSERT(Is(g, "x"));
+  Read("0", c); ASSERT(Algebra.GCD(c, c, g) = Algebra.Ok); ASSERT(Algebra.IsZero(g)); Read("-4 x", a); ASSERT(Algebra.GCD(a, c, g) = Algebra.Ok); ASSERT(Is(g, "4 x"));
+  ASSERT(Algebra.ExtendedGCD(a, c, s, t, g) = Algebra.Ok); ASSERT(Is(s, "-1")); ASSERT(Is(t, "0")); ASSERT(Algebra.ExtendedGCD(c, c, s, t, g) = Algebra.Ok); ASSERT(Algebra.IsZero(g) & Algebra.IsZero(s));
+  Read("x + y", b); ASSERT(Algebra.ExtendedGCD(a, b, s, t, g) = Algebra.WrongVariables)
+END Divisors;
+
+(* ---- Resultants ---- *)
+
+(* By elimination, with fractions. *)
+PROCEDURE Determinant(m: Matrix; n: INTEGER; VAR d: Rational.Number);
+VAR a: Matrix; i, j, k: INTEGER; x, y: Rational.Number; row: Row;
+BEGIN
+  a := m; Rational.FromInteger(1, d);
+  FOR k := 0 TO n - 1 DO
+    i := k; WHILE (i < n - 1) & (Rational.Sign(a[i, k]) = 0) DO INC(i) END; IF i # k THEN row := a[i]; a[i] := a[k]; a[k] := row; Rational.Negate(d, d) END; Rational.Multiply(d, a[k, k], d);
+    IF Rational.Sign(a[k, k]) # 0 THEN
+      FOR i := k + 1 TO n - 1 DO ASSERT(Rational.Divide(a[i, k], a[k, k], x) = Rational.Ok); FOR j := k TO n - 1 DO Rational.Multiply(x, a[k, j], y); Rational.Subtract(a[i, j], y, a[i, j]) END END
+    END
+  END
+END Determinant;
+
+(* Sylvester's matrix by the first variable, at the values of the others. *)
+PROCEDURE Sylvester(a, b: Algebra.Polynomial; VAR d: Rational.Number);
+VAR m, n, i, j: INTEGER; s: Matrix; c: Algebra.Polynomial;
+BEGIN
+  m := Algebra.Degree(a, "w"); n := Algebra.Degree(b, "w");
+  FOR i := 0 TO n - 1 DO FOR j := 0 TO m DO ASSERT(Algebra.Coefficient(a, "w", m - j, c) = Algebra.Ok); At(c, s[i, i + j]) END END;
+  FOR i := 0 TO m - 1 DO FOR j := 0 TO n DO ASSERT(Algebra.Coefficient(b, "w", n - j, c) = Algebra.Ok); At(c, s[n + i, i + j]) END END;
+  Determinant(s, m + n, d)
+END Sylvester;
+
+PROCEDURE Resultants;
+VAR i, n: INTEGER; a, b, r, s: Algebra.Polynomial; x, y: Rational.Number;
+BEGIN
+  FOR i := 1 TO 120 DO
+    NewValues; n := 1 + Below(3); Make(n, 1 + Below(5), 1 + Below(5), ODD(i), a); Make(n, 1 + Below(4), 1 + Below(4), ODD(i), b);
+    IF ~Algebra.IsZero(a) & ~Algebra.IsZero(b) THEN ASSERT(Algebra.Resultant(a, b, "w", r) = Algebra.Ok); At(r, x); Sylvester(a, b, y); ASSERT(Rational.Equal(x, y)) END
+  END;
+  Read("a x^2 + b x + c", a); ASSERT(Algebra.Discriminant(a, "x", r) = Algebra.Ok); ASSERT(Is(r, "b^2 - 4 a c"));
+  Read("x^3 + p x + q", a); ASSERT(Algebra.Discriminant(a, "x", r) = Algebra.Ok); ASSERT(Is(r, "-4 p^3 - 27 q^2"));
+  Read("5 (x - r) (x - s) (x - t)", a); ASSERT(Algebra.Discriminant(a, "x", r) = Algebra.Ok); ASSERT(Is(r, "625 (r - s)^2 (s - t)^2 (t - r)^2"));
+  ASSERT(Algebra.Discriminant(a, "y", s) = Algebra.WrongVariables); Read("x + 7", a); ASSERT(Algebra.Discriminant(a, "x", r) = Algebra.Ok); ASSERT(Is(r, "1"))
+END Resultants;
+
+(* (a(w + h) - a(w)) / h is exact, and at h = 0 it is the derivative. *)
+PROCEDURE Derivatives;
+VAR i: INTEGER; a, b, step, h: Algebra.Polynomial;
+BEGIN
+  FOR i := 1 TO 60 DO
+    Make(1 + Below(3), 6, 5, TRUE, a); Read("w + h", step); ASSERT(Algebra.Substitute(a, "w", step, b) = Algebra.Ok); ASSERT(Algebra.Subtract(b, a, b) = Algebra.Ok);
+    Read("h", h); ASSERT(Algebra.Divide(b, h, b) = Algebra.Ok); Read("0", h); ASSERT(Algebra.Substitute(b, "h", h, b) = Algebra.Ok); ASSERT(Algebra.Derivative(a, "w", a) = Algebra.Ok); ASSERT(Algebra.Equal(a, b))
+  END
+END Derivatives;
+
+(* ---- Lists and limits ---- *)
+
+PROCEDURE Others;
+VAR list: Algebra.List; i, at: INTEGER; p, q, g: Algebra.Polynomial; limits: Algebra.Limits;
+BEGIN
+  FOR i := 0 TO 99 DO Read("(x + " + Text.FromInt(i) + ")^" + Text.FromInt(i MOD 10) + " y - " + Text.FromInt(i), p); Algebra.AddTo(list, p) END; ASSERT(Algebra.Count(list) = 100);
+  FOR i := 99 TO 0 BY -1 DO Algebra.Get(list, i, p); ASSERT(Is(p, "(x + " + Text.FromInt(i) + ")^" + Text.FromInt(i MOD 10) + " y - " + Text.FromInt(i))) END; Algebra.Clear(list); ASSERT(Algebra.Count(list) = 0);
+  Read("(x + y)^3 (x - y)", p); Read("(x + y)^2 (x^2 + 3)", q); Read("17", g);
+  ASSERT(Algebra.GCDWithin(p, q, limits, g) = Algebra.Unfinished); limits.steps := 20; limits.terms := 1000; ASSERT(Algebra.GCDWithin(p, q, limits, g) = Algebra.Unfinished);
+  limits.steps := 100000; limits.terms := 12; ASSERT(Algebra.GCDWithin(p, q, limits, g) = Algebra.Unfinished); ASSERT(Is(g, "17"));                (* a limit leaves the result alone *)
+  Algebra.Defaults(limits); ASSERT(Algebra.GCDWithin(p, q, limits, g) = Algebra.Ok); ASSERT(Is(g, "(x + y)^2"));
+  limits.steps := 1000000; ASSERT(Algebra.ParseWithin("(x + y + z)^1000000", limits, g, at) = Algebra.Unfinished); ASSERT(Algebra.ParseWithin("9^999999999", limits, g, at) = Algebra.Unfinished); ASSERT(Is(g, "(x + y)^2"))
+END Others;
+
+(* A long sum costs about the same in every order of its terms, and with fractions the terms are put over 6 and not over a
+   product of all numbers below a line. *)
+PROCEDURE Long;
+CONST Terms = 8192;
+VAR rising, falling, term, sign: STRING; p, q, r: Algebra.Polynomial; limits: Algebra.Limits; i, at: INTEGER; half: Rational.Number;
+BEGIN
+  rising := "0"; falling := ""; sign := "";
+  FOR i := 1 TO Terms DO
+    term := Text.FromInt(1 + i MOD 7) + "/" + Text.FromInt(2 + i MOD 2) + " x^" + Text.FromInt(i); rising := rising + (" + " + term); falling := term + (sign + falling); sign := " + "
+  END;
+  Algebra.Defaults(limits); limits.steps := 4000000;
+  ASSERT(Algebra.ParseWithin(rising, limits, p, at) = Algebra.Ok); ASSERT(Algebra.ParseWithin(falling, limits, q, at) = Algebra.Ok);                       (* long sums *)
+  ASSERT(Algebra.Terms(p) = Terms); ASSERT(Algebra.Equal(p, q)); ASSERT(Algebra.Coefficient(p, "x", 7, q) = Algebra.Ok); ASSERT(Algebra.ToNumber(q, half) = Algebra.Ok); ASSERT(Rational.Format(half) = "1/3");
+ ASSERT(Algebra.ParseWithin(rising + " + (x + (y - (", limits, q, at) = Algebra.Syntax);
+  FOR i := 0 TO 12 DO                                  (* a power of two terms against one factor after another *)
+    Read("(3 x^2 y - 2/5 z)^" + Text.FromInt(i), p); Read("1", q); Read("3 x^2 y - 2/5 z", r); FOR at := 1 TO i DO ASSERT(Algebra.Multiply(q, r, q) = Algebra.Ok) END; ASSERT(Algebra.Equal(p, q))              (* two terms *)
+  END;
+  limits.steps := 40000000; ASSERT(Algebra.ParseWithin("(x + 1)^800", limits, p, at) = Algebra.Ok); limits.steps := 4000000; ASSERT(Algebra.Parse("(x^600000000 + 1)^2", p, at) = Algebra.TooLarge); ASSERT(Algebra.ParseWithin("(x + 1)^1000000000", limits, p, at) = Algebra.Unfinished)
+END Long;
+
+PROCEDURE main(): INTEGER;
+BEGIN
+  Random.Seed(seed, 20261226); Texts; Arithmetic; Divisors; Resultants; Derivatives; Others; Long
+RETURN 0
+END main;
+END Main.

@@ -1,0 +1,219 @@
+MODULE Main;
+(* Hypothesis tests: every way to fail, the step from exact to approximate, and what
+   must hold between tests. tests/tests compares values. *)
+IMPORT Math, N := Numbers, H := Numbers.Tests, D := Numbers.Distributions, F := Numbers.Special;
+VAR x, y: ARRAY 2100 OF REAL;
+
+PROCEDURE Failures;
+VAR a, b: ARRAY 4 OF REAL; o: ARRAY 3 OF INTEGER; t: ARRAY 2, 3 OF INTEGER; r: H.Result; d: D.Distribution; i, j: INTEGER; low, high: REAL;
+BEGIN
+  FOR i := 0 TO 3 DO a[i] := FLT(i); b[i] := 5.0 END; r.p := 7.0; low := 8.0; high := 9.0;
+  ASSERT(H.OneSample(a, 1, 0.0, r) = N.TooFew); ASSERT(H.OneSample(a, 5, 0.0, r) = N.InvalidRange); ASSERT(H.OneSample(a, -1, 0.0, r) = N.InvalidRange);
+  ASSERT(H.OneSample(b, 4, 0.0, r) = N.Undefined); ASSERT(H.OneSample(a, 4, N.NaN, r) = N.InvalidRange);
+  ASSERT(H.Paired(a, a, 4, r) = N.Undefined); ASSERT(H.Paired(a, b, 5, r) = N.InvalidRange);
+  ASSERT(H.TwoSample(a, 4, b, 1, r) = N.TooFew); ASSERT(H.TwoSample(b, 4, b, 3, r) = N.Undefined); ASSERT(H.Welch(b, 4, b, 3, r) = N.Undefined);
+  ASSERT(H.Variance(b, 4, 1.0, r) = N.Undefined); ASSERT(H.Variance(a, 4, 0.0, r) = N.InvalidRange); ASSERT(H.VarianceRatio(a, 4, b, 4, r) = N.Undefined);
+  ASSERT(H.MannWhitney(b, 4, b, 4, r) = N.Undefined); ASSERT(H.MannWhitney(a, 0, b, 4, r) = N.TooFew); ASSERT(H.Wilcoxon(a, a, 4, r) = N.Undefined);
+  ASSERT(H.KolmogorovSmirnov(a, 4, d, r) = N.InvalidRange); ASSERT(D.Poisson(2.0, d) = N.Ok); ASSERT(H.KolmogorovSmirnov(a, 4, d, r) = N.InvalidRange);
+  ASSERT(D.Normal(1.5, 1.0, d) = N.Ok); ASSERT(H.KolmogorovSmirnov(a, 0, d, r) = N.TooFew);
+  b[2] := N.NaN;
+  ASSERT(H.OneSample(b, 4, 0.0, r) = N.NotFinite); ASSERT(H.Paired(a, b, 4, r) = N.NotFinite); ASSERT(H.Welch(a, 4, b, 4, r) = N.NotFinite);
+  ASSERT(H.MannWhitney(a, 4, b, 4, r) = N.NotFinite); ASSERT(H.Wilcoxon(a, b, 4, r) = N.NotFinite); ASSERT(H.KolmogorovSmirnov(b, 4, d, r) = N.NotFinite);
+  ASSERT(H.KolmogorovSmirnovTwo(a, 4, b, 4, r) = N.NotFinite);
+  FOR i := 0 TO 1 DO FOR j := 0 TO 2 DO t[i][j] := i + j END END; b[2] := 5.0;
+  ASSERT(H.Independence(t, 2, 3, r) = N.Ok); r.p := 7.0; ASSERT(H.Independence(t, 1, 3, r) = N.TooFew); ASSERT(H.Independence(t, 2, 4, r) = N.InvalidRange);
+  t[0][1] := 0; t[0][2] := 0; ASSERT(H.Independence(t, 2, 3, r) = N.Undefined); t[0][0] := -1; ASSERT(H.Independence(t, 2, 3, r) = N.InvalidRange);
+  t[0][0] := H.MaxCount; ASSERT(H.Independence(t, 2, 3, r) = N.TooLarge);
+  o[0] := 3; o[1] := 4; o[2] := 5;
+  ASSERT(H.GoodnessOfFit(o, b, 3, 2, r) = N.TooFew); ASSERT(H.GoodnessOfFit(o, a, 3, 0, r) = N.InvalidRange); ASSERT(H.GoodnessOfFit(o, b, 3, -1, r) = N.InvalidRange);
+  ASSERT(H.Fisher(1, -1, 2, 3, r) = N.InvalidRange); ASSERT(H.Fisher(0, 0, 2, 3, r) = N.Undefined); ASSERT(H.Fisher(1, D.MaxPopulation, 2, 3, r) = N.TooLarge);
+  ASSERT(r.p = 7.0);
+  ASSERT(H.GoodnessOfFit(o, b, 3, 0, r) = N.Ok); ASSERT(H.Interval(r, 0.95, low, high) = N.Undefined);
+  ASSERT(H.OneSample(a, 4, 1.0, r) = N.Ok); ASSERT(H.Interval(r, 1.0, low, high) = N.InvalidRange); ASSERT(H.Interval(r, N.NaN, low, high) = N.InvalidRange);
+  ASSERT((low = 8.0) & (high = 9.0));
+  ASSERT(H.Interval(r, 0.5, low, high) = N.Ok); ASSERT((low < 1.5) & (high > 1.5) & (r.estimate = 1.5));
+  (* Proportions may be of any size. Counts of 0 where next to nothing is expected fit, a count of 1 does not. *)
+  b[0] := N.MaxReal; b[1] := N.MaxReal; b[2] := N.MaxReal; o[0] := 5; o[1] := 5; o[2] := 5; ASSERT(H.GoodnessOfFit(o, b, 3, 0, r) = N.Ok); ASSERT((r.p = 1.0) & (r.smallest = 5.0));
+  b[2] := N.MinReal; o[2] := 0; ASSERT(H.GoodnessOfFit(o, b, 3, 0, r) = N.Ok); ASSERT((r.p = 1.0) & (r.smallest = 0.0));
+  o[2] := 1; ASSERT(H.GoodnessOfFit(o, b, 3, 0, r) = N.TooLarge);
+  FOR i := 0 TO 2 DO b[i] := 3.0 * N.MinReal END; ASSERT(H.GoodnessOfFit(o, b, 3, 0, r) = N.Ok); low := r.statistic;
+  FOR i := 0 TO 2 DO b[i] := 1.0 END; ASSERT(H.GoodnessOfFit(o, b, 3, 0, r) = N.Ok); ASSERT(low = r.statistic)
+END Failures;
+
+(* p of both sizes, which differ by one value, must be near each other. *)
+PROCEDURE Step(p: H.Result; q: H.Result; gap: REAL);
+BEGIN ASSERT(p.exact & ~q.exact); ASSERT((p.p > 0.001) & (p.p < 0.9)); ASSERT(ABS(p.p - q.p) < gap) END Step;
+
+PROCEDURE Steps;
+VAR p, q: H.Result; i: INTEGER; d: D.Distribution;
+BEGIN
+  FOR i := 0 TO 2099 DO x[i] := FLT(i * 37 MOD 101); y[i] := FLT(i * 53 MOD 101) + 9.5 END;
+  ASSERT(H.MannWhitney(x, 50, y, 50, p) = N.Ok); ASSERT(H.MannWhitney(x, 50, y, 51, q) = N.Ok); Step(p, q, 0.03);
+  ASSERT(H.MannWhitney(x, 992, y, 8, p) = N.Ok); ASSERT(H.MannWhitney(x, 993, y, 8, q) = N.Ok); Step(p, q, 0.01);
+  FOR i := 0 TO 2099 DO y[i] := FLT(i * 53 MOD 101) - 6.25 END;
+  ASSERT(H.Wilcoxon(x, y, 200, p) = N.Ok); ASSERT(H.Wilcoxon(x, y, 201, q) = N.Ok); Step(p, q, 0.01);
+  FOR i := 0 TO 2099 DO x[i] := (FLT(i) + 0.5) / 2000.0; y[i] := x[i] * 0.95 END;
+  ASSERT(D.Uniform(0.0, 1.06, d) = N.Ok);
+  ASSERT(H.KolmogorovSmirnovTwo(x, 1000, y, 1000, p) = N.Ok); ASSERT(H.KolmogorovSmirnovTwo(x, 1000, y, 1001, q) = N.Ok); Step(p, q, 0.02);
+  FOR i := 0 TO 2099 DO x[i] := F.InverseBetaP(1.0, 1.05, (FLT(i) + 0.5) / 2001.0) END; ASSERT(D.Uniform(0.0, 1.0, d) = N.Ok);
+  ASSERT(H.KolmogorovSmirnov(x, 2000, d, p) = N.Ok); ASSERT(H.KolmogorovSmirnov(x, 2001, d, q) = N.Ok); Step(p, q, 0.03)
+END Steps;
+
+(* Exchanging the samples exchanges the sides, and t squared is F for one degree. *)
+PROCEDURE Symmetry;
+VAR p, q: H.Result; low, high, a, b: REAL; i: INTEGER;
+BEGIN
+  FOR i := 0 TO 19 DO x[i] := FLT(i * 7 MOD 20); y[i] := FLT(i * 3 MOD 17) + 1.5 END;
+  ASSERT(H.Welch(x, 20, y, 12, p) = N.Ok); ASSERT(H.Welch(y, 12, x, 20, q) = N.Ok);
+  ASSERT((p.p = q.p) & (p.less = q.greater) & (p.statistic = -q.statistic));
+  ASSERT(H.Interval(p, 0.9, low, high) = N.Ok); ASSERT(H.Interval(q, 0.9, a, b) = N.Ok); ASSERT((low = -b) & (high = -a));
+  ASSERT(H.MannWhitney(x, 20, y, 12, p) = N.Ok); ASSERT(H.MannWhitney(y, 12, x, 20, q) = N.Ok); ASSERT((p.p = q.p) & (p.less = q.greater));
+  ASSERT(p.statistic + q.statistic = 240.0);
+  ASSERT(H.KolmogorovSmirnovTwo(x, 20, y, 12, p) = N.Ok); ASSERT(H.KolmogorovSmirnovTwo(y, 12, x, 20, q) = N.Ok); ASSERT(p.p = q.p);
+  ASSERT(H.Fisher(3, 1, 1, 3, p) = N.Ok); ASSERT(N.IsNear(p.p, 34.0 / 70.0, 1.0E-15, 0.0)); ASSERT(N.IsNear(p.greater, 17.0 / 70.0, 1.0E-15, 0.0));
+  ASSERT(x[1] = 7.0)      (* the samples are not sorted in place *)
+END Symmetry;
+
+(* Rounding parts a tie of decimal data, and whole numbers keep it, as the comment of Wilcoxon says. *)
+PROCEDURE Decimals;
+VAR p: H.Result; i: INTEGER;
+BEGIN
+  x[0] := 0.3; x[1] := 0.1; x[2] := 0.5; x[3] := 0.9; y[0] := 0.2; y[1] := 0.2; y[2] := 0.4; y[3] := 0.5;
+  ASSERT(H.Wilcoxon(x, y, 4, p) = N.Ok); ASSERT(p.p = 0.625);
+  FOR i := 0 TO 3 DO x[i] := FLT(FLOOR(10.0 * x[i] + 0.5)); y[i] := FLT(FLOOR(10.0 * y[i] + 0.5)) END;
+  ASSERT(H.Wilcoxon(x, y, 4, p) = N.Ok); ASSERT(p.p = 0.5)
+END Decimals;
+
+(* One count is below 2^53 and others are far above, with ties and without: all equal but one value. The
+   chance is known: in 8 of 1000 places for the largest. *)
+PROCEDURE FewAgainstMany;
+VAR p: H.Result; i: INTEGER;
+BEGIN
+  FOR i := 0 TO 999 DO x[i] := 0.0; y[i] := 0.0 END; x[3] := 1.0;
+  ASSERT(H.MannWhitney(x, 8, y, 992, p) = N.Ok); ASSERT(p.exact & (p.greater = 0.008) & (p.less = 1.0));
+  FOR i := 0 TO 999 DO x[i] := FLT(i); y[i] := FLT(i + 8) END;                  (* no ties: the least sum of all, one way of 1000 over 8 *)
+  ASSERT(H.MannWhitney(x, 8, y, 992, p) = N.Ok); ASSERT(p.exact & (p.greater = 1.0)); ASSERT(N.IsNear(p.less, 4.146783E-20, 1.0E-6, 0.0));
+  FOR i := 0 TO 999 DO y[i] := FLT(i + 8) END; y[991] := y[990];                (* and the same with a tie at the far end *)
+  ASSERT(H.MannWhitney(x, 8, y, 992, p) = N.Ok); ASSERT(p.exact & (p.greater = 1.0)); ASSERT(N.IsNear(p.less, 4.146783E-20, 1.0E-6, 0.0))
+END FewAgainstMany;
+
+(* The exact chances of Kolmogorov and Smirnov, for distances from the middle to far out. On the way to p there
+   are chances of e^(-n / e), 1e-320 for 2000 values, and p itself may be as small. The values are from a separate
+   calculation in whole numbers: Smirnov's sum far out, and near by a count of the values that lie between bounds. *)
+PROCEDURE FarOut;
+VAR p: H.Result; d: D.Distribution; i: INTEGER;
+
+  (* n values spread evenly over the part of 0 to 1 that leaves out far / sqrt(n) at the end *)
+  PROCEDURE Chance(n: INTEGER; far: REAL): REAL;
+  VAR i: INTEGER;
+  BEGIN
+    FOR i := 0 TO n - 1 DO x[i] := (FLT(i) + 0.5) / FLT(n) * (1.0 - far / Math.Sqrt(FLT(n))) END;
+    ASSERT(H.KolmogorovSmirnov(x, n, d, p) = N.Ok); ASSERT(p.exact)
+  RETURN p.p
+  END Chance;
+
+  (* All values of one sample below all of the other: 2 of all the orders of n and n values. *)
+  PROCEDURE Apart(n: INTEGER): REAL;
+  BEGIN ASSERT(H.KolmogorovSmirnovTwo(x, n, y, n, p) = N.Ok); ASSERT(p.statistic = 1.0); ASSERT(p.exact = (p.p > 1.0E-307)) RETURN p.p END Apart;
+
+BEGIN
+  ASSERT(D.Uniform(0.0, 1.0, d) = N.Ok);
+  ASSERT(N.IsNear(Chance(50, 3.5), 4.380324575075837E-12, 1.0E-12, 0.0));
+  ASSERT(N.IsNear(Chance(1980, 2.6), 2.2940890063673873E-6, 1.0E-12, 0.0));
+  ASSERT(N.IsNear(Chance(2000, 1.0), 0.2546250885414136, 1.0E-12, 0.0));
+  ASSERT(N.IsNear(Chance(2000, 3.5), 3.645751414396636E-11, 1.0E-12, 0.0));
+  ASSERT(N.IsNear(Chance(2000, 9.0), 1.2726319338758375E-71, 1.0E-12, 0.0));
+  ASSERT(N.IsNear(Chance(2000, 17.6), 6.550803278317496E-280, 1.0E-12, 0.0));
+  ASSERT(N.IsNear(Chance(2000, 18.0), 2.772094524381379E-293, 1.0E-12, 0.0));
+  FOR i := 0 TO 999 DO x[i] := FLT(i); y[i] := FLT(i) + 5000.0 END;
+  ASSERT(N.IsNear(Apart(500), 7.399507995628054E-300, 1.0E-15, 0.0)); ASSERT(N.IsNear(Apart(510), 7.126903649724924E-306, 1.0E-15, 0.0));
+  ASSERT(Apart(1000) = 0.0);     (* 1e-600, and not called exact *)
+  ASSERT(H.Fisher(499999999, 1, 1, 499999999, p) = N.Ok); ASSERT(~p.exact & (p.p < 1.0E-307));
+  ASSERT(H.Paired(x, y, 1000, p) = N.Undefined); y[0] := 5001.0;
+  ASSERT(H.Paired(x, y, 1000, p) = N.Ok); ASSERT(~p.exact & (p.p = 0.0));
+  FOR i := 0 TO 1999 DO x[i] := 0.45 * (FLT(i) + 0.5) / 2000.0 END;      (* 1e-600 again *)
+  ASSERT(H.KolmogorovSmirnov(x, 2000, d, p) = N.Ok); ASSERT(~p.exact & (p.p = 0.0));
+  x[0] := -1.0; x[1] := -1.0; ASSERT(H.KolmogorovSmirnov(x, 2, d, p) = N.Ok); ASSERT(p.exact & (p.p = 0.0))      (* no chance at all *)
+END FarOut;
+
+(* Distances next to 1, some of which are 1 as REALs. p comes from what is left to 1 then. The values are from a
+   separate calculation: the chances with 80 digits, and Smirnov's sum over them. *)
+PROCEDURE NextToOne;
+VAR p: H.Result; exponential, normal, even: D.Distribution;
+
+  PROCEDURE Chance(d: D.Distribution; n: INTEGER; first, step: REAL): REAL;
+  VAR i: INTEGER;
+  BEGIN FOR i := 0 TO n - 1 DO x[i] := first + step * FLT(i) END; ASSERT(H.KolmogorovSmirnov(x, n, d, p) = N.Ok) RETURN p.p END Chance;
+
+  PROCEDURE Is(got, p: REAL; n: INTEGER; exact: BOOLEAN): BOOLEAN;
+  BEGIN RETURN exact & N.IsNear(got, p, 2.3E-16 * FLT(n), 0.0) END Is;
+
+BEGIN
+  ASSERT(D.Exponential(1.0, exponential) = N.Ok); ASSERT(D.Normal(0.0, 1.0, normal) = N.Ok); ASSERT(D.Uniform(0.0, 1.0, even) = N.Ok);
+  ASSERT(Is(Chance(exponential, 1, 3.0, 0.0), 0.0995741367357278859, 1, p.exact));
+  ASSERT(Is(Chance(exponential, 1, 35.0, 0.0), 1.26102335202939787E-15, 1, p.exact)); ASSERT(p.statistic < 1.0);
+  ASSERT(Is(Chance(exponential, 1, 40.0, 0.0), 8.49670851058317799E-18, 1, p.exact)); ASSERT(p.statistic = 1.0);
+  ASSERT(Is(Chance(exponential, 1, 1.0E-20, 0.0), 2.0E-20, 1, p.exact));
+  ASSERT(Is(Chance(normal, 1, 9.0, 0.0), 2.25717681190768129E-19, 1, p.exact)); ASSERT(Is(Chance(normal, 1, -9.0, 0.0), 2.25717681190768129E-19, 1, p.exact));
+  ASSERT(Is(Chance(normal, 2, 8.6, 0.4), 3.17732824037303933E-35, 2, p.exact)); ASSERT(Is(Chance(normal, 2, -9.0, 0.4), 3.17732824037303933E-35, 2, p.exact));
+  ASSERT(Is(Chance(exponential, 5, 20.0, 1.0), 7.44015195204167192E-44, 5, p.exact)); ASSERT(Is(Chance(normal, 5, -7.0, 0.25), 1.86942634312009447E-45, 5, p.exact));
+  ASSERT(Is(Chance(exponential, 100, 6.5, 0.125), 1.02239038973023124E-282, 100, p.exact)); ASSERT(Is(Chance(exponential, 100, 1.0E-5, 1.0E-5), 1.90246677592975118E-300, 100, p.exact));
+  ASSERT(Is(Chance(normal, 100, 3.0, 0.02), 2.14351438670628490E-287, 100, p.exact)); ASSERT(Is(Chance(normal, 100, -2.0, 0.04), 0.237946155268079890, 100, p.exact));
+  ASSERT(Is(Chance(exponential, 2000, 0.3, 0.001), 7.03888789916100963E-164, 2000, p.exact)); ASSERT(Is(Chance(exponential, 2000, 0.001, 0.0005), 5.40025914688651644E-243, 2000, p.exact));
+  (* chances that no REAL holds with its digits, or at all *)
+  ASSERT(Chance(exponential, 1, 709.0, 0.0) > N.MinNormal); ASSERT(~p.exact);      (* p has its digits, but the chance that it is made from has not *)
+  ASSERT(Chance(exponential, 1, 800.0, 0.0) = 0.0); ASSERT(~p.exact); ASSERT(Chance(normal, 2, -50.0, 1.0) = 0.0); ASSERT(~p.exact); ASSERT(Chance(normal, 2, 49.0, 1.0) = 0.0); ASSERT(~p.exact);
+  (* no chance at all *)
+  ASSERT(Chance(even, 3, 1.0, 1.0) = 0.0); ASSERT(p.exact); ASSERT(Chance(even, 3, -2.0, 1.0) = 0.0); ASSERT(p.exact); ASSERT(Chance(exponential, 1, -1.0, 0.0) = 0.0); ASSERT(p.exact);
+  ASSERT(Is(Chance(even, 2, 0.75, 1.0), 0.125, 2, p.exact))      (* one value beyond the end, and the other not *)
+END NextToOne;
+
+(* p of the tests of means and variances is called exact, but not where it lies below the normal REALs. *)
+PROCEDURE Unheld;
+VAR p: H.Result; i: INTEGER;
+
+  PROCEDURE Held(p: H.Result; held: BOOLEAN): BOOLEAN;
+  BEGIN RETURN (p.exact = held) & ((p.p >= N.MinNormal) = held) END Held;
+
+BEGIN
+  FOR i := 0 TO 999 DO x[i] := FLT(i); y[i] := FLT(i) + 1.0E+6 END;
+  ASSERT(H.OneSample(x, 1000, 500.0, p) = N.Ok); ASSERT(Held(p, TRUE)); ASSERT(H.OneSample(y, 1000, 500.0, p) = N.Ok); ASSERT(Held(p, FALSE));
+  ASSERT(H.TwoSample(x, 1000, y, 1000, p) = N.Ok); ASSERT(Held(p, FALSE)); ASSERT(H.TwoSample(x, 1000, x, 900, p) = N.Ok); ASSERT(Held(p, TRUE));
+  ASSERT(H.Variance(x, 1000, 1.0, p) = N.Ok); ASSERT(Held(p, FALSE)); ASSERT(H.Variance(x, 1000, 83000.0, p) = N.Ok); ASSERT(Held(p, TRUE));
+  FOR i := 0 TO 999 DO y[i] := 1000.0 * x[i] END;
+  ASSERT(H.VarianceRatio(x, 1000, y, 1000, p) = N.Ok); ASSERT(Held(p, FALSE)); ASSERT(H.VarianceRatio(x, 1000, x, 900, p) = N.Ok); ASSERT(Held(p, TRUE))
+END Unheld;
+
+(* The approximate p of Kolmogorov and Smirnov against the formulas, worked out with 60 digits from the
+   statistic: one sample after Vrbik, "Small-sample corrections to Kolmogorov-Smirnov test statistic" (2018),
+   two after Hodges, "The significance probability of the Smirnov two-sample test" (1957), with half of
+   the distance between two possible statistics taken off. *)
+PROCEDURE Approximate;
+VAR d: D.Distribution;
+
+  PROCEDURE One(wide: REAL): REAL;
+  VAR p: H.Result; i: INTEGER;
+  BEGIN
+    FOR i := 0 TO 2099 DO x[i] := (FLT(i) + 0.5) / wide END; ASSERT(H.KolmogorovSmirnov(x, 2100, d, p) = N.Ok); ASSERT(~p.exact)
+  RETURN p.p
+  END One;
+
+  PROCEDURE Two(n, m, shift: INTEGER): REAL;
+  VAR p: H.Result; i: INTEGER;
+  BEGIN
+    FOR i := 0 TO n - 1 DO x[i] := FLT(m * i) END; FOR i := 0 TO m - 1 DO y[i] := FLT(n * i + shift) END;
+    ASSERT(H.KolmogorovSmirnovTwo(x, n, y, m, p) = N.Ok); ASSERT(~p.exact)
+  RETURN p.p
+  END Two;
+
+BEGIN
+  ASSERT(D.Uniform(0.0, 1.0, d) = N.Ok);
+  ASSERT(N.IsNear(One(2130.0), 0.776700824186910, 1.0E-13, 0.0)); ASSERT(N.IsNear(One(2160.0), 0.0727481221774655, 1.0E-13, 0.0));
+  ASSERT(N.IsNear(Two(2100, 1200, 60000), 0.753318420998691, 1.0E-13, 0.0)); ASSERT(N.IsNear(Two(2100, 1200, 100000), 0.166144931643851, 1.0E-13, 0.0))
+END Approximate;
+
+PROCEDURE main(): INTEGER;
+BEGIN Failures; Steps; Symmetry; Decimals; FewAgainstMany; FarOut; NextToOne; Unheld; Approximate
+RETURN 0
+END main;
+END Main.

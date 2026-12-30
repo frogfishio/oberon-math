@@ -1,0 +1,28 @@
+MODULE Main;
+(* A filter of about 140000 taps: more than the limit was once, and a transform of 262144 places. *)
+IMPORT G := Numbers.Signal, Z := Numbers.Complex, Random;
+
+VAR g: Random.State; f: G.Filter;
+
+PROCEDURE Unit(): REAL;      (* from 0 to 1 *)
+VAR k: INTEGER;
+BEGIN ASSERT(Random.Below(g, 1000000007, k)) RETURN FLT(k) / 1000000007.0 END Unit;
+
+PROCEDURE Gain(x: REAL): REAL;
+VAR z: Z.Complex;
+BEGIN ASSERT(G.Response(f, x, z) = G.Ok) RETURN Z.Abs(z) END Gain;
+
+PROCEDURE main(): INTEGER;
+CONST Limit = 1.000001E-3;
+VAR d: G.Design; i: INTEGER;
+BEGIN
+  Random.Seed(g, 4711); d.rate := 1000.0; d.edge := 100.0; d.width := 0.028; d.attenuation := 60.0; ASSERT(G.FirLow(d, f) = G.Ok);
+  ASSERT(ABS(Gain(99.986) - 1.0) <= Limit); ASSERT(Gain(100.014) <= Limit); ASSERT(ABS(Gain(100.0) - 0.5) < 0.01);
+  FOR i := 1 TO 8 DO
+    ASSERT(ABS(Gain(99.986 * Unit()) - 1.0) <= Limit); ASSERT(ABS(Gain(99.986 - 0.05 * Unit()) - 1.0) <= Limit);
+    ASSERT(Gain(100.014 + 399.98 * Unit()) <= Limit); ASSERT(Gain(100.014 + 0.05 * Unit()) <= Limit)
+  END;
+  d.width := 0.0002; ASSERT(G.FirLow(d, f) = G.TooLarge); ASSERT(ABS(Gain(100.0) - 0.5) < 0.01)      (* refused at once, and f is as it was *)
+RETURN 0
+END main;
+END Main.

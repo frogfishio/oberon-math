@@ -1,0 +1,245 @@
+MODULE Main;
+(* Computes the values that a test program expects.
+
+     reference FILE          FILE again, with each expected value computed anew
+     reference FILE K N      the same for every N-th of its values only, for K from 0 to N - 1
+     reference check SEED    the second method alone, at another point
+     reference               checks its own arithmetic against @oberon/bignum, and its
+                             incomplete beta function against a second method
+
+   FILE is a test program with a table as in tests/rows/Rows.ob, such as tests/special/Main.ob,
+   or a source file with tables of constants between BEGIN and END. The new text goes to the
+   output, and a count of what changed to the error output. A pair of REALs stays when it is
+   right to 30 digits. To add a value, write its row without the expected one, with =1.5 for
+   the REAL 1.5, and run this. The error bound, the last word of a row, is a decision and
+   stays as it is. *)
+IMPORT L := Long, F := Functions, V := Evaluate, S := Samples, K := Constants, Check, Math, Bytes, Process, Text, SYSTEM, IO, C := IO.Console, Files := IO.Files;
+
+VAR
+  text: ARRAY 2000000 OF BYTE; size, copied: INTEGER;       (* what stands before copied is written *)
+  calls: ARRAY 512 OF V.Call;                               (* the call behind each function number *)
+  count, changed, unknown: INTEGER;
+  list, held: INTEGER;                                      (* the list that is being read, and how many it has *)
+  part, parts, seen: INTEGER;                               (* only the calls with seen MOD parts = part *)
+  out: ARRAY 8192 OF BYTE; used: INTEGER;
+
+(* ---- Output ---- *)
+
+PROCEDURE Flush;
+VAR part: Bytes.Range; n: INTEGER;
+BEGIN part.start := 0; part.count := used; IF used > 0 THEN ASSERT(C.WriteAllRange(1, out, part, n) = IO.Ok) END; used := 0 END Flush;
+
+PROCEDURE Put(b: INTEGER);
+BEGIN IF used = LEN(out) THEN Flush END; out[used] := b; INC(used) END Put;
+
+PROCEDURE Write(s: STRING);
+VAR i: INTEGER; b: BYTES;
+BEGIN b := Text.Encode(s); FOR i := 0 TO LEN(b) - 1 DO Put(b[i]) END END Write;
+
+PROCEDURE CopyTo(at: INTEGER);
+BEGIN WHILE copied < at DO Put(text[copied]); INC(copied) END END CopyTo;
+
+PROCEDURE Literal(x: REAL): STRING;
+VAR s, left, right: STRING;
+BEGIN
+  IF F.IsNaN(x) THEN s := "N.NaN" ELSIF x = L.Infinity() THEN s := "N.Infinity" ELSIF x = -L.Infinity() THEN s := "-N.Infinity"
+  ELSE
+    s := Text.FromReal(x); IF ~Text.Cut(Text.UpperASCII(s), "E", left, right) THEN left := s; right := "" END;
+    IF Text.Find(left, ".") < 0 THEN left := left + ".0" END; s := left; IF right # "" THEN IF ~Text.StartsWith(right, "-") THEN right := "+" + right END; s := left + ("E" + right) END
+  END
+RETURN s
+END Literal;
+
+PROCEDURE Whole(k: INTEGER): STRING;
+VAR s: STRING;
+BEGIN IF k = -9223372036854775807 - 1 THEN s := "ORD({63})" ELSE s := Text.FromInt(k) END RETURN s END Whole;
+
+(* ---- Input ---- *)
+
+PROCEDURE At(p: INTEGER; s: BYTES): BOOLEAN;
+VAR i: INTEGER;
+BEGIN i := 0; IF p + LEN(s) <= size THEN WHILE (i < LEN(s)) & (text[p + i] = s[i]) DO INC(i) END END RETURN i = LEN(s) END At;
+
+PROCEDURE Cut(from, to: INTEGER): STRING;
+VAR s: STRING; b: ARRAY 256 OF BYTE; part: Bytes.Range; i, at: INTEGER;
+BEGIN
+  FOR i := from TO to - 1 DO b[i - from] := text[i] END; part.start := 0; part.count := to - from; ASSERT(Text.DecodeField(b, part, s, at) = IO.Ok)
+RETURN s
+END Cut;
+
+PROCEDURE Find(p, b: INTEGER): INTEGER;
+BEGIN WHILE (p < size) & (text[p] # b) DO INC(p) END RETURN p END Find;
+
+(* The end of an argument: a comma or a bracket that closes. *)
+PROCEDURE Ends(p: INTEGER): INTEGER;
+VAR depth: INTEGER;
+BEGIN
+  depth := 0; WHILE (depth > 0) OR (text[p] # 44) & (text[p] # 41) DO IF text[p] = 40 THEN INC(depth) ELSIF text[p] = 41 THEN DEC(depth) END; INC(p) END
+RETURN p
+END Ends;
+
+PROCEDURE Real(s: STRING): REAL;
+VAR x: REAL; at: INTEGER;
+BEGIN
+  IF s = "N.NaN" THEN x := L.NaN() ELSIF s = "N.Infinity" THEN x := L.Infinity() ELSIF s = "-N.Infinity" THEN x := -L.Infinity() ELSE ASSERT(Text.ParseReal(s, x, at) = IO.Ok) END
+RETURN x
+END Real;
+
+PROCEDURE Integer(s: STRING): INTEGER;
+VAR k, at: INTEGER;
+BEGIN IF s = "ORD({63})" THEN k := -9223372036854775807 - 1 ELSE ASSERT(Text.ParseInt(s, k, at) = IO.Ok) END RETURN k END Integer;
+
+PROCEDURE IsDigit(b: INTEGER): BOOLEAN;
+BEGIN RETURN (b >= 48) & (b <= 57) END IsDigit;
+
+(* ---- Work ---- *)
+
+(* The pair is the number, to 30 digits or to the last place of a REAL. *)
+PROCEDURE Agrees(high, low: REAL; v: F.Value): BOOLEAN;
+VAR a, b: L.Number; old, e: INTEGER; same: BOOLEAN;
+BEGIN
+  IF v.plain THEN same := (high = v.real) & (low = 0.0)
+  ELSE
+    old := L.Exactly(); L.FromReal(high, a); L.FromReal(low, b); L.Add(a, b, a); L.Subtract(a, v.long, a); same := (high = v.real) & ((L.Sign(a) = 0) OR (L.Exponent(a) <= Math.Max(L.Exponent(v.long) - 100, -1074))); L.Keep(old)
+  END
+RETURN same
+END Agrees;
+
+PROCEDURE Replace(from, to: INTEGER; s: STRING);
+BEGIN CopyTo(from); Write(s); copied := to; INC(changed) END Replace;
+
+(* ---- Rows of tests/rows/Rows.ob ---- *)
+
+PROCEDURE Stop(p: INTEGER): INTEGER;      (* the end of a word *)
+BEGIN WHILE (p < size) & (text[p] > 32) DO INC(p) END RETURN p END Stop;
+
+PROCEDURE Hex(w: INTEGER): STRING;
+BEGIN RETURN Text.FromUIntBase(SYSTEM.VAL(UINT64, w), 16) END Hex;
+
+(* The next word of the row, which ends at p: bits, or =1.5 for a REAL. *)
+PROCEDURE Given(VAR p: INTEGER): INTEGER;
+VAR s, rest: STRING; w: UINT64; at, from, k: INTEGER;
+BEGIN
+  from := p + 1; p := Stop(from); s := Cut(from, p);
+  IF Text.RemovePrefix(s, "=", rest) THEN k := L.Bits(Real(rest)) ELSE ASSERT(Text.ParseUIntBase(s, 16, w, at) = IO.Ok); k := SYSTEM.VAL(INTEGER, w) END
+RETURN k
+END Given;
+
+(* A row starts at start: a list, or a function with three arguments and what is expected,
+   which may be missing. *)
+PROCEDURE Row(start, end: INTEGER);
+VAR p, q, f, i, value: INTEGER; word: ARRAY 3 OF INTEGER; kind, row, bound: STRING; high, low: REAL; v: F.Value; a, b: L.Number; missing: BOOLEAN;
+BEGIN
+  p := Stop(start); kind := Cut(start, p);
+  IF (kind = "first") OR (kind = "second") OR (kind = "more") THEN
+    IF kind # "more" THEN held := 0; list := 1; IF kind = "second" THEN list := 2 END END;
+    row := kind; WHILE p < end DO value := Given(p); S.Put(list, held, L.OfBits(value)); INC(held); row := row + (" " + Hex(value)) END;
+    IF row # Cut(start, end) THEN Replace(start, end, row) END
+  ELSIF (kind = "near") OR (kind = "same") OR (kind = "small") THEN
+    INC(seen);
+    IF seen MOD parts = part THEN
+      q := Stop(p + 1); f := Integer(Cut(p + 1, q)); p := q; row := " " + Text.FromInt(f); FOR i := 0 TO 2 DO word[i] := Given(p); row := row + (" " + Hex(word[i])) END;
+      missing := p >= end; high := 0.0; low := 0.0; bound := "0.51";
+      IF ~missing THEN high := L.OfBits(Given(p)); IF kind = "near" THEN low := L.OfBits(Given(p)); bound := Cut(p + 1, end) END END;
+      IF ~V.Value(calls[f], word[0], word[1], word[2], v) THEN INC(unknown)
+      ELSE
+        INC(count);
+        IF v.plain & ((kind # "near") OR F.IsNaN(v.real) OR (ABS(v.real) = L.Infinity())) & ((kind # "small") OR (v.real # 0.0)) THEN
+          kind := "same"; IF ~(F.IsNaN(high) & F.IsNaN(v.real)) THEN high := v.real END
+        ELSIF kind = "near" THEN
+          IF missing OR ~Agrees(high, low, v) THEN high := v.real; low := 0.0; IF ~v.plain THEN L.Split(v.long, high, low) END END
+        ELSIF kind = "same" THEN high := v.real
+        ELSIF ~v.plain THEN                    (* the limit is no less than the value *)
+          L.FromReal(high, a); L.Abs(v.long, b); IF L.Compare(b, a) > 0 THEN high := ABS(v.real) END
+        END;
+        row := kind + row + (" " + Hex(L.Bits(high))); IF kind = "near" THEN row := row + (" " + Hex(L.Bits(low)) + " " + bound) END;
+        IF row # Cut(start, end) THEN Replace(start, end, row) END
+      END
+    END
+  END
+END Row;
+
+(* A call such as Is(12, x, y, z, value) stands at p. *)
+PROCEDURE Expect(p: INTEGER);
+VAR f, i, q, from, to, value: INTEGER; word: ARRAY 3 OF INTEGER;
+BEGIN
+  p := Find(p, 40) + 1;
+  IF IsDigit(text[p]) THEN INC(seen) END;
+  IF IsDigit(text[p]) & (seen MOD parts = part) THEN
+    q := Ends(p); f := Integer(Cut(p, q)); FOR i := 0 TO 2 DO p := q + 2; q := Ends(p); word[i] := Integer(Cut(p, q)) END; from := q + 2; to := Ends(from);
+    IF V.Whole(calls[f], word[0], word[1], word[2], value) THEN INC(count); IF value # Integer(Cut(from, to)) THEN Replace(from, to, Whole(value)) END ELSE INC(unknown) END
+  END
+END Expect;
+
+(* The case of a function stands at p, as in 12: r := Word(S.Gamma(a)) *)
+PROCEDURE Case(p: INTEGER): BOOLEAN;
+VAR q, f: INTEGER; found: BOOLEAN;
+BEGIN
+  q := p; WHILE IsDigit(text[q]) DO INC(q) END; found := (q > p) & At(q, BYTES(": r := "::bytes));
+  IF found THEN f := Integer(Cut(p, q)); q := q + 7; IF At(q, BYTES("Rows.Word("::bytes)) THEN q := q + 10 ELSIF At(q, BYTES("Word("::bytes)) THEN q := q + 5 END; V.Read(Cut(q, Find(q, 10)), calls[f]) END
+RETURN found
+END Case;
+
+(* In a block of constants: NameHi* = high; NameLo* = low; or Set(high, low, name[i]); or name[i] := whole; *)
+PROCEDURE Entry(p, end: INTEGER);
+VAR q, i, from, to: INTEGER; name: STRING; high, low: REAL; v: F.Value; a: L.Number; known: BOOLEAN;
+BEGIN
+  IF At(p, BYTES("W.Set("::bytes)) OR At(p, BYTES("Set("::bytes)) THEN
+    from := Find(p, 40) + 1; q := Ends(from); high := Real(Cut(from, q)); to := Ends(q + 2); low := Real(Cut(q + 2, to)); p := to + 2; q := Find(p, 91); name := Cut(p, q); i := Integer(Cut(q + 1, Find(q, 93)));
+    known := K.Value(name, i, v.long)
+  ELSIF Find(p, 91) < end THEN
+    q := Find(p, 91); name := Cut(p, q); i := Integer(Cut(q + 1, Find(q, 93))); from := Find(q, 61) + 2; to := Find(from, 59); known := K.Value(name, i, a);
+    INC(count); IF known & (L.Floor(a) # Integer(Cut(from, to))) THEN Replace(from, to, Text.FromInt(L.Floor(a))) END; known := FALSE
+  ELSE
+    q := Find(p, 72); name := Cut(p, q); from := Find(q, 61) + 2; q := Find(from, 59); high := Real(Cut(from, q)); known := K.Value(name, 0, v.long);
+    p := Find(q, 61) + 2; to := Find(p, 59); low := Real(Cut(p, to));
+    IF known & (Find(to, 61) < end) THEN      (* three parts *)
+      INC(count); L.FromReal(high, a); L.Subtract(v.long, a, v.long); L.FromReal(low, a); IF L.ToReal(v.long) # low THEN Replace(p, to, Literal(L.ToReal(v.long))) END; L.Subtract(v.long, a, v.long);
+      from := Find(to, 61) + 2; to := Find(from, 59); IF L.ToReal(v.long) # Real(Cut(from, to)) THEN Replace(from, to, Literal(L.ToReal(v.long))) END; known := FALSE
+    ELSIF known THEN      (* the two REALs are apart: compare, and replace each *)
+      INC(count); F.Give(v.long, v);
+      IF ~Agrees(high, low, v) THEN L.Split(v.long, high, low); Replace(from, q, Literal(high)); Replace(p, to, Literal(low)) END; known := FALSE
+    END
+  END;
+  IF known THEN INC(count); F.Give(v.long, v); IF ~Agrees(high, low, v) THEN L.Split(v.long, high, low); Replace(from, to, Literal(high) + (", " + Literal(low))) END END
+END Entry;
+
+PROCEDURE Scan;
+VAR p, q: INTEGER; after, block: BOOLEAN;
+BEGIN
+  p := 0; after := TRUE; block := FALSE;                  (* after: a word may start here *)
+  WHILE p < size DO
+    IF after THEN
+      IF At(p, BYTES("(* BEGIN "::bytes)) THEN block := TRUE; p := Find(p, 10) ELSIF At(p, BYTES("(* END "::bytes)) THEN block := FALSE
+      ELSIF block & (text[p] > 32) THEN q := Find(p, 10); Entry(p, q); p := q
+      ELSIF At(p, BYTES("PROCEDURE "::bytes)) THEN p := Find(p, 10)
+      ELSIF Case(p) THEN p := Find(p, 10)
+      ELSIF (p > 0) & (text[p - 1] = 10) & (At(p, BYTES("near "::bytes)) OR At(p, BYTES("same "::bytes)) OR At(p, BYTES("small "::bytes)) OR At(p, BYTES("first "::bytes)) OR At(p, BYTES("second "::bytes)) OR At(p, BYTES("more "::bytes))) THEN
+        q := Find(p, 10); Row(p, q); p := q
+      ELSIF At(p, BYTES("Is("::bytes)) THEN Expect(p)
+      END
+    END;
+    after := (text[p] <= 32) OR (text[p] = 59); INC(p)
+  END;
+  CopyTo(size)
+END Scan;
+
+PROCEDURE main(): INTEGER;
+VAR path, seed: STRING; data: BYTES; report: Files.Report; i: INTEGER;
+BEGIN
+  parts := 1;
+  IF Process.ArgumentCount() = 0 THEN Check.Arithmetic(200); Check.Beta(1, 1); path := "200 rounds agree with @oberon/bignum, and a point of the beta function with finite sums"
+  ELSE
+    ASSERT(Process.Argument(0, path) = Process.Ok);
+    IF (path = "check") & (Process.Argument(1, seed) = Process.Ok) THEN Check.Beta(1, Integer(seed)); path := "1 point of the beta function agrees with finite sums, seed " + seed
+    ELSE
+      IF (Process.Argument(1, seed) = Process.Ok) THEN part := Integer(seed); ASSERT(Process.Argument(2, seed) = Process.Ok); parts := Integer(seed) END;
+      ASSERT(Files.ReadAll(path, LEN(text), data, report) = IO.Ok); size := LEN(data); FOR i := 0 TO size - 1 DO text[i] := data[i] END;
+      Scan; Flush;
+      path := path + (": " + Text.FromInt(count) + " values, ") + (Text.FromInt(changed) + " changed, " + Text.FromInt(unknown) + " unknown")
+    END
+  END;
+  ASSERT(C.ErrorLine(path) = IO.Ok)
+RETURN 0
+END main;
+END Main.

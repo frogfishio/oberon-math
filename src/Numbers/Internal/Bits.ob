@@ -1,0 +1,137 @@
+MODULE Numbers.Internal.Bits;
+(* Private to this package; it may change in any version. What a set of Numbers.BitSet is made of, and the calls that touch
+   the parts. The type is here so that Numbers.BitSet, which calls it by its own name, shows none of this to its users. *)
+IMPORT Numbers.Internal.Layers, Numbers.Internal.Words;
+
+CONST
+  Inner* = 8; Limit* = 64 * Inner;    (* members below Limit are in low. LIMITS.md#whole-numbers-in-64-bits *)
+  Near = 512;                       (* LIMITS.md#words-of-a-near-set *)
+  Join* = 0; Meet* = 1; Less* = 2; Either* = 3;                (* what Combine does *)
+
+TYPE
+  Set* = RECORD low: ARRAY Inner OF SET; high: BYTES; far: BOOLEAN; rest: Layers.Layers END;
+
+  (* A set made from its words in order. *)
+  Filler* = RECORD s: Set; words: Words.Builder; rest: Layers.Filler; next, put: INTEGER END;      (* put: the words up to there are in low and words *)
+
+  (* The words of a set from Inner on that are not {}, in order. *)
+  Walk* = RECORD at: INTEGER; cursor: Layers.Cursor; more*: BOOLEAN; number*: INTEGER; word*: SET END;
+
+PROCEDURE Extent*(s: Set): INTEGER;
+RETURN Inner + Words.Count(s.high)
+END Extent;
+
+PROCEDURE Word*(s: Set; w: INTEGER): SET;
+VAR word: SET;
+BEGIN IF w < Inner THEN word := s.low[w] ELSIF s.far THEN word := Layers.Get(s.rest, w) ELSE word := BITS(Words.Get(s.high, w - Inner)) END
+RETURN word
+END Word;
+
+(* Any words may come, as long as their numbers grow. *)
+PROCEDURE Put*(VAR f: Filler; w: INTEGER; word: SET);
+VAR high: BYTES; i: INTEGER;
+BEGIN
+  IF w < Inner THEN f.s.low[w] := word
+  ELSIF word # {} THEN
+    IF ~f.s.far & (w >= Near) THEN
+      high := Words.Finish(f.words); f.s.far := TRUE;
+      FOR i := 0 TO f.put - 1 DO IF Words.Get(high, i) # 0 THEN Layers.Fill(f.rest, Inner + i, BITS(Words.Get(high, i))) END END
+    END;
+    IF f.s.far THEN Layers.Fill(f.rest, w, word)
+    ELSE WHILE Inner + f.put < w DO Words.Put(f.words, 0); INC(f.put) END; Words.Put(f.words, ORD(word)); INC(f.put)
+    END
+  END
+END Put;
+
+(* The set of the words given to Fill. *)
+PROCEDURE Finish*(VAR filler: Filler; VAR s: Set);
+BEGIN
+  IF filler.s.far THEN Layers.Finish(filler.rest, filler.s.rest) ELSE filler.s.high := Words.Finish(filler.words) END;
+  s := filler.s
+END Finish;
+
+(* The next word that is not {}. *)
+PROCEDURE Fill*(VAR filler: Filler; word: SET);
+BEGIN Put(filler, filler.next, word); INC(filler.next)
+END Fill;
+
+PROCEDURE Step*(s: Set; VAR p: Walk);
+BEGIN
+  IF s.far THEN p.more := Layers.Next(s.rest, p.cursor, p.number, p.word)
+  ELSE
+    p.word := {}; WHILE (p.word = {}) & (p.at < Words.Count(s.high)) DO p.word := BITS(Words.Get(s.high, p.at)); INC(p.at) END;
+    p.number := Inner + p.at - 1; p.more := p.word # {}
+  END
+END Step;
+
+(* Go to the first word from w on, at least Inner. *)
+PROCEDURE Start*(s: Set; w: INTEGER; VAR p: Walk);
+BEGIN IF s.far THEN Layers.Start(s.rest, w, p.cursor) ELSE p.at := w - Inner END; Step(s, p)
+END Start;
+
+(* The next word that one of the two has. FALSE if there is none. *)
+PROCEDURE Both*(a, b: Set; VAR p, q: Walk; VAR w: INTEGER; VAR x, y: SET): BOOLEAN;
+VAR more: BOOLEAN;
+BEGIN
+  more := p.more OR q.more; x := {}; y := {};
+  IF more THEN
+    IF ~q.more OR p.more & (p.number < q.number) THEN w := p.number ELSE w := q.number END;
+    IF p.more & (p.number = w) THEN x := p.word; Step(a, p) END;
+    IF q.more & (q.number = w) THEN y := q.word; Step(b, q) END
+  END
+RETURN more
+END Both;
+
+(* The set becomes far, with the members of word w as well. *)
+PROCEDURE Leave(VAR s: Set; w: INTEGER; word: SET);
+VAR f: Filler; p: Walk;
+BEGIN f.s.low := s.low; Start(s, Inner, p); WHILE p.more DO Put(f, p.number, p.word); Step(s, p) END; Put(f, w, word); Finish(f, s)
+END Leave;
+
+(* Every set changes here. In a set that is not far this copies all its words above Limit, 4 KB at most. *)
+PROCEDURE Change*(VAR s: Set; w: INTEGER; add, take: SET);
+BEGIN
+  IF w < Inner THEN s.low[w] := s.low[w] - take + add
+  ELSIF s.far THEN Layers.Change(s.rest, w, add, take)
+  ELSIF w < Near THEN Words.Replace(s.high, w - Inner, ORD(Word(s, w) - take + add))
+  ELSIF add # {} THEN Leave(s, w, add)
+  END
+END Change;
+
+PROCEDURE Larger*(a, b: INTEGER): INTEGER;
+BEGIN IF a < b THEN a := b END
+RETURN a
+END Larger;
+
+PROCEDURE Of(x, y: SET; how: INTEGER): SET;
+BEGIN IF how = Join THEN x := x + y ELSIF how = Meet THEN x := x * y ELSIF how = Less THEN x := x - y ELSE x := x / y END
+RETURN x
+END Of;
+
+PROCEDURE CombineFar(a, b: Set; how: INTEGER; VAR result: Set);
+VAR w: INTEGER; f: Filler; p, q: Walk; x, y: SET;
+BEGIN
+  FOR w := 0 TO Inner - 1 DO f.s.low[w] := Of(a.low[w], b.low[w], how) END;
+  Start(a, Inner, p); Start(b, Inner, q); WHILE Both(a, b, p, q, w, x, y) DO Put(f, w, Of(x, y, how)) END;
+  Finish(f, result)
+END CombineFar;
+
+PROCEDURE Combine*(a, b: Set; how: INTEGER; VAR result: Set);
+VAR w, top: INTEGER; words: Words.Builder; high: BYTES;
+BEGIN
+  IF a.far OR b.far THEN CombineFar(a, b, how, result)
+  ELSE
+    top := Larger(Extent(a), Extent(b));
+    IF top > Inner THEN FOR w := Inner TO top - 1 DO Words.Put(words, ORD(Of(Word(a, w), Word(b, w), how))) END; high := Words.Finish(words) END;
+    FOR w := 0 TO Inner - 1 DO result.low[w] := Of(a.low[w], b.low[w], how) END;
+    IF result.far THEN result.far := FALSE; Layers.Clear(result.rest) END; result.high := high
+  END
+END Combine;
+
+(* The number of the last word that can have members. *)
+PROCEDURE Top*(s: Set): INTEGER;
+VAR w: INTEGER;
+BEGIN w := -1; IF s.far THEN w := Layers.Last(s.rest) ELSE w := Extent(s) - 1 END; IF w < 0 THEN w := Inner - 1 END
+RETURN w
+END Top;
+END Numbers.Internal.Bits.

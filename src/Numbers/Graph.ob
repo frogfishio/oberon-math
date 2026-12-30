@@ -1,0 +1,445 @@
+(** Graphs on the vertices 0, 1, ..., order - 1, undirected or directed, without
+    parallel edges. A graph is a plain value: assignment copies, and there is
+    nothing to close. Results come last and may also be an operand.
+    The memory grows with the edges, so a graph can have millions of vertices.
+    As with + on STRING, running out of memory stops the program.
+    A vertex that the graph does not have is a programming error and traps.
+
+    Where `oberon doc` shows Graph = Edges.Graph, Edges is a private module
+    of this package. Use the name on the left. *)
+MODULE Numbers.Graph;
+IMPORT Edges := Numbers.Internal.Edges, Bits := Numbers.Internal.Bits, Numbers.Internal.Words, Numbers.Internal.Arrays, Numbers.BitSet, Numbers.List;
+
+CONST
+  (** The largest number of vertices: 2147483647. *)
+  MaxOrder* = Edges.MaxOrder;
+
+TYPE
+  (** Vertices from 0 to order - 1 and the edges between them. A plain value: a new graph has no vertices, assignment copies, and
+      there is nothing to close. *)
+  Graph* = Edges.Graph;
+
+  (* What the procedures that need the whole graph take and give. *)
+  Task = RECORD (Arrays.Task)
+    g, new: Graph; list: List.List; relabel, holds: BOOLEAN; count: INTEGER;
+    row, touched, used: INTEGER             (* a row that is being made: where it is, a list of its words that are not {}, how many *)
+  END;
+
+(* ---- Making ---- *)
+
+(** A graph with vertices from 0 to order - 1 and no edges, for edges without a direction. *)
+PROCEDURE Create*(order: INTEGER; VAR g: Graph);
+BEGIN Edges.Create(order, g)
+END Create;
+
+(** A graph with vertices from 0 to order - 1 and no edges, for edges with a direction. It may have loops: edges from a vertex to
+    itself. *)
+PROCEDURE CreateDirected*(order: INTEGER; VAR g: Graph);
+VAR f: Edges.Filler;
+BEGIN Edges.StartFill(order, TRUE, f); Edges.Finish(f, g)
+END CreateDirected;
+
+(** The number of vertices. *)
+PROCEDURE Order*(g: Graph): INTEGER;
+RETURN Edges.Order(g)
+END Order;
+
+(** The edges have a direction. This was chosen when the graph was made. *)
+PROCEDURE IsDirected*(g: Graph): BOOLEAN;
+RETURN Edges.IsDirected(g)
+END IsDirected;
+
+(* ---- The whole graph ---- *)
+
+(* The words of row u are now those from number[start + u] to number[start + u + 1] - 1. *)
+PROCEDURE FindRows(order, width, start, count: INTEGER; VAR number: ARRAY OF INTEGER);
+VAR u, i: INTEGER;
+BEGIN i := 0; FOR u := 0 TO order DO WHILE (i < count) & (number[i] < u * width) DO INC(i) END; number[start + u] := i END
+END FindRows;
+
+(* Call body with places for the whole graph and more. *)
+PROCEDURE Use(VAR task: Task; words, numbers: INTEGER; body: Arrays.Body);
+BEGIN ASSERT(Arrays.Give(Edges.Space(task.g) + words, Edges.Space(task.g) + numbers, Edges.Raw(task.g), body, task))
+END Use;
+
+(* ---- Edges ---- *)
+
+PROCEDURE Check(g: Graph; v: INTEGER);
+BEGIN ASSERT((v >= 0) & (v < Edges.Order(g)))           (* a vertex of this graph *)
+END Check;
+
+(** There is an edge from "from" to "to". In a graph that is not directed the order of the two does not matter. *)
+PROCEDURE HasEdge*(g: Graph; from, to: INTEGER): BOOLEAN;
+BEGIN Check(g, from); Check(g, to)
+RETURN to MOD 64 IN Edges.Word(g, from, to DIV 64)
+END HasEdge;
+
+(** Join the two vertices, or in a directed graph add an edge from "from" to "to". One that is already there stays. A graph that is
+    not directed has no loops, so there the same vertex twice stops the program. *)
+PROCEDURE AddEdge*(VAR g: Graph; from, to: INTEGER);
+BEGIN
+  Check(g, from); Check(g, to); ASSERT(Edges.IsDirected(g) OR (from # to));
+  Edges.Change(g, from, to, TRUE); IF ~Edges.IsDirected(g) THEN Edges.Change(g, to, from, TRUE) END
+END AddEdge;
+
+(** Take the edge away. One that is not there changes nothing. *)
+PROCEDURE RemoveEdge*(VAR g: Graph; from, to: INTEGER);
+BEGIN
+  Check(g, from); Check(g, to);
+  Edges.Change(g, from, to, FALSE); IF ~Edges.IsDirected(g) THEN Edges.Change(g, to, from, FALSE) END
+END RemoveEdge;
+
+(* ---- Asking ---- *)
+
+(** The vertices v with an edge from "vertex" to v. *)
+PROCEDURE Neighbours*(g: Graph; vertex: INTEGER; VAR result: BitSet.Set);
+VAR walk: Edges.Walk; w, next: INTEGER; word: SET; f: Bits.Filler;
+BEGIN
+  Check(g, vertex); Edges.StartRow(g, vertex, 0, walk); next := 0;
+  WHILE Edges.NextWord(g, walk, w, word) DO WHILE next < w DO Bits.Fill(f, {}); INC(next) END; Bits.Fill(f, word); INC(next) END;
+  Bits.Finish(f, result)
+END Neighbours;
+
+(** The vertices v with an edge from v to "vertex". *)
+PROCEDURE Predecessors*(g: Graph; vertex: INTEGER; VAR result: BitSet.Set);
+VAR v: INTEGER; word: SET; f: Bits.Filler;
+BEGIN
+  Check(g, vertex); word := {};
+  IF ~Edges.IsDirected(g) THEN Neighbours(g, vertex, result)
+  ELSE
+    FOR v := 0 TO Edges.Order(g) - 1 DO
+      IF vertex MOD 64 IN Edges.Word(g, v, vertex DIV 64) THEN INCL(word, v MOD 64) END;
+      IF (v MOD 64 = 63) OR (v = Edges.Order(g) - 1) THEN Bits.Fill(f, word); word := {} END
+    END;
+    Bits.Finish(f, result)
+  END
+END Predecessors;
+
+(** The number of neighbours. In a directed graph these are the ends of the edges that start at the vertex. *)
+PROCEDURE Degree*(g: Graph; vertex: INTEGER): INTEGER;
+VAR w, degree: INTEGER; word: SET; walk: Edges.Walk;
+BEGIN Check(g, vertex); degree := 0; Edges.StartRow(g, vertex, 0, walk); WHILE Edges.NextWord(g, walk, w, word) DO INC(degree, Words.Members(word)) END
+RETURN degree
+END Degree;
+
+PROCEDURE SizeOf(VAR word: ARRAY OF SET; VAR number: ARRAY OF INTEGER; VAR raw: ARRAY OF BYTE; VAR task: Arrays.Task);
+VAR i, count, size: INTEGER;
+BEGIN size := 0; count := Edges.Unpack(task(Task).g, word, number, raw); FOR i := 0 TO count - 1 DO INC(size, Words.Members(word[i])) END; task(Task).count := size
+END SizeOf;
+
+(** The number of edges. *)
+PROCEDURE EdgeCount*(g: Graph): INTEGER;
+VAR task: Task;
+BEGIN task.g := g; Use(task, 0, 0, SizeOf); IF ~Edges.IsDirected(g) THEN task.count := task.count DIV 2 END
+RETURN task.count
+END EdgeCount;
+
+(** The same vertices with the same edges, by their numbers. For graphs that are the same but for the names see
+    Symmetry.Isomorphic. *)
+PROCEDURE Equal*(a, b: Graph): BOOLEAN;
+RETURN Edges.Equal(a, b)
+END Equal;
+
+(** Every two different members of s are joined, in a directed graph both ways. *)
+PROCEDURE IsClique*(g: Graph; s: BitSet.Set): BOOLEAN;
+VAR v: INTEGER; joined: BitSet.Set; holds: BOOLEAN;
+BEGIN
+  ASSERT(BitSet.Last(s) < Edges.Order(g)); holds := TRUE; v := BitSet.Next(s, BitSet.None);
+  WHILE holds & (v # BitSet.None) DO Neighbours(g, v, joined); BitSet.Include(joined, v); holds := BitSet.IsSubset(s, joined); v := BitSet.Next(s, v) END
+RETURN holds
+END IsClique;
+
+(** No two different members of s are joined. *)
+PROCEDURE IsIndependent*(g: Graph; s: BitSet.Set): BOOLEAN;
+VAR v: INTEGER; joined: BitSet.Set; holds: BOOLEAN;
+BEGIN
+  ASSERT(BitSet.Last(s) < Edges.Order(g)); holds := TRUE; v := BitSet.Next(s, BitSet.None);
+  WHILE holds & (v # BitSet.None) DO Neighbours(g, v, joined); BitSet.Exclude(joined, v); holds := BitSet.IsDisjoint(s, joined); v := BitSet.Next(s, v) END
+RETURN holds
+END IsIndependent;
+
+(* ---- Graphs from graphs ---- *)
+
+PROCEDURE ComplementOf(VAR word: ARRAY OF SET; VAR number: ARRAY OF INTEGER; VAR raw: ARRAY OF BYTE; VAR task: Arrays.Task);
+VAR f: Edges.Filler; u, w, i, count, order, width: INTEGER; row: SET;
+BEGIN
+  count := Edges.Unpack(task(Task).g, word, number, raw); order := Edges.Order(task(Task).g); width := Edges.Width(task(Task).g); i := 0; Edges.StartFill(order, Edges.IsDirected(task(Task).g), f);
+  FOR u := 0 TO order - 1 DO
+    FOR w := 0 TO width - 1 DO
+      row := {0..63}; IF w = width - 1 THEN row := {0..(order - 1) MOD 64} END;
+      IF w = u DIV 64 THEN EXCL(row, u MOD 64) END;
+      IF (i < count) & (number[i] = u * width + w) THEN row := row / word[i]; INC(i) END; Edges.Fill(f, u, w, row)
+    END
+  END;
+  Edges.Finish(f, task(Task).new)
+END ComplementOf;
+
+(** Two different vertices are joined where they were not. Loops stay as they
+    are. The result takes order * order / 8 bytes. *)
+PROCEDURE Complement*(g: Graph; VAR result: Graph);
+VAR task: Task;
+BEGIN task.g := g; Use(task, 0, 0, ComplementOf); result := task.new
+END Complement;
+
+(* Join the vertex of the row that is being made to v. *)
+PROCEDURE Mark(VAR word: ARRAY OF SET; VAR number: ARRAY OF INTEGER; VAR task: Task; v: INTEGER);
+VAR w: INTEGER;
+BEGIN
+  w := v DIV 64; IF word[task.row + w] = {} THEN number[task.touched + task.used] := w; INC(task.used) END;
+  INCL(word[task.row + w], v MOD 64)
+END Mark;
+
+(* The row is complete and belongs to u. The next one is empty. *)
+PROCEDURE Emit(VAR word: ARRAY OF SET; VAR number: ARRAY OF INTEGER; VAR task: Task; VAR f: Edges.Filler; u: INTEGER);
+VAR i, k, w, gap: INTEGER;
+
+  PROCEDURE Out(w: INTEGER);
+  BEGIN IF word[task.row + w] # {} THEN Edges.Fill(f, u, w, word[task.row + w]); word[task.row + w] := {} END
+  END Out;
+
+BEGIN
+  IF 8 * task.used > Edges.Row(f) THEN FOR w := 0 TO Edges.Row(f) - 1 DO Out(w) END
+  ELSE                                                      (* sort the list of the words *)
+    gap := task.used DIV 2;
+    WHILE gap > 0 DO
+      FOR i := task.touched + gap TO task.touched + task.used - 1 DO
+        w := number[i]; k := i;
+        WHILE k >= task.touched + gap DO IF number[k - gap] > w THEN number[k] := number[k - gap]; DEC(k, gap); number[k] := w ELSE k := -1 END END
+      END;
+      gap := gap DIV 2
+    END;
+    FOR i := task.touched TO task.touched + task.used - 1 DO Out(number[i]) END
+  END;
+  task.used := 0
+END Emit;
+
+(* Vertex u becomes image[u], or none if that is -1. The list has the vertices
+   to take, or with relabel, the images. *)
+PROCEDURE Rename(VAR word: ARRAY OF SET; VAR number: ARRAY OF INTEGER; VAR raw: ARRAY OF BYTE; VAR task: Arrays.Task);
+
+  PROCEDURE Do(VAR task: Task);
+  VAR f: Edges.Filler; start, image, from, u, v, i, order, end: INTEGER; rest: SET;
+  BEGIN
+    order := Edges.Order(task.g); start := Edges.Space(task.g); image := start + order + 1; from := image + order; task.touched := from + order; task.row := Edges.Space(task.g);
+    FindRows(order, Edges.Width(task.g), start, Edges.Unpack(task.g, word, number, raw), number);
+    FOR u := 0 TO order - 1 DO number[image + u] := -1; number[from + u] := -1 END;
+    FOR i := 0 TO List.Count(task.list) - 1 DO
+      IF task.relabel THEN u := i; v := List.Get(task.list, i); Check(task.g, v); ASSERT(number[from + v] < 0) ELSE u := List.Get(task.list, i); v := i END;
+      number[image + u] := v; number[from + v] := u
+    END;
+    Edges.StartFill(List.Count(task.list), Edges.IsDirected(task.g), f);
+    FOR v := 0 TO List.Count(task.list) - 1 DO
+      end := number[start + number[from + v] + 1];
+      FOR i := number[start + number[from + v]] TO end - 1 DO
+        rest := word[i];
+        WHILE rest # {} DO
+          u := 64 * (number[i] MOD Edges.Width(task.g)) + Words.Lowest(rest); EXCL(rest, u MOD 64);
+          IF number[image + u] >= 0 THEN Mark(word, number, task, number[image + u]) END
+        END
+      END;
+      Emit(word, number, task, f, v)
+    END;
+    Edges.Finish(f, task.new)
+  END Do;
+
+BEGIN Do(task(Task))
+END Rename;
+
+PROCEDURE UseRename(VAR task: Task; VAR result: Graph);
+BEGIN Use(task, Edges.Width(task.g), 3 * Edges.Order(task.g) + 1 + Edges.Width(task.g), Rename); result := task.new
+END UseRename;
+
+(** The graph on the members of s only. Its vertex 0 is the least member of s,
+    and so on in order. *)
+PROCEDURE Induced*(g: Graph; s: BitSet.Set; VAR result: Graph);
+VAR task: Task; v: INTEGER;
+BEGIN
+  ASSERT(BitSet.Last(s) < Edges.Order(g)); task.g := g; v := BitSet.Next(s, BitSet.None);
+  WHILE v # BitSet.None DO List.Add(task.list, v); v := BitSet.Next(s, v) END;
+  UseRename(task, result)
+END Induced;
+
+(** Vertex v becomes vertex Get(places, v). The list must hold every vertex once. *)
+PROCEDURE Relabel*(g: Graph; places: List.List; VAR result: Graph);
+VAR task: Task;
+BEGIN ASSERT(List.Count(places) = Edges.Order(g)); task.g := g; task.list := places; task.relabel := TRUE; UseRename(task, result)
+END Relabel;
+
+(* ---- Common graphs ---- *)
+
+(** Every two vertices are joined. This takes order * order / 8 bytes. *)
+PROCEDURE Complete*(order: INTEGER; VAR g: Graph);
+BEGIN Create(order, g); Complement(g, g)
+END Complete;
+
+PROCEDURE CirculantOf(VAR word: ARRAY OF SET; VAR number: ARRAY OF INTEGER; VAR raw: ARRAY OF BYTE; VAR task: Arrays.Task);
+
+  PROCEDURE Do(VAR task: Task);
+  VAR f: Edges.Filler; v, u, i, count: INTEGER;
+  BEGIN
+    count := List.Count(task.list); FOR i := 0 TO count - 1 DO number[i] := List.Get(task.list, i) END; task.touched := count; task.row := 0;
+    Edges.StartFill(Edges.Order(task.g), FALSE, f);
+    FOR v := 0 TO Edges.Order(task.g) - 1 DO
+      FOR i := 0 TO count - 1 DO u := v + number[i]; IF u >= Edges.Order(task.g) THEN DEC(u, Edges.Order(task.g)) END; Mark(word, number, task, u) END;
+      Emit(word, number, task, f, v)
+    END;
+    Edges.Finish(f, task.new)
+  END Do;
+
+BEGIN Do(task(Task))
+END CirculantOf;
+
+(** Vertices are joined when their distance around a circle of all of them is
+    in distances. The cycle has the one distance 1. *)
+PROCEDURE Circulant*(order: INTEGER; distances: BitSet.Set; VAR g: Graph);
+VAR task: Task; both: BitSet.Set; d: INTEGER;
+BEGIN
+  Create(order, task.g); d := BitSet.Next(distances, 0);
+  WHILE (d # BitSet.None) & (d < order) DO BitSet.Include(both, d); BitSet.Include(both, order - d); d := BitSet.Next(distances, d) END;
+  d := BitSet.Next(both, BitSet.None); WHILE d # BitSet.None DO List.Add(task.list, d); d := BitSet.Next(both, d) END;
+  ASSERT(Arrays.Give(Edges.Width(task.g), List.Count(task.list) + Edges.Width(task.g), 0, CirculantOf, task)); g := task.new
+END Circulant;
+
+PROCEDURE IsPrime(n: INTEGER): BOOLEAN;
+VAR d: INTEGER;
+BEGIN d := 2; WHILE (d * d <= n) & (n MOD d # 0) DO INC(d) END  (* LIMITS.md#facts-of-mathematics *)
+RETURN (n > 1) & (d * d > n)
+END IsPrime;
+
+(** The Paley graph: two vertices are joined when their difference is a square
+    modulo order. Order must be a prime that leaves 1 when divided by 4. *)
+PROCEDURE Paley*(order: INTEGER; VAR g: Graph);
+VAR squares: BitSet.Set; i: INTEGER;
+BEGIN
+  ASSERT((order <= MaxOrder) & (order MOD 4 = 1) & IsPrime(order));
+  FOR i := 1 TO order DIV 2 DO BitSet.Include(squares, i * i MOD order) END;  (* LIMITS.md#facts-of-mathematics *)
+  Circulant(order, squares, g)
+END Paley;
+
+(* ---- Components and colours ---- *)
+
+PROCEDURE FindParts(VAR word: ARRAY OF SET; VAR number: ARRAY OF INTEGER; VAR raw: ARRAY OF BYTE; VAR task: Arrays.Task);
+VAR order, width, up, part, i, u, v, w, count, words, left: INTEGER; rest: SET; parts: List.List;
+
+  PROCEDURE Root(v: INTEGER): INTEGER;
+  BEGIN WHILE number[up + v] # v DO number[up + v] := number[up + number[up + v]]; v := number[up + v] END
+  RETURN v
+  END Root;
+
+BEGIN
+  order := Edges.Order(task(Task).g); width := Edges.Width(task(Task).g); up := Edges.Space(task(Task).g); part := up + order; count := 0;
+  FOR v := 0 TO order - 1 DO number[up + v] := v; number[part + v] := -1 END;
+  words := Edges.Unpack(task(Task).g, word, number, raw); left := order; i := 0;
+  WHILE (i < words) & (left > 1) DO                         (* with one part left, no edge changes anything *)
+    rest := word[i]; u := number[i] DIV width; w := number[i] MOD width;
+    u := Root(u);
+    WHILE rest # {} DO
+      v := 64 * w + Words.Lowest(rest); EXCL(rest, v MOD 64);
+      IF number[up + v] # u THEN
+        v := Root(v); IF v # u THEN DEC(left) END;
+        IF v < u THEN number[up + u] := v; u := v ELSE number[up + v] := u END
+      END
+    END;
+    INC(i)
+  END;
+  FOR v := 0 TO order - 1 DO u := Root(v); IF number[part + u] < 0 THEN number[part + u] := count; INC(count) END; List.Add(parts, number[part + u]) END;
+  task(Task).list := parts; task(Task).count := count
+END FindParts;
+
+(** The number of connected parts. Entry v of parts is the part of vertex v,
+    counted from 0 in the order of their least vertices. The direction of an
+    edge does not matter. *)
+PROCEDURE Components*(g: Graph; VAR parts: List.List): INTEGER;
+VAR task: Task;
+BEGIN task.g := g; Use(task, 0, 2 * Edges.Order(g), FindParts); parts := task.list
+RETURN task.count
+END Components;
+
+PROCEDURE CheckColours(VAR word: ARRAY OF SET; VAR number: ARRAY OF INTEGER; VAR raw: ARRAY OF BYTE; VAR task: Arrays.Task);
+VAR width, colour, i, u, v, words: INTEGER; rest: SET; holds: BOOLEAN;
+BEGIN
+  width := Edges.Width(task(Task).g); colour := Edges.Space(task(Task).g); holds := TRUE;
+  words := Edges.Order(task(Task).g); FOR v := 0 TO words - 1 DO number[colour + v] := List.Get(task(Task).list, v) END;
+  words := Edges.Unpack(task(Task).g, word, number, raw);
+  FOR i := 0 TO words - 1 DO
+    rest := word[i]; u := number[i] DIV width;
+    WHILE rest # {} DO v := 64 * (number[i] MOD width) + Words.Lowest(rest); EXCL(rest, v MOD 64); IF number[colour + u] = number[colour + v] THEN holds := FALSE END END
+  END;
+  task(Task).holds := holds
+END CheckColours;
+
+(** Entry v of colours is the colour of vertex v, and joined vertices differ. *)
+PROCEDURE IsColouring*(g: Graph; colours: List.List): BOOLEAN;
+VAR task: Task;
+BEGIN IF List.Count(colours) = Edges.Order(g) THEN task.g := g; task.list := colours; Use(task, 0, Edges.Order(g), CheckColours) END
+RETURN task.holds
+END IsColouring;
+
+PROCEDURE FindColours(VAR word: ARRAY OF SET; VAR number: ARRAY OF INTEGER; VAR raw: ARRAY OF BYTE; VAR task: Arrays.Task);
+VAR order, width, start, colour, seen, degree, heap, place, sets, open, left, step, best, c, i, u, v, w, count, end: INTEGER; rest: SET; colours: List.List;
+
+  (* u comes before v: it sees more colours, or as many and has more neighbours. *)
+  PROCEDURE Before(u, v: INTEGER): BOOLEAN;
+  VAR by: INTEGER;
+  BEGIN by := number[seen + u] - number[seen + v]; IF by = 0 THEN by := number[degree + u] - number[degree + v] END
+  RETURN (by > 0) OR (by = 0) & (u < v)
+  END Before;
+
+  PROCEDURE Put(at, v: INTEGER);
+  BEGIN number[heap + at] := v; number[place + v] := at
+  END Put;
+
+  PROCEDURE Rise(v: INTEGER);
+  VAR at: INTEGER;
+  BEGIN
+    at := number[place + v]; WHILE at > 0 DO IF Before(v, number[heap + (at - 1) DIV 2]) THEN Put(at, number[heap + (at - 1) DIV 2]); at := (at - 1) DIV 2; Put(at, v) ELSE at := 0 END END
+  END Rise;
+
+  PROCEDURE Sink(at, v: INTEGER);
+  VAR below: INTEGER;
+  BEGIN
+    Put(at, v);
+    WHILE 2 * at + 1 < left DO
+      below := 2 * at + 1; IF (below + 1 < left) THEN IF Before(number[heap + below + 1], number[heap + below]) THEN INC(below) END END;
+      IF Before(number[heap + below], v) THEN Put(at, number[heap + below]); at := below; Put(at, v) ELSE at := left END
+    END
+  END Sink;
+
+  PROCEDURE SeesColour(u, c: INTEGER): BOOLEAN;
+  VAR i, end: INTEGER;
+  BEGIN
+    i := number[start + u]; end := number[start + u + 1]; WHILE (i < end) & (word[i] * word[sets + c * width + number[i] - u * width] = {}) DO INC(i) END
+  RETURN i < end
+  END SeesColour;
+
+BEGIN
+  order := Edges.Order(task(Task).g); width := Edges.Width(task(Task).g); sets := Edges.Space(task(Task).g); start := sets; colour := start + order + 1; seen := colour + order; degree := seen + order; heap := degree + order;
+  place := heap + order; open := sets; INC(sets, width); left := order; count := 0;      (* open has the vertices without a colour *)
+  FindRows(order, width, start, Edges.Unpack(task(Task).g, word, number, raw), number);
+  FOR v := 0 TO order - 1 DO
+    INCL(word[open + v DIV 64], v MOD 64); Put(v, v); FOR i := number[start + v] TO number[start + v + 1] - 1 DO INC(number[degree + v], Words.Members(word[i])) END
+  END;
+  FOR v := order DIV 2 TO 0 BY -1 DO IF v < order THEN Sink(v, number[heap + v]) END END;
+  FOR step := 1 TO order DO
+    best := number[heap]; DEC(left); IF left > 0 THEN Sink(0, number[heap + left]) END;
+    c := 0; WHILE (c < count) & SeesColour(best, c) DO INC(c) END; IF c = count THEN INC(count) END;
+    EXCL(word[open + best DIV 64], best MOD 64); end := number[start + best + 1];
+    FOR i := number[start + best] TO end - 1 DO
+      w := number[i] - best * width; rest := word[i] * word[open + w];
+      WHILE rest # {} DO u := 64 * w + Words.Lowest(rest); EXCL(rest, u MOD 64); IF ~SeesColour(u, c) THEN INC(number[seen + u]); Rise(u) END END      (* for the first time *)
+    END;
+    number[colour + best] := c; INCL(word[sets + c * width + best DIV 64], best MOD 64)
+  END;
+  FOR v := 0 TO order - 1 DO List.Add(colours, number[colour + v]) END; task(Task).list := colours; task(Task).count := count
+END FindColours;
+
+(** Colour the vertices 0, 1, ... so that joined ones differ, and return the
+    number of colours used. It is an upper bound: fewer may be enough. The next
+    vertex is always one that sees the most colours (Brelaz's rule). Undirected
+    graphs only. *)
+PROCEDURE Colour*(g: Graph; VAR colours: List.List): INTEGER;
+VAR task: Task; most: INTEGER;
+BEGIN ASSERT(~Edges.IsDirected(g)); task.g := g; most := Edges.Most(EdgeCount(g)); Use(task, (most + 1) * Edges.Width(g), 6 * Edges.Order(g) + 1, FindColours); colours := task.list
+RETURN task.count
+END Colour;
+END Numbers.Graph.

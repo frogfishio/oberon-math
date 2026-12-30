@@ -1,0 +1,67 @@
+(* Ramsey numbers. R(s, t) is the least n for which every graph on n vertices
+   has s vertices that are all joined or t vertices of which no two are.
+   Nothing here rests on trust in the solver: a graph is searched for cliques,
+   and a proof is read by a checker that shares no code with it. *)
+MODULE Main;
+IMPORT Bits := Numbers.BitSet, Graph := Numbers.Graph, Graph6 := Numbers.Graph6, Clique := Numbers.Clique, List := Numbers.List,
+  Formula := Numbers.Formula, SAT := Numbers.SAT, Proof := Numbers.Proof, Console := IO.Console, Text;
+
+PROCEDURE Say(line: STRING);
+BEGIN ASSERT(Console.PrintLine(line) = 0)
+END Say;
+
+(* The variable that says "u and v are joined". *)
+PROCEDURE Joined(VAR f: Formula.Formula; u, v: INTEGER): INTEGER;
+RETURN Formula.Variable(f, Text.FromInt(u) + "-" + Text.FromInt(v))
+END Joined;
+
+(* All pairs out of a set of vertices. *)
+PROCEDURE Pairs(VAR f: Formula.Formula; set: Bits.Set; VAR pairs: List.List);
+VAR u, v: INTEGER;
+BEGIN
+  List.Clear(pairs); u := Bits.Next(set, Bits.None);
+  WHILE u # Bits.None DO
+    v := Bits.Next(set, u);
+    WHILE v # Bits.None DO List.Add(pairs, Joined(f, u, v)); v := Bits.Next(set, v) END;
+    u := Bits.Next(set, u)
+  END
+END Pairs;
+
+(* "There is a graph on n vertices without s joined and without t unjoined ones." *)
+PROCEDURE Describe(n, s, t: INTEGER; VAR f: Formula.Formula);
+VAR all: Graph.Graph; sets: Clique.Listing; set: Bits.Set; pairs: List.List;
+BEGIN
+  Graph.Complete(n, all);                              (* its cliques are all the sets of vertices *)
+  Clique.StartListing(all, s, sets); WHILE Clique.Next(sets, set) DO Pairs(f, set, pairs); Formula.NotAll(f, pairs) END;
+  Clique.StartListing(all, t, sets); WHILE Clique.Next(sets, set) DO Pairs(f, set, pairs); Formula.Clause(f, pairs) END
+END Describe;
+
+(* The graph shows R(s, t) > its number of vertices. *)
+PROCEDURE Witness(g: Graph.Graph; s, t: INTEGER);
+VAR best: Bits.Set;
+BEGIN
+  ASSERT(Clique.Maximum(g, best) = Clique.Ok); ASSERT(Bits.Count(best) < s);
+  ASSERT(Clique.MaximumIndependent(g, best) = Clique.Ok); ASSERT(Bits.Count(best) < t);
+  Say("R(" + Text.FromInt(s) + "," + Text.FromInt(t) + ") > " + Text.FromInt(Graph.Order(g)) + ": the graph " + Graph6.Format(g))
+END Witness;
+
+(* Show R(s, t) = n: a graph on n - 1 vertices, and a proof that there is none on n. *)
+PROCEDURE Settle(s, t, n: INTEGER);
+VAR f, g: Formula.Formula; answer: SAT.Answer; graph: Graph.Graph; u, v, at: INTEGER;
+BEGIN
+  Describe(n - 1, s, t, f); ASSERT(SAT.Solve(f, answer) = SAT.Satisfiable); Graph.Create(n - 1, graph);
+  FOR u := 0 TO n - 2 DO FOR v := u + 1 TO n - 2 DO IF Formula.IsTrue(answer.model, Joined(f, u, v)) THEN Graph.AddEdge(graph, u, v) END END END;
+  Witness(graph, s, t);
+  Describe(n, s, t, g); ASSERT(SAT.Solve(g, answer) = SAT.Unsatisfiable); ASSERT(Proof.Check(g, answer.proof, at) = Proof.Ok);
+  Say("R(" + Text.FromInt(s) + "," + Text.FromInt(t) + ") <= " + Text.FromInt(n) + ": a checked proof of " + Text.FromInt(LEN(answer.proof)) + " characters")
+END Settle;
+
+PROCEDURE main(): INTEGER;
+VAR paley: Graph.Graph;
+BEGIN
+  Settle(3, 3, 6);
+  Settle(3, 4, 9);
+  Graph.Paley(17, paley); Witness(paley, 4, 4)
+RETURN 0
+END main;
+END Main.

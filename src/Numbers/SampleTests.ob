@@ -1,0 +1,168 @@
+(** The tests of Numbers.Tests that read samples, for whole vectors of Numbers.Matrix: a matrix with
+   one column or one row, of any length. For a column of a table take it out first:
+
+     M.Column(table, 2, v); status := H.OneSample(v, 100.0, r)
+
+   Names, results and statuses are those of Numbers.Tests, bit for bit, and Numbers.Tests.Interval
+   reads a Result from here too. Tests of counts, which are not samples, are only there.
+
+   r.p looks both ways, as Numbers.Tests.Result tells. r.less is small when x lies below y, or below what was expected, and
+   r.greater when it lies above. A failing call leaves the result alone. TooFew: a sample is too short.
+   NotFinite: it holds a NaN or an infinity. NoMemory: there is no room for a copy of the samples.
+   A table with more than one row and column, or pairs of different lengths, is a mistake in the
+   program: a line on stderr says so, and the program stops, as in Numbers.Samples. *)
+MODULE Numbers.SampleTests;
+IMPORT Text, Math, N := Numbers, D := Numbers.Distributions, T := Numbers.Tests, Room := Numbers.Internal.Room, Grid := Numbers.Internal.Grid, M := Numbers.Matrix, Store := Numbers.Internal.Store, Mistake := Numbers.Internal.Mistake;
+
+CONST
+  One = 0; Pairs = 1; Two = 2; Unequal = 3; Spread = 4; Ratio = 5; Ranks = 6; Signs = 7; Shift = 8; PairShift = 9; Law = 10; Laws = 11;
+
+TYPE
+  Call = RECORD(Room.Context)
+    test, countX, countY, status: INTEGER; value, low, high: REAL;      (* the value: expected, or a confidence *)
+    d: D.Distribution; r: T.Result
+  END;
+
+(* Numbers.Tests does the work, so that both give the same. *)
+PROCEDURE Ask(VAR x, y: ARRAY OF REAL; VAR c: Room.Context);
+VAR estimate: REAL;
+BEGIN
+  CASE c OF Call:
+    CASE c.test OF
+      One: c.status := T.OneSample(x, c.countX, c.value, c.r)
+    | Pairs: c.status := T.Paired(x, y, c.countX, c.r)
+    | Two: c.status := T.TwoSample(x, c.countX, y, c.countY, c.r)
+    | Unequal: c.status := T.Welch(x, c.countX, y, c.countY, c.r)
+    | Spread: c.status := T.Variance(x, c.countX, c.value, c.r)
+    | Ratio: c.status := T.VarianceRatio(x, c.countX, y, c.countY, c.r)
+    | Ranks: c.status := T.MannWhitney(x, c.countX, y, c.countY, c.r)
+    | Signs: c.status := T.Wilcoxon(x, y, c.countX, c.r)
+    | Shift: c.status := T.ShiftInterval(x, c.countX, y, c.countY, c.value, estimate, c.low, c.high); c.value := estimate
+    | PairShift: c.status := T.PairedShiftInterval(x, y, c.countX, c.value, estimate, c.low, c.high); c.value := estimate
+    | Law: c.status := T.KolmogorovSmirnov(x, c.countX, c.d, c.r)
+    | Laws: c.status := T.KolmogorovSmirnovTwo(x, c.countX, y, c.countY, c.r)
+    END
+  END
+END Ask;
+
+PROCEDURE Length(call: STRING; v: M.Matrix): INTEGER;
+BEGIN
+  IF (M.Rows(v) > 1) & (M.Columns(v) > 1) THEN
+    Mistake.Stop("SampleTests." + call, "a " + M.Shape(v) + " matrix is not a vector, take a column first: Matrix.Column")
+  END
+RETURN M.Rows(v) * M.Columns(v)
+END Length;
+
+PROCEDURE Fill(v: M.Matrix; count: INTEGER; VAR r: Room.Room);
+VAR g: Grid.Grid; cell: Grid.Cell; i, n: INTEGER;
+BEGIN
+  IF count > 0 THEN
+    Store.Load(v, M.Columns(v) = 1, g); i := 0;
+    WHILE i < count DO n := Math.Min(LEN(cell), count - i); Grid.Read(g, 0, i, n, cell, 0); Room.Load(r, i, cell, n); INC(i, n) END;
+    Grid.Close(g)
+  END
+END Fill;
+
+PROCEDURE Run(call: STRING; test: INTEGER; x, y: M.Matrix; VAR c: Call): INTEGER;
+VAR a, b: Room.Room;
+BEGIN
+  c.test := test; c.countX := Length(call, x); c.countY := Length(call, y);
+  IF ((test = Pairs) OR (test = Signs) OR (test = PairShift)) & (c.countX # c.countY) THEN
+    Mistake.Stop("SampleTests." + call, "x has " + Text.FromInt(c.countX) + " values and y has " + Text.FromInt(c.countY))
+  END;
+  c.status := N.NoMemory;
+  IF Room.Open(a, c.countX) & Room.Open(b, c.countY) & Grid.Room(Math.Max(c.countX, c.countY)) THEN Fill(x, c.countX, a); Fill(y, c.countY, b); Room.Run(Ask, a, b, c) END;
+  Room.Close(a); Room.Close(b)
+RETURN c.status
+END Run;
+
+PROCEDURE Test(call: STRING; test: INTEGER; x, y: M.Matrix; value: REAL; VAR r: T.Result): INTEGER;
+VAR c: Call; status: INTEGER;
+BEGIN c.value := value; status := Run(call, test, x, y, c); IF status = N.Ok THEN r := c.r END RETURN status END Test;
+
+PROCEDURE Interval(call: STRING; test: INTEGER; x, y: M.Matrix; confidence: REAL; VAR estimate, low, high: REAL): INTEGER;
+VAR c: Call; status: INTEGER;
+BEGIN
+  c.value := confidence; status := Run(call, test, x, y, c); IF status = N.Ok THEN estimate := c.value; low := c.low; high := c.high END
+RETURN status
+END Interval;
+
+(* ---- Means ---- *)
+
+(** Student's test: were the values drawn from something with the expected mean? Exact for normal
+   data. Needs two values that differ, otherwise TooFew or Undefined. *)
+PROCEDURE OneSample*(values: M.Matrix; expected: REAL; VAR r: T.Result): INTEGER;
+VAR none: M.Matrix;
+BEGIN RETURN Test("OneSample", One, values, none, expected, r) END OneSample;
+
+(** The same things measured twice: element i of x and element i of y belong together, as before and
+   after for one patient. Student's test of the differences x - y against 0, exact if they are
+   normal. If the samples are of different things take Welch or TwoSample: they know nothing of
+   pairs and give another p. Undefined if all differences are the same. *)
+PROCEDURE Paired*(x, y: M.Matrix; VAR r: T.Result): INTEGER;
+BEGIN RETURN Test("Paired", Pairs, x, y, 0.0, r) END Paired;
+
+(** Do x and y have the same mean? For samples of different things, which may differ in length.
+   If each element of x belongs to the same one of y take Paired, which usually finds a smaller
+   difference. Student's test, exact for normal data whose variances are the same. When in doubt
+   about the variances take Welch. *)
+PROCEDURE TwoSample*(x, y: M.Matrix; VAR r: T.Result): INTEGER;
+BEGIN RETURN Test("TwoSample", Two, x, y, 0.0, r) END TwoSample;
+
+(** The question of TwoSample without the assumption of one variance. p is approximate, for normal
+   data. For samples of different things, the usual choice. *)
+PROCEDURE Welch*(x, y: M.Matrix; VAR r: T.Result): INTEGER;
+BEGIN RETURN Test("Welch", Unequal, x, y, 0.0, r) END Welch;
+
+(* ---- Variances ---- *)
+
+(** Were the values drawn from something with the expected variance, which is above 0? The chi
+   squared test, exact for normal data and misleading for others. *)
+PROCEDURE Variance*(values: M.Matrix; expected: REAL; VAR r: T.Result): INTEGER;
+VAR none: M.Matrix;
+BEGIN RETURN Test("Variance", Spread, values, none, expected, r) END Variance;
+
+(** Do x and y have the same variance? The F test, exact for normal data and misleading for others.
+   r.statistic is the variance of x over that of y. *)
+PROCEDURE VarianceRatio*(x, y: M.Matrix; VAR r: T.Result): INTEGER;
+BEGIN RETURN Test("VarianceRatio", Ratio, x, y, 0.0, r) END VarianceRatio;
+
+(* ---- Ranks, for data that need not be normal ---- *)
+
+(** Do values of x tend to be larger or smaller than those of y? For samples of different things;
+   for pairs take Wilcoxon. r.statistic counts the pairs in which x is larger, a tie as half.
+   Undefined if all values are the same. r.exact tells whether p is exact or approximate. *)
+PROCEDURE MannWhitney*(x, y: M.Matrix; VAR r: T.Result): INTEGER;
+BEGIN RETURN Test("MannWhitney", Ranks, x, y, 0.0, r) END MannWhitney;
+
+(** Do the differences x - y of pairs spread evenly around 0? For the same things measured twice.
+   Differences of 0 are left out, and Undefined says that there are no others. r.statistic is the
+   sum of the ranks of the positive ones. r.exact tells whether p is exact or approximate. *)
+PROCEDURE Wilcoxon*(x, y: M.Matrix; VAR r: T.Result): INTEGER;
+BEGIN RETURN Test("Wilcoxon", Signs, x, y, 0.0, r) END Wilcoxon;
+
+(** How far x lies above y, for samples of different things: the median of all differences between
+   an element of x and one of y, and an interval that holds the true shift with this confidence, such
+   as 0.95. TooFew if the samples are too short for the confidence. *)
+PROCEDURE ShiftInterval*(x, y: M.Matrix; confidence: REAL; VAR estimate, low, high: REAL): INTEGER;
+BEGIN RETURN Interval("ShiftInterval", Shift, x, y, confidence, estimate, low, high) END ShiftInterval;
+
+(** The same for pairs, from the differences x - y and the means of any two of them. *)
+PROCEDURE PairedShiftInterval*(x, y: M.Matrix; confidence: REAL; VAR estimate, low, high: REAL): INTEGER;
+BEGIN RETURN Interval("PairedShiftInterval", PairShift, x, y, confidence, estimate, low, high) END PairedShiftInterval;
+
+(* ---- Whole distributions ---- *)
+
+(** Were the values drawn from the continuous distribution d? Its parameters must not be estimated
+   from the same values: p is far too large then. r.statistic is the largest distance between the
+   share of the values up to a point and that of d. *)
+PROCEDURE KolmogorovSmirnov*(values: M.Matrix; d: D.Distribution; VAR r: T.Result): INTEGER;
+VAR c: Call; none: M.Matrix; status: INTEGER;
+BEGIN c.d := d; status := Run("KolmogorovSmirnov", Law, values, none, c); IF status = N.Ok THEN r := c.r END RETURN status END KolmogorovSmirnov;
+
+(** Were x and y drawn from the same distribution, whatever it is? r.statistic is the largest
+   distance between their shares of values up to a point. *)
+PROCEDURE KolmogorovSmirnovTwo*(x, y: M.Matrix; VAR r: T.Result): INTEGER;
+BEGIN RETURN Test("KolmogorovSmirnovTwo", Laws, x, y, 0.0, r) END KolmogorovSmirnovTwo;
+
+END Numbers.SampleTests.

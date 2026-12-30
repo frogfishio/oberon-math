@@ -1,0 +1,414 @@
+(** Checks a proof that a formula has no model. It shares nothing with Numbers.SAT
+    but the formula itself, and it does not matter which solver wrote the proof.
+    A proof is in the text form of DRAT: each line adds a clause, "3 -4 0", or
+    deletes one, "d 3 -4 0". Lines that start with c are comments. The proof is
+    read forward, and each added clause must be justified when it is added:
+    - RUP: assume that its literals are all false. Then the clauses at hand,
+      where one that has a single literal left gives that literal its value,
+      lead to a clause with no literal left.
+    - or RAT on its first literal p: the same happens for each clause at hand
+      with -p, when its other literals are assumed false as well.
+    Adding such a clause never takes the last model away. So when a clause with
+    no literal left follows with no assumption, the formula has no model. *)
+MODULE Numbers.Proof;
+IMPORT Common := Numbers, Sentences := Numbers.Text, Formula := Numbers.Formula, Numbers.Internal.Arrays, Text;
+
+CONST
+  (** The proof is right: the formula has no model. *)
+  Ok* = Common.Ok;
+  (** The text is not a DRAT proof in text form, or names too many variables. *)
+  Syntax* = Common.Syntax;
+  (** An added clause is neither RUP nor RAT. *)
+  NotImplied* = 50;
+  (** A deleted clause is not there. *)
+  Missing* = 51;
+  (** The proof ends before it reaches a contradiction. *)
+  Truncated* = Common.Truncated;
+  (** The proof takes more steps than limits.steps, or its clauses and new variables do not fit into the tables next to those of the
+      formula: nothing is known. *)
+  Unfinished* = Common.Unfinished;
+  (** The formula alone does not fit into the tables: it has more than 67,108,863 variables, or its literals and five numbers for each
+      clause are more than 134,217,727. Nothing is known, and no limit that you can change helps. *)
+  TooLarge* = Common.TooLarge;
+  (** There is no memory for the tables: nothing is known. If it is the text of the proof that cannot be copied, the program traps. *)
+  NoMemory* = Common.NoMemory;
+
+  (** A proof may name so many variables above those of the formula. LIMITS.md#new-variables-of-a-proof. *)
+  MaxNew* = 16000000;
+
+  (* STOPGAP: a table holds 134,217,728 numbers, and the place of deleted clauses is not used again, so a long proof ends as Unfinished, and a formula that needs more as TooLarge. A table of tables, and moving the clauses together when half of them are deleted, replace it. *)
+  Row = 16384; Rows = 8192;  (* LIMITS.md#tables-of-the-checker *)
+
+  (* A clause at c: size, state, the next clause in its bucket, the next ones
+     in the two lists of clauses it is in, then its literals, all different. *)
+  State = 1; Chain = 2; Lists = 3; Body = 5;
+  Alive = 0; Dead = 1;
+
+TYPE
+  (** Steps is the work that a check may take. A step looks at one clause. Call Defaults first and then change what you need. *)
+  Limits* = RECORD steps*: INTEGER END;            (* a step looks at one clause *)
+
+  Slab = POINTER TO RECORD cell: ARRAY Row OF INT32 END;
+  Table = RECORD slab: ARRAY Rows OF Slab; size: INTEGER END;
+
+  Data = RECORD
+    data, lists, values, why, marks: Table;        (* lists: for each literal, the first clause that watches it *)
+    done: Table;                                   (* the literals that are true, in order *)
+    used, count, next: INTEGER;                    (* cells of data and of done in use; the first in done not followed up *)
+    variables, steps: INTEGER;
+    bucket: Table; buckets, clauses: INTEGER;      (* never fewer buckets than clauses that are not deleted *)
+    full: BOOLEAN; refusal: INTEGER;               (* no way to go on, and why *)
+    crowded: INTEGER                               (* why, if a table would be too long: TooLarge while the formula is read, then Unfinished *)
+  END;
+  Checker = POINTER TO Data;
+
+(** What a status of this module means, in a sentence for a person. *)
+PROCEDURE Describe*(status: INTEGER): STRING;
+VAR text: STRING;
+BEGIN
+  IF status = Ok THEN text := "The proof is right: the formula has no model."
+  ELSIF status = Syntax THEN text := "The text is not a DRAT proof."
+  ELSIF status = NotImplied THEN text := "A clause in the proof does not follow."
+  ELSIF status = Missing THEN text := "The proof deletes a clause that is not there."
+  ELSIF status = Truncated THEN text := "The proof ends before a contradiction."
+  ELSIF status = Unfinished THEN text := "The proof takes more steps than allowed, or is too long for the checker."
+  ELSIF status = TooLarge THEN text := "The formula is too large for the checker of proofs."
+  ELSE text := Sentences.Describe(status)
+  END
+RETURN text
+END Describe;
+
+(** Ten thousand million steps. *)
+PROCEDURE Defaults*(VAR limits: Limits);
+BEGIN limits.steps := 10000000000  (* LIMITS.md#steps-of-a-check *)
+END Defaults;
+
+(* ---- Memory ---- *)
+
+(* The first reason counts. *)
+PROCEDURE Stop(VAR p: Data; why: INTEGER);
+BEGIN IF ~p.full THEN p.full := TRUE; p.refusal := why END
+END Stop;
+
+(* Make cells 0 to size - 1 usable. New cells are 0. *)
+PROCEDURE Grow(VAR p: Data; VAR t: Table; size: INTEGER);
+VAR s: Slab;
+BEGIN
+  IF size > Row * Rows THEN Stop(p, p.crowded) END;
+  WHILE ~p.full & (t.size < size) DO
+    NEW(s); IF s = NIL THEN Stop(p, NoMemory) ELSE t.slab[t.size DIV Row] := s; t.size := t.size + Row END
+  END
+END Grow;
+
+PROCEDURE Drop(VAR t: Table);
+BEGIN WHILE t.size > 0 DO t.size := t.size - Row; FREE(t.slab[t.size DIV Row]); t.slab[t.size DIV Row] := NIL END
+END Drop;
+
+PROCEDURE At(VAR t: Table; i: INTEGER): INTEGER;
+RETURN t.slab[i DIV Row].cell[i MOD Row]
+END At;
+
+PROCEDURE Put(VAR t: Table; i, value: INTEGER);
+BEGIN t.slab[i DIV Row].cell[i MOD Row] := value
+END Put;
+
+(* ---- Truth ---- *)
+
+PROCEDURE Side(literal: INTEGER): INTEGER;         (* a cell for each literal *)
+BEGIN IF literal < 0 THEN literal := 1 - 2 * literal ELSE literal := 2 * literal END
+RETURN literal
+END Side;
+
+PROCEDURE IsTrue(VAR p: Data; literal: INTEGER): BOOLEAN;
+RETURN At(p.values, Side(literal)) = 1
+END IsTrue;
+
+PROCEDURE IsFalse(VAR p: Data; literal: INTEGER): BOOLEAN;
+RETURN At(p.values, Side(-literal)) = 1
+END IsFalse;
+
+(* The literal is true because of clause c, or by assumption if c is 0. *)
+PROCEDURE MakeTrue(VAR p: Data; literal, c: INTEGER);
+BEGIN Put(p.values, Side(literal), 1); Put(p.why, ABS(literal), c); Put(p.done, p.count, literal); INC(p.count)
+END MakeTrue;
+
+PROCEDURE UndoTo(VAR p: Data; count: INTEGER);
+BEGIN WHILE p.count > count DO DEC(p.count); Put(p.values, Side(At(p.done, p.count)), 0) END; p.next := p.count
+END UndoTo;
+
+PROCEDURE Declare(VAR p: Data; count: INTEGER);
+BEGIN
+  IF count > p.variables THEN
+    Grow(p, p.lists, 2 * count + 2); Grow(p, p.values, 2 * count + 2); Grow(p, p.why, count + 1);
+    Grow(p, p.marks, 2 * count + 2); Grow(p, p.done, count + 1);
+    IF ~p.full THEN p.variables := count END
+  END
+END Declare;
+
+(* ---- Clauses ---- *)
+
+PROCEDURE Watch(VAR p: Data; c, which: INTEGER);
+VAR side: INTEGER;
+BEGIN side := Side(At(p.data, c + Body + which)); Put(p.data, c + Lists + which, At(p.lists, side)); Put(p.lists, side, c)
+END Watch;
+
+(* Follow up everything that is true. TRUE if a clause has no literal left. *)
+PROCEDURE Contradiction(VAR p: Data): BOOLEAN;
+VAR found: BOOLEAN; no, c, follow, which, i, end, mate, literal: INTEGER;
+BEGIN
+  found := FALSE;
+  WHILE ~found & ~p.full & (p.next < p.count) DO
+    no := -At(p.done, p.next); INC(p.next);
+    c := At(p.lists, Side(no)); Put(p.lists, Side(no), 0);      (* take the list apart, and put back what stays *)
+    WHILE c # 0 DO
+      which := 0; IF At(p.data, c + Body) # no THEN which := 1 END;
+      follow := At(p.data, c + Lists + which);
+      IF p.steps = 0 THEN Stop(p, Unfinished) ELSE DEC(p.steps) END;
+      IF At(p.data, c + State) = Alive THEN                     (* dead clauses leave the list here *)
+        mate := At(p.data, c + Body + 1 - which);
+        IF ~found & ~p.full & ~IsTrue(p, mate) THEN
+          i := c + Body + 2; end := c + Body + At(p.data, c);
+          WHILE (i < end) & IsFalse(p, At(p.data, i)) DO INC(i) END;
+          IF i < end THEN literal := At(p.data, i); Put(p.data, i, no); Put(p.data, c + Body + which, literal)
+          ELSIF IsFalse(p, mate) THEN found := TRUE
+          ELSE MakeTrue(p, mate, c)
+          END
+        END;
+        Watch(p, c, which)
+      END;
+      c := follow
+    END
+  END
+RETURN found
+END Contradiction;
+
+(* A clause is found again by a number that does not depend on the order of its
+   literals. The literals are the last size cells in use. *)
+PROCEDURE BucketOf(VAR p: Data; body, size: INTEGER): INTEGER;
+VAR i, sum, side: INTEGER;
+BEGIN
+  sum := size; FOR i := body TO body + size - 1 DO side := Side(At(p.data, i)); sum := (sum + side * side MOD 1000003 * 31 + side) MOD 1000000007 END
+RETURN sum MOD p.buckets
+END BucketOf;
+
+(* The clause at c is the first in its bucket. *)
+PROCEDURE Enter(VAR p: Data; c: INTEGER);
+VAR b: INTEGER;
+BEGIN b := BucketOf(p, c + Body, At(p.data, c)); Put(p.data, c + Chain, At(p.bucket, b)); Put(p.bucket, b, c)
+END Enter;
+
+PROCEDURE MoreBuckets(VAR p: Data);
+VAR i, c: INTEGER;
+BEGIN
+  Grow(p, p.bucket, 2 * p.buckets);
+  IF ~p.full THEN
+    p.buckets := 2 * p.buckets; FOR i := 0 TO p.buckets - 1 DO Put(p.bucket, i, 0) END; c := 1;
+    WHILE c < p.used DO IF At(p.data, c + State) = Alive THEN Enter(p, c) END; c := c + Body + At(p.data, c) END
+  END
+END MoreBuckets;
+
+(* Read what is always true once more, from nothing: a clause that was used for
+   it is gone. *)
+PROCEDURE Restart(VAR p: Data): BOOLEAN;
+VAR c, i, body: INTEGER; found: BOOLEAN;
+BEGIN
+  UndoTo(p, 0); c := 1; found := FALSE;
+  WHILE (c < p.used) & ~found & ~p.full DO
+    IF p.steps = 0 THEN Stop(p, Unfinished) ELSE DEC(p.steps) END;
+    body := c + Body;
+    IF (At(p.data, c + State) = Alive) & (At(p.data, c) = 1) THEN
+      i := At(p.data, body); IF IsFalse(p, i) THEN found := TRUE ELSIF ~IsTrue(p, i) THEN MakeTrue(p, i, c) END
+    END;
+    c := body + At(p.data, c)
+  END
+RETURN found OR Contradiction(p)
+END Restart;
+
+(* Take the clause at the end of the data, with size literals, into the set.
+   TRUE if it leads to a contradiction. *)
+PROCEDURE Accept(VAR p: Data; size: INTEGER): BOOLEAN;
+VAR c, i, to, literal, free: INTEGER; found, holds: BOOLEAN;
+BEGIN
+  c := p.used; Put(p.data, c, size); Put(p.data, c + State, Alive); Enter(p, c); INC(p.clauses);
+  p.used := c + Body + size; IF p.clauses > p.buckets THEN MoreBuckets(p) END; free := 0; holds := FALSE;
+  FOR i := c + Body TO p.used - 1 DO                (* literals that are not false come first, to be watched *)
+    literal := At(p.data, i);
+    IF ~IsFalse(p, literal) THEN
+      to := c + Body + free; Put(p.data, i, At(p.data, to)); Put(p.data, to, literal); INC(free);
+      IF IsTrue(p, literal) THEN holds := TRUE END
+    END
+  END;
+  IF size > 1 THEN Watch(p, c, 0); Watch(p, c, 1) END;
+  found := free = 0;
+  IF (free = 1) & ~holds THEN MakeTrue(p, At(p.data, c + Body), c); found := Contradiction(p) END
+RETURN found
+END Accept;
+
+(* ---- Steps of a proof ---- *)
+
+(* The clause at the end of the data follows by RUP or by RAT. First is its
+   first literal, or 0. *)
+PROCEDURE Follows(VAR p: Data; size, first: INTEGER): BOOLEAN;
+VAR base, middle, c, i, end, literal: INTEGER; found, partner, all: BOOLEAN;
+BEGIN
+  base := p.count; found := FALSE;
+  FOR i := p.used + Body TO p.used + Body + size - 1 DO
+    literal := At(p.data, i);
+    IF IsTrue(p, literal) THEN found := TRUE ELSIF ~IsFalse(p, literal) THEN MakeTrue(p, -literal, 0) END
+  END;
+  IF ~found THEN found := Contradiction(p) END;
+  IF ~found & (first # 0) THEN
+    middle := p.count; c := 1; all := TRUE;
+    WHILE all & (c < p.used) & ~p.full DO
+      IF p.steps = 0 THEN Stop(p, Unfinished) ELSE DEC(p.steps) END;
+      end := c + Body + At(p.data, c); partner := FALSE;
+      IF At(p.data, c + State) = Alive THEN FOR i := c + Body TO end - 1 DO IF At(p.data, i) = -first THEN partner := TRUE END END END;
+      IF partner THEN
+        all := FALSE;
+        FOR i := c + Body TO end - 1 DO
+          literal := At(p.data, i);
+          IF literal # -first THEN IF IsTrue(p, literal) THEN all := TRUE ELSIF ~IsFalse(p, literal) THEN MakeTrue(p, -literal, 0) END END
+        END;
+        IF ~all THEN all := Contradiction(p) END;
+        UndoTo(p, middle)
+      END;
+      c := end
+    END;
+    found := all
+  END;
+  UndoTo(p, base)
+RETURN found & ~p.full
+END Follows;
+
+(* Delete one clause with exactly the literals at the end of the data. *)
+PROCEDURE Delete(VAR p: Data; size: INTEGER; VAR contradiction: BOOLEAN): BOOLEAN;
+VAR c, last, i, same, literal: INTEGER; found: BOOLEAN;
+BEGIN
+  FOR i := p.used + Body TO p.used + Body + size - 1 DO Put(p.marks, Side(At(p.data, i)), 1) END;
+  c := At(p.bucket, BucketOf(p, p.used + Body, size)); found := FALSE; last := 0;
+  WHILE (c # 0) & ~found & ~p.full DO
+    IF p.steps = 0 THEN Stop(p, Unfinished) ELSE DEC(p.steps) END;
+    IF At(p.data, c) = size THEN
+      same := 0; FOR i := c + Body TO c + Body + size - 1 DO same := same + At(p.marks, Side(At(p.data, i))) END;
+      found := same = size
+    END;
+    IF ~found THEN last := c; c := At(p.data, c + Chain) END
+  END;
+  FOR i := p.used + Body TO p.used + Body + size - 1 DO Put(p.marks, Side(At(p.data, i)), 0) END;
+  contradiction := FALSE;
+  IF found THEN
+    IF last = 0 THEN Put(p.bucket, BucketOf(p, c + Body, size), At(p.data, c + Chain)) ELSE Put(p.data, last + Chain, At(p.data, c + Chain)) END;
+    Put(p.data, c + State, Dead); DEC(p.clauses);
+    FOR i := c + Body TO c + Body + size - 1 DO
+      literal := At(p.data, i);
+      IF IsTrue(p, literal) & (At(p.why, ABS(literal)) = c) THEN same := -1 END
+    END;
+    IF same = -1 THEN contradiction := Restart(p) END
+  END
+RETURN found
+END Delete;
+
+(* Add a literal to the clause at the end of the data, unless it is there. *)
+PROCEDURE Collect(VAR p: Data; literal: INTEGER; VAR size: INTEGER);
+BEGIN
+  Declare(p, ABS(literal)); Grow(p, p.data, p.used + Body + size + 1);
+  IF ~p.full & (At(p.marks, Side(literal)) = 0) THEN
+    Put(p.marks, Side(literal), 1); Put(p.data, p.used + Body + size, literal); INC(size)
+  END
+END Collect;
+
+PROCEDURE Collected(VAR p: Data; size: INTEGER);
+VAR i: INTEGER;
+BEGIN FOR i := p.used + Body TO p.used + Body + size - 1 DO Put(p.marks, Side(At(p.data, i)), 0) END; Grow(p, p.data, p.used + Body)
+END Collected;
+
+(* ---- Checking ---- *)
+
+(** The same as Check, within limits. *)
+PROCEDURE CheckWithin*(f: Formula.Formula; proof: STRING; limits: Limits; VAR errorAt: INTEGER): INTEGER;
+VAR p: Checker; data: BYTES; at, status, size, first, literal, line, i, highest: INTEGER; proved, delete, ended: BOOLEAN;
+
+  PROCEDURE Peek(): INTEGER;
+  VAR b: INTEGER;
+  BEGIN b := -1; IF at < LEN(data) THEN b := data[at] END
+  RETURN b
+  END Peek;
+
+  PROCEDURE IsSpace(b: INTEGER): BOOLEAN;
+  RETURN (b = 32) OR (b = 9) OR (b = 10) OR (b = 13)
+  END IsSpace;
+
+  PROCEDURE Spaces;
+  BEGIN WHILE IsSpace(Peek()) DO INC(at) END
+  END Spaces;
+
+  (* A literal or 0. Anything else sets status. *)
+  PROCEDURE Literal(): INTEGER;
+  VAR value, start, sign: INTEGER;
+  BEGIN
+    Spaces; value := 0; sign := 1; IF Peek() = ORD("-") THEN sign := -1; INC(at) END; start := at;
+    WHILE (Peek() >= ORD("0")) & (Peek() <= ORD("9")) & (value <= highest) DO value := 10 * value + Peek() - ORD("0"); INC(at) END;
+    IF (at = start) OR (Peek() # -1) & ~IsSpace(Peek()) OR (value > highest)
+       OR (data[start] = ORD("0")) & ((at > start + 1) OR (sign < 0)) THEN status := Syntax
+    END
+  RETURN sign * value
+  END Literal;
+
+  PROCEDURE Free;
+  BEGIN
+    Drop(p.data); Drop(p.lists); Drop(p.values); Drop(p.why); Drop(p.marks); Drop(p.done); Drop(p.bucket); FREE(p)
+  END Free;
+
+BEGIN
+  highest := Formula.Variables(f) + MaxNew; status := Ok; errorAt := -1; line := 0;
+  NEW(p);
+  IF p = NIL THEN status := NoMemory
+  ELSE
+    p.steps := Arrays.Allowed(limits.steps); p.used := 1; p.crowded := TooLarge; Grow(p^, p.bucket, Row); p.buckets := Row; Declare(p^, Formula.Variables(f));
+    (* The formula. *)
+    proved := FALSE; size := 0; i := 0;
+    WHILE ~proved & ~p.full & (i < Formula.Length(f)) DO
+      literal := Formula.Literal(f, i); INC(i);
+      IF literal # 0 THEN Collect(p^, literal, size)
+      ELSE Collected(p^, size); IF ~p.full THEN proved := Accept(p^, size) END; size := 0
+      END
+    END;
+    (* The proof. *)
+    p.crowded := Unfinished;
+    IF ~proved & ~p.full THEN data := Text.Encode(proof) END; at := 0; ended := FALSE;
+    WHILE ~proved & ~p.full & ~ended & (status = Ok) DO
+      Spaces; line := at;
+      IF Peek() = -1 THEN ended := TRUE; status := Truncated
+      ELSIF Peek() = ORD("c") THEN WHILE (Peek() # -1) & (Peek() # 10) & (Peek() # 13) DO INC(at) END
+      ELSE
+        delete := Peek() = ORD("d"); IF delete THEN INC(at); IF ~IsSpace(Peek()) THEN status := Syntax END END;
+        size := 0; first := 0; literal := 1;
+        WHILE (status = Ok) & (literal # 0) DO
+          literal := Literal();
+          IF (status = Ok) & (literal # 0) THEN IF first = 0 THEN first := literal END; Collect(p^, literal, size) END
+        END;
+        Collected(p^, size);
+        IF (status # Ok) OR p.full THEN                  (* stop here *)
+        ELSIF delete THEN IF ~Delete(p^, size, proved) THEN status := Missing END
+        ELSIF ~Follows(p^, size, first) THEN status := NotImplied
+        ELSE proved := Accept(p^, size)
+        END
+      END
+    END;
+    IF p.full THEN status := p.refusal ELSIF proved THEN status := Ok END;
+    Free
+  END;
+  IF status # Ok THEN errorAt := line END
+RETURN status
+END CheckWithin;
+
+(** Ok means that the proof shows that f has no model. Otherwise errorAt is
+    where in the text the line at fault starts, or the text ends. What follows
+    the contradiction in the text is not read.
+    The limits are those of Defaults. *)
+PROCEDURE Check*(f: Formula.Formula; proof: STRING; VAR errorAt: INTEGER): INTEGER;
+VAR limits: Limits;
+BEGIN Defaults(limits)
+RETURN CheckWithin(f, proof, limits, errorAt)
+END Check;
+END Numbers.Proof.

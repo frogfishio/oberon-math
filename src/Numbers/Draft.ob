@@ -1,0 +1,287 @@
+(** Matrices that are made or changed element by element, in any order.
+
+   A matrix is a value, so changing one of its elements copies a part of it. A draft
+   is the matrix while it is being written: nothing is copied. Start or Edit opens
+   one, Put, Get, Append and PutRows work on it, and Finish makes the matrix.
+
+     ASSERT(Draft.Start(1000, 1000, d) = Draft.Ok);
+     FOR i := 0 TO 999 DO FOR j := 0 TO 999 DO Draft.Put(d, i, j, F(i, j)) END END;
+     ASSERT(Draft.Finish(d, a) = Draft.Ok)
+
+   A draft is one thing, not a value: b := a makes no second one. The first of the two
+   that is used goes on. To write, Finish and Drop use it, and so do Start and Edit, which
+   give up what both held. Every call but Drop, Start and Edit on the other then stops the
+   program with a sentence that says so. So a draft may be moved, for instance with the
+   record that holds it, and nothing is ever written by two.
+
+   Finish gives the memory back. A draft that you leave without Finish keeps it: call
+   Drop, for instance as DEFER Draft.Drop(d) after Start. That is also so if you assign another
+   draft to its variable while it is open and has no copy: Drop it first. Drop does nothing to a draft
+   that is finished or that went on elsewhere. Memory is taken piece by piece as elements
+   are written. If the system has none left then, the program stops, as it does for any
+   large value.
+
+   Calling in the wrong order, or a place outside, is a mistake in the program: a line
+   on stderr says which, and the program stops as for a false ASSERT. *)
+MODULE Numbers.Draft;
+IMPORT Math, Text, N := Numbers, M := Numbers.Matrix, Grid := Numbers.Internal.Grid, Pieces := Numbers.Internal.Pieces, Store := Numbers.Internal.Store, Mistake := Numbers.Internal.Mistake;
+
+CONST
+  (** The call did what it says. All statuses here are those of Numbers, and Numbers.Text describes each in words. *)
+  Ok* = N.Ok;
+  (** There would be more elements than Matrix.MaxElements. *)
+  TooLarge* = N.TooLarge;
+  (** Finish: the last row is not full. The draft is still open. *)
+  TooFew* = N.TooFew;
+  (** The system refuses the memory. The draft stays as it was. *)
+  NoMemory* = N.NoMemory;
+
+  Few = 32;                     (* fewer than this are written one by one *)
+
+TYPE
+  (* Every open draft has a ticket, which its copies share. The number on it rises with
+     each use and never falls. Only the copy with the same number may go on. A ticket is
+     used again, and all are given back when no draft is open. The era tells an old copy
+     then that its ticket is gone, so it never looks at one that is not there. *)
+  Ticket = POINTER TO RECORD turn: INTEGER; next: Ticket END;
+
+  (** A matrix that is being written. A variable of this type is closed until Start or Edit opens it. *)
+  Draft* = RECORD
+    ticket: Ticket;
+    era: INTEGER;               (* 0: not open *)
+    turn: INTEGER;
+    rows, columns: INTEGER;     (* a row that Append has begun counts *)
+    count, unit: INTEGER;       (* elements there are; REALs to a piece *)
+    over: BOOLEAN;              (* Append came beyond MaxElements *)
+    from: M.Matrix;             (* pieces without a tray are as in here *)
+    tray: ARRAY Pieces.Most OF Pieces.Tray
+  END;
+
+VAR
+  spare: Ticket;                (* tickets that no draft uses *)
+  open, past: INTEGER;          (* drafts that are open; how often all tickets were given back *)
+
+(* ---- Whose draft it is ---- *)
+
+PROCEDURE Refuse(call: STRING; d: Draft);
+BEGIN
+  IF d.era = 0 THEN Mistake.Stop(call, "the draft is not open; call Start or Edit first. Finish and Drop close it")
+  ELSE Mistake.Stop(call, "a copy of this draft was used first; of two copies only the one that is used first goes on")
+  END
+END Refuse;
+
+(* The calls for single elements hand over a number, since a text constant is made anew
+   each time, which takes longer than the rest. *)
+PROCEDURE RefuseCall(call: INTEGER; d: Draft);
+BEGIN IF call = 0 THEN Refuse("Draft.Put", d) ELSIF call = 1 THEN Refuse("Draft.Get", d) ELSE Refuse("Draft.Append", d) END END RefuseCall;
+
+PROCEDURE Mine(d: Draft): BOOLEAN;
+RETURN (d.era = past + 1) & (d.ticket.turn = d.turn)
+END Mine;
+
+(* Is it this copy's turn? Then the others lose theirs. *)
+PROCEDURE Next(VAR common, own: INTEGER): BOOLEAN;
+VAR mine: BOOLEAN;
+BEGIN mine := common = own; IF mine THEN INC(own); common := own END
+RETURN mine
+END Next;
+
+PROCEDURE Use(VAR d: Draft): BOOLEAN;
+VAR mine: BOOLEAN;
+BEGIN mine := FALSE; IF d.era = past + 1 THEN mine := Next(d.ticket.turn, d.turn) END
+RETURN mine
+END Use;
+
+(* For a draft whose turn it is *)
+PROCEDURE Release(VAR d: Draft);
+VAR k: INTEGER; closed: Draft; t: Ticket;
+BEGIN
+  FOR k := 0 TO Pieces.Most - 1 DO IF d.tray[k].unit # 0 THEN Pieces.Close(d.tray[k]) END END;
+  t := d.ticket; INC(t.turn); t.next := spare; spare := t; d := closed; DEC(open);
+  IF open = 0 THEN INC(past); WHILE spare # NIL DO t := spare; spare := t.next; FREE(t) END END
+END Release;
+
+(* ---- Opening ---- *)
+
+PROCEDURE Begin(rows, columns: INTEGER; VAR d: Draft);
+VAR new: Draft;
+BEGIN
+  IF Mine(d) THEN Release(d) END;
+  new.rows := rows; new.columns := columns; new.count := rows * columns; new.unit := Pieces.Unit(new.count);
+  IF spare = NIL THEN NEW(new.ticket); ASSERT(new.ticket # NIL) ELSE new.ticket := spare; spare := spare.next; new.ticket.next := NIL END;
+  new.turn := new.ticket.turn; INC(open); new.era := past + 1; d := new
+END Begin;
+
+(** Open a draft with so many rows and columns, all elements 0. With 0 rows it is for
+   Append. What the draft held before is given up, also for a copy of it that has not gone
+   on yet. TooLarge beyond Matrix.MaxElements,
+   NoMemory if the system refuses the room. Then the draft stays as it was. *)
+PROCEDURE Start*(rows, columns: INTEGER; VAR draft: Draft): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF (rows < 0) OR (columns < 0) THEN Mistake.Stop("Draft.Start", "a size is negative") END;
+  IF (columns > 0) & (rows > M.MaxElements DIV columns) THEN status := TooLarge
+  ELSIF ~Grid.Room(rows * columns) THEN status := NoMemory
+  ELSE status := Ok; Begin(rows, columns, draft)
+  END
+RETURN status
+END Start;
+
+(** Open a draft that holds a. The matrix a stays as it is. Only the pieces of it in
+   which you write are copied, each once. What the draft held before is given up as by Start.
+   NoMemory if the system refuses the room. Then the draft stays as it was. *)
+PROCEDURE Edit*(a: M.Matrix; VAR draft: Draft): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF ~Grid.Room(M.Rows(a) * M.Columns(a)) THEN status := NoMemory
+  ELSE status := Ok; Begin(M.Rows(a), M.Columns(a), draft); draft.from := a
+  END;
+RETURN status
+END Edit;
+
+(* ---- Trays ---- *)
+
+(* Open the tray of piece p *)
+PROCEDURE Need(VAR d: Draft; p: INTEGER);
+BEGIN
+  Pieces.Open(d.tray[p], d.unit);
+  IF LEN(Store.PieceOf(d.from, p)) > 0 THEN Pieces.Lift(d.tray[p], Store.PieceOf(d.from, p)) END
+END Need;
+
+(* All 64 pieces are full: put 8 of them, or 16, together into one *)
+PROCEDURE Grow(VAR d: Draft);
+VAR large: Pieces.Tray; none: M.Matrix; unit, times, p, i, k: INTEGER;
+BEGIN
+  unit := Pieces.Larger(d.unit); times := unit DIV d.unit;
+  FOR p := 0 TO Pieces.Most DIV times - 1 DO
+    Pieces.Open(large, unit);
+    FOR i := 0 TO times - 1 DO
+      k := times * p + i;
+      IF d.tray[k].unit = 0 THEN Need(d, k) END;
+      Pieces.Join(d.tray[k], large, i * d.unit); Pieces.Close(d.tray[k])
+    END;
+    d.tray[p] := large
+  END;
+  d.unit := unit; d.from := none
+END Grow;
+
+(* ---- Elements ---- *)
+
+PROCEDURE Outside(call: INTEGER; d: Draft; row, column: INTEGER);
+VAR name, size: STRING;
+BEGIN
+  IF call = 0 THEN name := "Draft.Put" ELSE name := "Draft.Get" END;
+  size := Text.FromInt(d.rows) + " by " + Text.FromInt(d.columns);
+  IF (row < 0) OR (row >= d.rows) THEN Mistake.Stop(name, "there is no row " + Text.FromInt(row) + ", the draft is " + size)
+  ELSIF (column < 0) OR (column >= d.columns) THEN Mistake.Stop(name, "there is no column " + Text.FromInt(column) + ", the draft is " + size)
+  ELSE Mistake.Stop(name, "column " + Text.FromInt(column) + " of the last row is not there yet, call Append")
+  END
+END Outside;
+
+(** Write one element, in any order. It may be a NaN or an infinity. *)
+PROCEDURE Put*(VAR draft: Draft; row, column: INTEGER; value: REAL);
+VAR k, p: INTEGER;
+BEGIN
+  IF ~Use(draft) THEN RefuseCall(0, draft) END;
+  IF (row < 0) OR (row >= draft.rows) OR (column < 0) OR (column >= draft.columns) THEN Outside(0, draft, row, column) END;
+  k := row * draft.columns + column; IF k >= draft.count THEN Outside(0, draft, row, column) END;
+  p := k DIV draft.unit; IF draft.tray[p].unit = 0 THEN Need(draft, p) END;
+  Pieces.Put(draft.tray[p], k MOD draft.unit, value)
+END Put;
+
+(** The element as it is now: what was put last, or else what Start or Edit gave. *)
+PROCEDURE Get*(VAR draft: Draft; row, column: INTEGER): REAL;
+VAR k, p: INTEGER; x: REAL;
+BEGIN
+  IF ~Mine(draft) THEN RefuseCall(1, draft) END;
+  IF (row < 0) OR (row >= draft.rows) OR (column < 0) OR (column >= draft.columns) THEN Outside(1, draft, row, column) END;
+  k := row * draft.columns + column; IF k >= draft.count THEN Outside(1, draft, row, column) END;
+  p := k DIV draft.unit;
+  IF draft.tray[p].unit = 0 THEN x := Pieces.Word(Store.PieceOf(draft.from, p), k MOD draft.unit)
+  ELSE x := Pieces.Get(draft.tray[p], k MOD draft.unit)
+  END
+RETURN x
+END Get;
+
+(** The next element behind the last one, row by row. It begins a new row when the last
+   is full. So a matrix can grow whose number of rows is not known: Start(0, columns, d). *)
+PROCEDURE Append*(VAR draft: Draft; value: REAL);
+VAR k, p: INTEGER;
+BEGIN
+  IF ~Use(draft) THEN RefuseCall(2, draft) END;
+  IF draft.columns = 0 THEN Mistake.Stop("Draft.Append", "the draft has no columns") END;
+  k := draft.count;
+  IF k = M.MaxElements THEN draft.over := TRUE
+  ELSE
+    IF k = Pieces.Most * draft.unit THEN Grow(draft) END;
+    p := k DIV draft.unit; IF draft.tray[p].unit = 0 THEN Need(draft, p) END;
+    Pieces.Put(draft.tray[p], k MOD draft.unit, value);
+    IF k = draft.rows * draft.columns THEN INC(draft.rows) END;
+    draft.count := k + 1
+  END
+END Append;
+
+(* count of the values, from place at on, to place k of piece p on. Of its own, so that
+   PutRows does not clear this room at each call. *)
+PROCEDURE Stretch(VAR d: Draft; p, k, count: INTEGER; values: ARRAY OF REAL; at: INTEGER);
+VAR cell: Grid.Cell; i: INTEGER;
+BEGIN FOR i := 0 TO count - 1 DO cell[i] := values[at + i] END; Pieces.Write(d.tray[p], k, count, cell) END Stretch;
+
+(** Write count rows, from row start on, out of an array of your own: the element in
+   row i and column j is values[(i - start) * columns + j]. The array may be longer.
+   The way back is Matrix.GetRows. *)
+PROCEDURE PutRows*(VAR draft: Draft; start, count: INTEGER; values: ARRAY OF REAL);
+VAR p, k, at, left, n, i: INTEGER;
+BEGIN
+  IF ~Use(draft) THEN Refuse("Draft.PutRows", draft) END;
+  IF (start < 0) OR (count < 0) OR (start > draft.rows) OR (count > draft.rows - start) THEN
+    Mistake.Stop("Draft.PutRows", Text.FromInt(count) + " rows from row " + Text.FromInt(start) + " are not in a draft of " + Text.FromInt(draft.rows) + " by " + Text.FromInt(draft.columns))
+  END;
+  left := count * draft.columns; at := 0; k := start * draft.columns;
+  IF left > LEN(values) THEN
+    Mistake.Stop("Draft.PutRows", Text.FromInt(count) + " rows are " + Text.FromInt(left) + " elements, and the array has " + Text.FromInt(LEN(values)))
+  ELSIF (left > 0) & (k + left > draft.count) THEN Mistake.Stop("Draft.PutRows", "the last row is not full yet, call Append")
+  END;
+  p := k DIV draft.unit; k := k MOD draft.unit;
+  WHILE left > 0 DO
+    n := Math.Min(Math.Min(left, Pieces.Block), draft.unit - k);
+    IF draft.tray[p].unit = 0 THEN Need(draft, p) END;
+    IF n < Few THEN FOR i := 0 TO n - 1 DO Pieces.Put(draft.tray[p], k + i, values[at + i]) END
+    ELSE Stretch(draft, p, k, n, values, at)
+    END;
+    INC(at, n); DEC(left, n); INC(k, n); IF k = draft.unit THEN k := 0; INC(p) END
+  END
+END PutRows;
+
+(* ---- Closing ---- *)
+
+(** Make the matrix, close the draft and give its memory back. This needs room for two
+   64ths of the matrix, up to a half, besides the draft, and not for a second whole one.
+   TooFew if the last row is not full, TooLarge if Append came beyond
+   Matrix.MaxElements, NoMemory if the system refuses the room. Then result and the
+   draft stay as they were, and the draft is still open. *)
+PROCEDURE Finish*(VAR draft: Draft; VAR result: M.Matrix): INTEGER;
+VAR a: M.Matrix; piece: BYTES; k, status: INTEGER;
+BEGIN
+  IF ~Use(draft) THEN Refuse("Draft.Finish", draft) END;
+  IF draft.over THEN status := TooLarge
+  ELSIF draft.count # draft.rows * draft.columns THEN status := TooFew
+  ELSIF ~Grid.Room(2 * draft.unit) THEN status := NoMemory
+  ELSE
+    status := Ok; M.Zero(draft.rows, draft.columns, a);
+    FOR k := 0 TO Pieces.Most - 1 DO
+      IF draft.tray[k].unit = 0 THEN Store.Settle(a, k, Store.PieceOf(draft.from, k))
+      ELSE Pieces.Lower(draft.tray[k], piece); Pieces.Close(draft.tray[k]); Store.Settle(a, k, piece)
+      END
+    END;
+    Release(draft); result := a
+  END
+RETURN status
+END Finish;
+
+(** Give the draft up without a matrix. Nothing happens if it is not open, or if it went
+   on in a copy of it. *)
+PROCEDURE Drop*(VAR draft: Draft);
+BEGIN IF Mine(draft) THEN Release(draft) END END Drop;
+
+END Numbers.Draft.

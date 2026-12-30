@@ -1,0 +1,98 @@
+MODULE Enclosure;
+(* Whether the neighbours of an inverse enclose the chance. The chance at the neighbours
+   comes from the reference, with 60 digits or more, and not from the library. *)
+IMPORT N := Numbers, D := Numbers.Distributions, S := Numbers.Special, R := Draws, F := Functions, Laws, Samples, Long, Math, Text, IO, C := IO.Console;
+
+CONST Gamma = 5; ChiSquared = 6; Beta = 7; Student = 8; Ratio = 9; Binomial = 10; NegativeBinomial = 11; Poisson = 13; BetaItself = 15; GammaItself = 16;
+
+PROCEDURE Name*(law: INTEGER): STRING;
+VAR s: STRING;
+BEGIN
+  CASE law OF
+    5: s := "Gamma" | 6: s := "ChiSquared" | 7: s := "Beta" | 8: s := "Student" | 9: s := "F" | 10: s := "Binomial" | 11: s := "NegativeBinomial" | 13: s := "Poisson" | 15: s := "InverseBetaP, InverseBetaQ" | 16: s := "InverseGammaP, InverseGammaQ"
+  | 12, 14: s := ""
+  END
+RETURN s
+END Name;
+
+(* A shape: mostly from 1e-6 up, and a third of them down to 1e-150. *)
+PROCEDURE Size(): REAL;
+VAR a: REAL;
+BEGIN IF R.Whole(0, 2) = 0 THEN a := R.Scaled(1.0E-150, 1.0E-6) ELSE a := R.Scaled(1.0E-6, 1.0E+300) END RETURN a END Size;
+
+(* One of the two is small in most cases, and the other anywhere. *)
+PROCEDURE Shapes(VAR a, b: REAL);
+VAR t: REAL;
+BEGIN
+  a := R.Scaled(1.0E-6, 1000.0); b := Size(); IF R.Whole(0, 3) = 0 THEN a := Size(); b := Size() END;
+  IF R.Whole(0, 1) = 0 THEN t := a; a := b; b := t END
+END Shapes;
+
+(* The lower or the upper chance at x. For whole values by the beta and gamma functions. *)
+PROCEDURE Tail(law: INTEGER; a, b, x: REAL; upper: BOOLEAN; VAR r: Long.Number);
+VAR v: F.Value; m, n, u, w, one: Long.Number; old: INTEGER;
+BEGIN
+  IF law >= Binomial THEN
+    old := Long.Exactly(); Long.FromInt(1, one); Long.FromReal(x, n); Long.Add(n, one, n); Long.FromReal(b, u); Long.Subtract(one, u, w); Long.Keep(old);
+    IF law = Poisson THEN Long.FromReal(a, m); F.GammaParts(n, m, u, w)
+    ELSE Long.FromReal(a, m); IF law = Binomial THEN Long.FromReal(a - x, m); F.BetaParts(m, n, w, u, w, u) ELSE F.BetaParts(m, n, u, w, w, u) END
+    END;
+    IF upper THEN Long.Copy(u, r) ELSE Long.Copy(w, r) END
+  ELSE
+    Samples.Put(1, 0, a); Samples.Put(1, 1, b); Samples.Put(1, 2, 0.0); Laws.Law(law, 1 + ORD(upper), x, v); IF v.plain THEN Long.FromReal(v.real, r) ELSE Long.Copy(v.long, r) END
+  END
+END Tail;
+
+(* The sign of the chance at x less p, turned so that it rises with x. *)
+PROCEDURE Side(law: INTEGER; a, b, x, p: REAL; upper: BOOLEAN): INTEGER;
+VAR t, u: Long.Number; s: INTEGER;
+BEGIN
+  Tail(law, a, b, x, upper, t);
+  IF law >= Binomial THEN IF Long.ToReal(t) = p THEN s := 1 ELSE Long.FromReal(p, u); s := Long.Compare(t, u); IF upper THEN s := -s END END      (* the heading speaks of the REAL *)
+  ELSE Long.FromReal(p, u); s := Long.Compare(t, u); IF upper THEN s := -s END
+  END
+RETURN s
+END Side;
+
+PROCEDURE Test*(law, count, seed: INTEGER);
+VAR i, bad, e, edge: INTEGER; a, b, p, x, low, high, before, after: REAL; upper, right: BOOLEAN; d: D.Distribution;
+BEGIN
+  R.Seed(law + 100 * seed); bad := 0; edge := 0;
+  FOR i := 1 TO count DO
+    low := 0.0; high := N.Infinity; upper := ODD(i); p := R.Scaled(1.0E-300, 1.0); IF R.Whole(0, 3) = 0 THEN p := R.Chance() END; a := 0.0; b := 0.0;
+    CASE law OF
+      5: a := Size(); b := R.Scaled(1.0E-6, 1.0E+6); e := D.Gamma(a, b, d)
+    | 6: a := Size(); e := D.ChiSquared(a, d)
+    | 7: Shapes(a, b); e := D.Beta(a, b, d); high := 1.0
+    | 8: a := Size(); e := D.Student(a, d); low := -N.Infinity
+    | 9: Shapes(a, b); e := D.F(a, b, d)
+    | 10: a := FLT(FLOOR(R.Scaled(1.0, 9.0E+15))); b := R.Scaled(1.0E-6, 1.0) * R.Scaled(1.0E-15, 1.0); IF R.Whole(0, 3) = 0 THEN b := 1.0 - b END; IF b = 1.0 THEN b := 0.5 END; e := D.Binomial(FLOOR(a), b, d); high := a
+    | 11: a := Size(); b := R.Scaled(1.0E-100, 1.0); IF R.Whole(0, 1) = 0 THEN a := R.Scaled(1.0E-6, 1000.0) END; e := D.NegativeBinomial(a, b, d)
+    | 13: a := Size(); e := D.Poisson(a, d)
+    | 15: Shapes(a, b); high := 1.0; e := N.Ok
+    | 16: a := Size(); b := 1.0; e := N.Ok
+    END;
+    ASSERT(e = N.Ok);
+    (* A small shape sends most chances to 0: take one that it does not. *)
+    IF law IN {Beta, Ratio, BetaItself, Gamma, ChiSquared, GammaItself} THEN IF ~upper & (a < 0.5) THEN p := Math.Exp(-a * R.Even(0.0, 300.0)) ELSIF upper & (law IN {Beta, Ratio, BetaItself}) & (b < 0.5) THEN p := Math.Exp(-b * R.Even(0.0, 300.0)) END END;
+    IF (law = Student) & (a < 1.0) THEN p := 0.5 * Math.Exp(-a * R.Even(0.0, 300.0)) END;
+    IF law = BetaItself THEN IF upper THEN x := S.InverseBetaQ(a, b, p) ELSE x := S.InverseBetaP(a, b, p) END
+    ELSIF law = GammaItself THEN IF upper THEN x := S.InverseGammaQ(a, p) ELSE x := S.InverseGammaP(a, p) END
+    ELSIF upper THEN x := D.InverseUpper(d, p) ELSE x := D.InverseLower(d, p)
+    END;
+    e := law; IF law = BetaItself THEN e := Beta ELSIF law = GammaItself THEN e := Gamma END;
+    right := (x >= low) & (x <= high);
+    IF right THEN
+      IF law IN {Binomial, NegativeBinomial, Poisson} THEN      (* the least one that reaches the chance *)
+        before := x - 1.0; IF before = x THEN before := N.NextDown(x) END; right := ((x = high) OR (Side(e, a, b, x, p, upper) >= 0)) & ((x = low) OR (Side(e, a, b, before, p, upper) < 0))
+      ELSE
+        before := N.NextDown(x); after := N.NextUp(x); right := ((x = low) OR (before <= low) OR (Side(e, a, b, before, p, upper) <= 0)) & ((x = high) OR (after >= high) OR (Side(e, a, b, after, p, upper) >= 0))
+      END;
+      IF (x = low) OR (x = high) THEN INC(edge) END
+    END;
+    IF ~right THEN INC(bad); IF bad <= 10 THEN ASSERT(C.PrintLine("  wrong: " + (Text.FromReal(a) + (" " + (Text.FromReal(b) + (" " + (Text.FromReal(p) + (" upper " + (Text.FromInt(ORD(upper)) + (" gives " + Text.FromReal(x)))))))))) = IO.Ok) END END
+  END;
+  ASSERT(C.PrintLine(Name(law) + (": " + (Text.FromInt(count) + (" inverses, " + (Text.FromInt(bad) + (" not enclosed, " + (Text.FromInt(edge) + " at an end of the range"))))))) = IO.Ok)
+END Test;
+
+END Enclosure.

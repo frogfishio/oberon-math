@@ -1,0 +1,201 @@
+MODULE Main;
+(* Plain small matrices: zeros and ones, small whole numbers, many zeros, equal lines, too
+   few independent ones, and sides in the image of a or across it. All 512 matrices of
+   zeros and ones with 3 rows, and each 16th with 4, are taken against exact whole numbers.
+   linear-bits has all of them. *)
+IMPORT Math, Text, IO, C := IO.Console, M := Numbers.Matrix, L := Numbers.Linear, S := Numbers.Spectrum, W := Numbers.Internal.Wide;
+
+CONST Most = 6; Unit = 1.1102230246251565E-16; Ok = M.Ok;
+
+TYPE Whole = ARRAY Most, Most OF INTEGER;
+
+VAR errorAt: INTEGER; seed, near: INTEGER; worst: ARRAY 5 OF REAL;        (* of SVD, of its vectors, of the pseudo-inverse, of LeastSquares, of the inverse *)
+
+PROCEDURE Random(n: INTEGER): INTEGER;
+BEGIN seed := (seed * 16807) MOD 2147483647
+RETURN (seed DIV 8) MOD n
+END Random;
+
+PROCEDURE Note(k: INTEGER; x, limit: REAL);
+BEGIN IF ~(x <= worst[k]) THEN worst[k] := x END; ASSERT(x <= limit) END Note;
+
+(* The rank after exact elimination without fractions (Bareiss), and if the matrix is
+   square and of full rank, its determinant *)
+PROCEDURE Exact(given: Whole; m, n: INTEGER; VAR det: INTEGER): INTEGER;
+VAR a: Whole; rank, i, j, k, sign, before, x: INTEGER;
+BEGIN
+  a := given; rank := 0; sign := 1; before := 1;
+  FOR k := 0 TO n - 1 DO
+    i := rank; WHILE (i < m) & (a[Math.Min(i, m - 1), k] = 0) DO INC(i) END;
+    IF i < m THEN
+      IF i # rank THEN sign := -sign; FOR j := 0 TO n - 1 DO x := a[i, j]; a[i, j] := a[rank, j]; a[rank, j] := x END END;
+      FOR i := rank + 1 TO m - 1 DO
+        FOR j := k + 1 TO n - 1 DO a[i, j] := (a[rank, k] * a[i, j] - a[i, k] * a[rank, j]) DIV before END; a[i, k] := 0
+      END;
+      before := a[rank, k]; INC(rank)
+    END
+  END;
+  det := 0; IF (rank = n) & (m = n) THEN det := sign * before END
+RETURN rank
+END Exact;
+
+PROCEDURE Give(a: Whole; m, n: INTEGER; VAR g: M.Matrix);
+VAR i, j: INTEGER;
+BEGIN M.Zero(m, n, g); FOR i := 0 TO m - 1 DO FOR j := 0 TO n - 1 DO M.Set(g, i, j, FLT(a[i, j])) END END END Give;
+
+(* The largest difference of two products *)
+PROCEDURE Apart(a, b, c, d: M.Matrix): REAL;
+VAR x, y: M.Matrix;
+BEGIN M.Multiply(a, b, x); M.Multiply(c, d, y); M.Subtract(x, y, x)
+RETURN M.Largest(x)
+END Apart;
+
+PROCEDURE Singular(a: Whole; m, n: INTEGER);
+VAR g, t, u, s, v, one, x, z: M.Matrix; det, rank, r, k, i, j: INTEGER; size, y: REAL; small: Whole;
+BEGIN
+  Give(a, m, n, g); rank := Exact(a, m, n, det);
+  ASSERT(S.SVD(g, u, s, v) = Ok); k := Math.Min(m, n); size := Unit * FLT(Math.Max(m, n));
+  FOR i := 0 TO k - 1 DO ASSERT((i < rank) = (M.Item(s, i) > 1.0E-9)) END;
+  ASSERT(S.Rank(g, r) = Ok); ASSERT(r = rank);
+  M.FromDiagonal(s, t); M.Multiply(u, t, x); M.Multiply(g, v, z); M.Subtract(x, z, x); IF M.Largest(g) > 0.0 THEN Note(0, M.Largest(x) / size / M.Largest(g), 4.0) END;
+  M.Identity(k, one); M.Transpose(u, t); Note(1, Apart(t, u, one, one) / size, 4.0); M.Transpose(v, t); Note(1, Apart(t, v, one, one) / size, 4.0);
+  ASSERT(S.PseudoInverse(g, x) = Ok); M.Multiply(g, x, z); M.Multiply(z, g, z); M.Subtract(z, g, z); Note(2, M.Largest(z), 1.0E-9);
+  M.Transpose(g, t); M.Multiply(t, g, x); ASSERT(S.Symmetric(x, z, one) = Ok); r := 0; FOR i := 0 TO n - 1 DO IF M.Item(z, i) > 1.0E-9 THEN INC(r) END END; ASSERT(r = rank);
+  IF m = n THEN ASSERT(S.General(g, z, t, one) = Ok) END;
+  IF m = n THEN
+    r := L.Inverse(g, x);
+    IF det = 0 THEN ASSERT(r = L.Singular)
+    ELSE
+      ASSERT(r = Ok); ASSERT(L.Determinant(g) = FLT(det));
+      IF n <= 4 THEN                            (* each element is a smaller determinant by the whole one *)
+        FOR i := 0 TO n - 1 DO FOR j := 0 TO n - 1 DO
+          FOR k := 0 TO n - 2 DO FOR r := 0 TO n - 2 DO small[k, r] := a[k + ORD(k >= i), r + ORD(r >= j)] END END;
+          k := 0; r := Exact(small, n - 1, n - 1, k); IF ODD(i + j) THEN k := -k END; y := FLT(k) / FLT(det); Note(4, ABS(M.Get(x, j, i) - y) / (2.0 * Unit * ABS(y) + 1.0E-28), 1.0)
+        END END
+      END
+    END
+  END
+END Singular;
+
+PROCEDURE Bits(n: INTEGER);
+VAR a: Whole; k, i, j, b, last: INTEGER;
+BEGIN
+  last := 1; FOR i := 1 TO n * n DO last := 2 * last END;
+  FOR k := 0 TO last - 1 DO b := k; FOR i := 0 TO n - 1 DO FOR j := 0 TO n - 1 DO a[i, j] := b MOD 2; b := b DIV 2 END END; IF (n < 4) OR (k MOD 16 = 5) THEN Singular(a, n, n) END END
+END Bits;
+
+(* Many zeros, equal lines, products of rank 1 and 2 *)
+PROCEDURE Some(a, kind, m, n: INTEGER; VAR w: Whole);
+VAR i, j, k: INTEGER; p, q: Whole;
+BEGIN
+  FOR i := 0 TO m - 1 DO FOR j := 0 TO n - 1 DO w[i, j] := Random(2 * a + 1) - a; IF (kind = 1) & (Random(2) = 0) THEN w[i, j] := 0 END END END;
+  IF kind = 2 THEN i := Random(m); k := Random(m); FOR j := 0 TO n - 1 DO w[i, j] := w[k, j] END; j := Random(n); k := Random(n); FOR i := 0 TO m - 1 DO w[i, j] := w[i, k] END
+  ELSIF kind >= 3 THEN
+    p := w; FOR i := 0 TO 1 DO FOR j := 0 TO n - 1 DO q[i, j] := Random(2 * a + 1) - a END END;
+    FOR i := 0 TO m - 1 DO FOR j := 0 TO n - 1 DO w[i, j] := p[i, 0] * q[0, j]; IF kind = 4 THEN w[i, j] := w[i, j] + p[i, Math.Min(1, n - 1)] * q[1, j] END END END
+  END
+END Some;
+
+PROCEDURE Many;
+VAR a, kind, m, n, k: INTEGER; w: Whole;
+BEGIN
+  FOR k := 1 TO 6 DO
+    a := 1; IF k > 2 THEN a := 9 END; IF k > 4 THEN a := 20 END;
+    FOR kind := 0 TO 4 DO FOR m := 1 TO Most DO FOR n := 1 TO Most DO Some(a, kind, m, n, w); Singular(w, m, n) END END END
+  END
+END Many;
+
+(* LeastSquares for whole numbers in a and any b. With the adjoint of the whole matrix
+   a'a the answer is adjoint * (a' b) / determinant, and only a' b needs 32 digits. *)
+PROCEDURE Least(w: Whole; m, n: INTEGER; b: M.Matrix; exact: BOOLEAN);
+VAR g, x: M.Matrix; gram, small: Whole; i, j, k, r, det, status, cofactor: INTEGER; s, t: W.Real; all, bound, sum: REAL; want: ARRAY Most OF REAL;
+BEGIN
+  Give(w, m, n, g);
+  FOR i := 0 TO n - 1 DO FOR j := 0 TO n - 1 DO gram[i, j] := 0; FOR k := 0 TO m - 1 DO gram[i, j] := gram[i, j] + w[k, i] * w[k, j] END END END;
+  status := L.LeastSquares(g, b, x);
+  IF Exact(gram, n, n, det) < n THEN ASSERT(status = L.Singular)
+  ELSE
+    all := 0.0; FOR i := 0 TO n - 1 DO all := all + FLT(gram[i, i]) END;
+    bound := 1.0E-45;                   (* where only zeros of a meet b, something is left of about 1e-60 *)
+    FOR i := 0 TO n - 1 DO
+      W.Set(0.0, 0.0, s); sum := 0.0;
+      FOR j := 0 TO n - 1 DO
+        FOR k := 0 TO n - 2 DO FOR r := 0 TO n - 2 DO small[k, r] := gram[k + ORD(k >= i), r + ORD(r >= j)] END END;
+        cofactor := 1; IF n > 1 THEN r := Exact(small, n - 1, n - 1, cofactor) END; IF ODD(i + j) THEN cofactor := -cofactor END;
+        FOR k := 0 TO m - 1 DO W.Set(M.Item(b, k), 0.0, t); W.MultiplyReal(t, FLT(w[k, j] * cofactor), t); W.Add(s, t, s); sum := sum + ABS(t.hi) END
+      END;
+      W.DivideReal(s, FLT(det), s); want[i] := s.hi; sum := sum / FLT(ABS(det)) * FLT(m) * 7.9E-31 * (1.0 + all * all / FLT(ABS(det))); IF sum > bound THEN bound := sum END
+    END;
+    FOR i := 0 TO n - 1 DO
+      IF status = Ok THEN
+        IF (want[i] # 0.0) & (ABS(want[i]) < 1.0E-12) THEN INC(near) END;
+        IF M.Item(x, i) # want[i] THEN Note(3, ABS(M.Item(x, i) - want[i]) / (ABS(want[i]) * Unit + bound), 1.01) END
+      END
+    END;
+    IF exact THEN ASSERT(status = Ok) END
+  END
+END Least;
+
+(* Sides in the image, across it, and nearly across it *)
+PROCEDURE Sides;
+VAR w: Whole; b: M.Matrix; k, kind, side, m, n, i, j, x, y: INTEGER; p, q: REAL;
+BEGIN
+  FOR k := 1 TO 40 DO
+    FOR kind := 0 TO 2 DO
+      FOR n := 1 TO 3 DO
+        FOR m := n TO 5 DO
+          Some(5, kind, m, n, w);
+          FOR side := 0 TO 3 DO
+            M.Zero(m, 1, b);
+            IF side = 0 THEN FOR j := 0 TO n - 1 DO x := Random(9) - 4; FOR i := 0 TO m - 1 DO M.SetItem(b, i, M.Item(b, i) + FLT(x * w[i, j])) END END
+            ELSIF side = 1 THEN FOR i := 0 TO m - 1 DO M.SetItem(b, i, FLT(Random(19) - 9)) END
+            ELSIF side = 2 THEN                 (* at right angles to column 0, exactly *)
+              IF m > 1 THEN x := Random(m); y := (x + 1) MOD m; M.SetItem(b, x, FLT(w[y, 0])); M.SetItem(b, y, -FLT(w[x, 0])) END
+            ELSE                                (* at right angles to all columns, as well as REALs can *)
+              FOR i := 0 TO m - 1 DO M.SetItem(b, i, FLT(Random(200001) - 100000) / 77777.0) END;
+              FOR x := 1 TO 40 DO FOR j := 0 TO n - 1 DO
+                p := 0.0; q := 0.0; FOR i := 0 TO m - 1 DO p := p + FLT(w[i, j]) * M.Item(b, i); q := q + FLT(w[i, j] * w[i, j]) END;
+                IF q > 0.0 THEN FOR i := 0 TO m - 1 DO M.SetItem(b, i, M.Item(b, i) - p / q * FLT(w[i, j])) END END
+              END END
+            END;
+            Least(w, m, n, b, side < 2)
+          END
+        END
+      END
+    END
+  END
+END Sides;
+
+(* 1 2 3; 2 4 6; 3 6 9 and larger ones like it, with 1 added in some places *)
+PROCEDURE Tables;
+VAR w: Whole; k, i, j, m, n: INTEGER;
+BEGIN
+  FOR k := 0 TO 999 DO
+    m := 2 + Random(Most - 1); n := 2 + Random(Most - 1);
+    FOR i := 0 TO m - 1 DO FOR j := 0 TO n - 1 DO w[i, j] := (i + 1) * (j + 1) + ORD(Random(5) = 0) END END;
+    IF k < 9 THEN m := 3; n := 3; FOR i := 0 TO 2 DO FOR j := 0 TO 2 DO w[i, j] := (i + 1) * (j + 1) + ORD(3 * i + j = k) END END END;
+    Singular(w, m, n)
+  END
+END Tables;
+
+PROCEDURE Found;                                        (* what a review found *)
+VAR a, b, u, s, v, x: M.Matrix;
+BEGIN
+  ASSERT(M.Parse("1 1 1; 1 1 0; 1 1 1", a, errorAt) = Ok); ASSERT(S.SVD(a, u, s, v) = Ok); ASSERT(M.Parse("0 0 1; 0 0 1; -76 0 925", a, errorAt) = Ok); ASSERT(S.SVD(a, u, s, v) = Ok);
+  ASSERT(M.Parse("1 0 1 0; 0 1 0 1; 1 0 1 0; 1 1 0 1", a, errorAt) = Ok); ASSERT(S.Values(a, x) = Ok);
+  ASSERT(M.Parse("0 0 0 1; 0 0 1 0; 1 1 0 0; 1 0 0 0", a, errorAt) = Ok); ASSERT(S.Values(a, x) = Ok);
+  ASSERT(M.Parse("0 0 0 1; 1 1 1 0; 0 1 0 1; 1 0 0 1", a, errorAt) = Ok); ASSERT(S.Values(a, x) = Ok);
+  ASSERT(M.Parse("2; 2; -2", a, errorAt) = Ok); ASSERT(M.Parse("-0.3465676903911999; 2.1204480202963407; 1.7738803299051407", b, errorAt) = Ok);
+  ASSERT(L.LeastSquares(a, b, x) = Ok); ASSERT(M.Item(x, 0) = 2.7755575615628914E-17)
+END Found;
+
+PROCEDURE main*(): INTEGER;
+VAR k: INTEGER; line: STRING;
+BEGIN
+  seed := 5; near := 0; FOR k := 0 TO 4 DO worst[k] := 0.0 END;
+  Found; Bits(1); Bits(2); Bits(3); Many; Tables; Sides; Bits(4);
+  line := "largest: SVD, its vectors, pseudo-inverse, least squares, inverse:"; FOR k := 0 TO 4 DO line := line + (" " + Text.FromReal(worst[k])) END;
+  ASSERT(C.PrintLine(line + ", answers nearly 0: " + Text.FromInt(near)) = IO.Ok); ASSERT(near > 200)
+RETURN 0
+END main;
+END Main.

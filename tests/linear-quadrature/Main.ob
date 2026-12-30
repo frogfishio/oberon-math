@@ -1,0 +1,316 @@
+MODULE Main;
+(* Integrals with known values, and functions made to mislead the estimate. *)
+IMPORT Numbers, Math, F := Numbers.Functions, Q := Numbers.Quadrature, Text, Process, IO, C := IO.Console;
+
+CONST Pi = 3.141592653589793;
+
+TYPE Shape = RECORD (F.Context) kind, calls: INTEGER; at, low, high, last: REAL; seen: ARRAY 400 OF REAL END;
+
+VAR power: REAL;                        (* of the singularity in kind 33; the deviation of the bell in kind 35 *)
+  limits: Q.Limits;                   (* what Try allows *)
+  closest: REAL; most: INTEGER;       (* the largest true error in units of the estimate *)
+
+PROCEDURE Curve(x: REAL; VAR c: F.Context): REAL;
+VAR k, i: INTEGER; y, p: REAL;
+BEGIN
+  k := c(Shape).kind; p := c(Shape).at; INC(c(Shape).calls); y := x;
+  ASSERT((x > c(Shape).low) & (x < c(Shape).high));             (* never at an end, a NaN or an infinity *)
+  IF k = 0 THEN y := Math.Exp(x) ELSIF k = 1 THEN y := Math.Sqrt(x) ELSIF k = 2 THEN y := 1.0 / Math.Sqrt(x) ELSIF k = 3 THEN y := Math.Log(x)
+  ELSIF k = 4 THEN y := 1.0 / (1.0 + 25.0 * x * x) ELSIF k = 5 THEN y := Math.Cos(100.0 * x) ELSIF k = 6 THEN y := Math.Exp(-x * x)
+  ELSIF k = 7 THEN y := Math.Exp(-x) ELSIF k = 8 THEN y := 1.0 / (x * x) ELSIF k = 9 THEN y := ABS(x - 1.0 / 3.0)
+  ELSIF k = 10 THEN y := Math.Exp(-0.9 * Math.Log(x)) ELSIF k = 11 THEN y := 1.0 / (1.0 + x * x)
+  ELSIF k = 12 THEN y := 1.0 / ((x - 0.3) * (x - 0.3) + 1.0E-6) ELSIF k = 13 THEN y := Math.Sin(x) ELSIF k = 14 THEN y := x * x * Math.Exp(-x)
+  ELSIF k = 15 THEN y := 0.0; IF x >= 0.3 THEN y := 1.0 END ELSIF k = 16 THEN y := 0.0
+  ELSIF k = 17 THEN y := Math.Exp(-(x - p) * (x - p) * 1.0E+4)                     (* a spike of the width 0.01 *)
+  ELSIF k = 18 THEN y := Math.Exp(-(x - p) * (x - p) * 1.0E+14)                    (* a spike of the width 1.0E-7 *)
+  (* without a finite integral, or without an absolute one *)
+  ELSIF k = 20 THEN y := 1.0 / x ELSIF k = 21 THEN y := Math.Exp(-1.1 * Math.Log(x)) ELSIF k = 22 THEN y := 1.0
+  ELSIF k = 23 THEN y := Math.Sin(x) / x ELSIF k = 24 THEN y := Math.Sin(1.0 / x) / x ELSIF k = 25 THEN y := 1.0 / x
+  ELSIF k = 34 THEN y := Math.Sin(p * x)
+  ELSIF k = 26 THEN IF x > 0.5 THEN y := Math.Sqrt(-x) END
+  ELSIF k = 28 THEN y := ABS(x - p) ELSIF k = 29 THEN y := FLT(ORD(x >= p)) ELSIF k = 30 THEN y := Math.Sqrt(ABS(x - p)) ELSIF k = 31 THEN y := FLT(ORD(x >= p)) * (x - p) * (x - p)
+  ELSIF k = 32 THEN y := Math.Log(ABS(x - p)) ELSIF k = 33 THEN y := Math.Exp(power * Math.Log(ABS(x - p)))
+  ELSIF k = 35 THEN y := Math.Exp(-0.5 * ((x - p) / power) * ((x - p) / power)) / (power * Math.Sqrt(2.0 * Pi))
+  ELSIF k = 36 THEN y := FLT(ORD(x = p))
+  ELSIF k = 41 THEN y := 0.0; ASSERT(x # c(Shape).last); c(Shape).last := x            (* no place twice in a row *)
+  ELSIF k = 37 THEN y := 0.5 * Math.Exp(-ABS(x - p) / power) / power
+  ELSIF k = 38 THEN y := (Math.Log(x - p) - 10.0) / 0.01; y := Math.Exp(-0.5 * y * y) / (0.01 * Math.Sqrt(2.0 * Pi)) / (x - p)     (* lognormal *)
+  ELSIF k = 39 THEN y := 1.0E+305 * Math.Exp(-0.5 * ((x - p) / power) * ((x - p) / power))
+  ELSIF k = 40 THEN y := 1.0E+305 * (Math.Exp(-0.5 * ((x - p) / power) * ((x - p) / power)) - Math.Exp(-0.5 * ((x + p) / power) * ((x + p) / power)))
+  ELSIF k = 27 THEN                             (* 0 at the first 105 points it is asked for, else 1 *)
+    i := c(Shape).calls - 1; y := 1.0; IF i < 105 THEN c(Shape).seen[i] := x; y := 0.0 END
+  END
+RETURN y
+END Curve;
+
+PROCEDURE Try(kind: INTEGER; at, a, b, tolerance: REAL; VAR r: Q.Integral): INTEGER;
+VAR s: Shape; status: INTEGER;
+BEGIN
+  s.kind := kind; s.at := at; s.last := a; s.low := a; s.high := b; IF a > b THEN s.low := b; s.high := a END; s.calls := 0; r.tolerance := tolerance; r.value := 77.0; status := Q.IntegrateWithin(Curve, s, a, b, limits, r); ASSERT(s.calls <= Math.Max(limits.calls, 0));
+  IF status = Q.Ok THEN ASSERT(Math.IsFinite(r.value) & Math.IsFinite(r.error) & Math.IsFinite(r.size)); ASSERT(r.calls = s.calls); ASSERT((r.error >= 0.0) & (r.tolerance = tolerance)) ELSIF (status = Q.NotSettled) OR (status = Q.Unfinished) THEN ASSERT(r.calls = s.calls); ASSERT(r.value # 77.0); ASSERT((r.error > r.tolerance * r.size) OR (r.calls = 0) OR (r.error = Numbers.Infinity)) ELSE ASSERT(r.value = 77.0) END
+RETURN status
+END Try;
+
+PROCEDURE Known(kind: INTEGER; a, b, want: REAL);
+VAR r: Q.Integral; k: INTEGER; tolerance: REAL;
+BEGIN
+  tolerance := 1.0E-2;
+  FOR k := 1 TO 6 DO
+    ASSERT(Try(kind, 0.0, a, b, tolerance, r) = Q.Ok); ASSERT(ABS(r.value - want) <= r.error); ASSERT(r.error <= tolerance * r.size);
+    IF (tolerance > 1.0E-9) & (r.error > 0.0) & (ABS(r.value - want) / r.error > closest) THEN closest := ABS(r.value - want) / r.error END;
+    IF r.calls > most THEN most := r.calls END; ASSERT(Try(kind, 0.0, b, a, tolerance, r) = Q.Ok); ASSERT(ABS(r.value + want) <= r.error); tolerance := tolerance / 200.0
+  END;
+  ASSERT(Try(kind, 0.0, a, b, 1.0E-13, r) = Q.Ok); ASSERT(ABS(r.value - want) <= r.error); ASSERT((r.size = 0.0) OR (Try(kind, 0.0, a, b, 1.0E-17, r) = Q.NotSettled))
+END Known;
+
+(* A bell curve with this mean and deviation, whose whole area is 1 *)
+PROCEDURE Bell(mean, deviation, a, b: REAL): BOOLEAN;
+VAR r: Q.Integral; status: INTEGER;
+BEGIN power := deviation; status := Try(35, mean, a, b, 0.0, r)
+RETURN (status = Q.Ok) & (ABS(r.value - 1.0) <= r.error + 1.0E-13) & (r.error <= 1.0E-10 * r.size) & (r.calls <= 20000)
+END Bell;
+
+(* Bell curves far from the places that are asked first: all of these gave 0 and Ok once *)
+PROCEDURE Far;
+CONST Infinity = Numbers.Infinity;
+VAR r: Q.Integral; k: INTEGER; x: REAL;
+BEGIN
+  ASSERT(Bell(1990.0, 15.0, -Infinity, Infinity)); ASSERT(Bell(-1990.0, 15.0, -Infinity, Infinity));
+  FOR k := 0 TO 99 DO
+    x := FLT(k * 37 MOD 100) / 100.0;
+    ASSERT(Bell(1000.0 + 1000.0 * x, 10.0, -Infinity, Infinity)); ASSERT(Bell(10000.0 + 40000.0 * x, 1000.0, -Infinity, Infinity));
+    ASSERT(Bell(-1000.0 - 1000.0 * x, 10.0, -Infinity, Infinity));
+    ASSERT(Bell(1000.0 + 1000.0 * x, 5.0, 0.0, Infinity)); ASSERT(Bell(-1000.0 - 1000.0 * x, 5.0, -Infinity, 0.0));
+    ASSERT(Bell(7.0 + 1.0E6 * (1.0 + x), 5000.0, 7.0, Infinity)); ASSERT(Bell(1.0E-6 * (1.0 + x), 5.0E-9, -Infinity, Infinity));
+  END;
+  FOR k := 1 TO 400 DO x := FLT(k) * 0.6180339887498949; x := x - FLT(FLOOR(x)); ASSERT(Bell(1.0 + 8.0 * x, 0.0002, 0.0, 10.0)) END;
+  (* 0 everywhere is still 0. The first look takes 319 calls and the second 1518, 759 on one side, 1000 on a finite range. *)
+  ASSERT(Try(16, 0.0, -Infinity, Infinity, 0.0, r) = Q.Ok); ASSERT((r.value = 0.0) & (r.error = 0.0) & (r.size = 0.0) & (r.calls = 1837));
+  ASSERT(Try(16, 0.0, 0.0, Infinity, 0.0, r) = Q.Ok); ASSERT((r.size = 0.0) & (r.calls = 1078)); ASSERT(Try(16, 0.0, 5.0, Infinity, 0.0, r) = Q.Ok); ASSERT((r.size = 0.0) & (r.calls > 319 + 400) & (r.calls < 1078)); ASSERT(Try(16, 0.0, 5.0, 6.0, 0.0, r) = Q.Ok); ASSERT((r.size = 0.0) & (r.calls = 1319));
+  limits.calls := 1836; ASSERT(Try(16, 0.0, -Infinity, Infinity, 0.0, r) = Q.Unfinished); ASSERT((r.value = 0.0) & (r.error = Infinity) & (r.calls = 319));
+  limits.calls := 1837; ASSERT(Try(16, 0.0, -Infinity, Infinity, 0.0, r) = Q.Ok); power := 10.0; ASSERT(Try(35, 1500.0, -Infinity, Infinity, 0.0, r) = Q.Unfinished); ASSERT(r.error = Infinity); Q.Defaults(limits);
+  (* Not 0 at a single place that is asked, the first of 1000: nothing can be said of the width. *)
+  ASSERT(Try(36, 0.5, 0.0, 1000.0, 0.0, r) # Q.Ok);
+  (* An estimate is not a proof: a bell of 1/2000 of its distance is not seen here, and nor is a second one beside the first places. *)
+  power := 1.0; ASSERT(Try(35, 2000.0, -Infinity, Infinity, 0.0, r) = Q.Ok); ASSERT(r.size = 0.0)
+END Far;
+
+(* The same curve moved along, and ends everywhere. Where the places are too coarse for the curve, the answer says so. *)
+PROCEDURE Shifted;
+CONST Infinity = Numbers.Infinity;
+VAR r: Q.Integral; k, i, status, seed: INTEGER; shift, a, b: REAL;
+
+  PROCEDURE Next(): REAL;
+  BEGIN seed := (seed * 48271) MOD 2147483647
+  RETURN FLT(seed) / 2147483647.0
+  END Next;
+
+  PROCEDURE Size(): REAL;                       (* from 1E-300 to 1E+300 *)
+  RETURN Math.Exp(1380.0 * Next() - 690.0)
+  END Size;
+
+BEGIN
+  (* A value or an error without bound is never Ok. *)
+  power := 1.0E8; ASSERT(Try(39, 1.0E10, -Infinity, Infinity, 0.0, r) = Q.NotSettled); ASSERT(r.error = Infinity); ASSERT(Try(39, 0.0, -Infinity, Infinity, 0.0, r) = Q.NotSettled); ASSERT(r.error = Infinity);
+  ASSERT(Try(40, 1.0E10, -Infinity, Infinity, 0.0, r) = Q.NotSettled); ASSERT(r.error = Infinity);
+  limits.calls := 20000; shift := 0.0;
+  FOR k := 0 TO 3 DO
+    ASSERT(Try(38, shift, shift, Infinity, 0.0, r) = Q.Ok); ASSERT(ABS(r.value - 1.0) <= r.error + 1.0E-11);
+    ASSERT(Try(38, shift, Infinity, shift, 0.0, r) = Q.Ok); ASSERT(ABS(r.value + 1.0) <= r.error + 1.0E-11);
+    power := 1.0E-7;
+    FOR i := 0 TO 14 DO
+      status := Try(35, shift, shift, Infinity, 0.0, r); ASSERT(status # Q.NotFinite); IF status = Q.Ok THEN ASSERT(ABS(r.value - 0.5) <= r.error + 1.0E-9) END;
+      status := Try(37, shift, shift, Infinity, 0.0, r); ASSERT(status # Q.NotFinite); IF status = Q.Ok THEN ASSERT(ABS(r.value - 0.5) <= r.error + 1.0E-9) END;
+      IF (i = 7) & (k < 3) THEN ASSERT(status = Q.Ok) END; power := 10.0 * power
+    END;
+    IF k = 0 THEN shift := 5.0 ELSIF k = 1 THEN shift := 1000.0 ELSE shift := 1.0E+8 END
+  END;
+  (* No range makes it ask at an end or beyond: Curve looks at each place. *)
+  seed := 11; limits.calls := 2000; power := 1.0;
+  FOR k := 0 TO 2999 DO
+    a := Size(); IF ODD(k) THEN a := -a END; b := Size(); IF Next() < 0.5 THEN b := -b END; i := k MOD 6;
+    IF i = 0 THEN b := Infinity ELSIF i = 1 THEN b := -Infinity ELSIF i = 2 THEN b := a; FOR i := 0 TO FLOOR(4.0 * Next()) DO b := Numbers.NextUp(b) END ELSIF i = 3 THEN b := a + ABS(a) * Math.Exp(-36.0 * Next()) END;
+    ASSERT(Try(16, 0.0, a, b, 0.0, r) # Q.NotFinite); ASSERT(Try(37, a, a, b, 0.0, r) # Q.NotFinite)
+  END;
+  (* The distances are measured in units of the end. *)
+  Q.Defaults(limits); ASSERT(Bell(3.0E+40, 2.0E+38, 1.0E+40, Infinity));
+  (* Beside 5 many places are the same REAL. They count once. *)
+  ASSERT(Try(41, 0.0, 5.0, Infinity, 0.0, r) = Q.Ok); ASSERT(Try(41, 0.0, -Infinity, -1.0E+8, 0.0, r) = Q.Ok); ASSERT(Try(41, 0.0, -Infinity, Infinity, 0.0, r) = Q.Ok);
+  (* No REAL lies between 1 and the next one, so nothing is known. *)
+  ASSERT(Try(0, 0.0, 1.0, Numbers.NextUp(1.0), 0.0, r) = Q.NotSettled); ASSERT((r.calls = 0) & (r.value = 0.0) & (r.error = Infinity));
+  Q.Defaults(limits)
+END Shifted;
+
+(* The caller says how many calls are allowed. *)
+PROCEDURE Limits;
+CONST Rate = 102400.0;
+VAR r, s: Q.Integral; want: REAL;
+BEGIN
+  want := (1.0 - Math.Cos(Rate)) / Rate;
+  limits.calls := 100000; ASSERT(Try(34, Rate, 0.0, 1.0, 0.0, r) = Q.Unfinished); ASSERT(r.calls <= 100000); ASSERT(r.calls > 99000); ASSERT(ABS(r.value - want) <= r.error);
+  Q.Defaults(limits); ASSERT(Try(34, Rate, 0.0, 1.0, 0.0, r) = Q.Ok); ASSERT(ABS(r.value - want) <= r.error); ASSERT(r.calls > 200000);
+  limits.calls := 638; ASSERT(Try(34, Rate, 0.0, 1.0, 0.0, r) = Q.Unfinished); ASSERT((r.calls >= 319) & (r.calls <= 638)); limits.calls := 637; ASSERT(Try(0, 0.0, 0.0, 1.0, 0.0, r) = Q.Unfinished); ASSERT(r.calls = 0);
+  limits.calls := 0; ASSERT(Try(0, 0.0, 0.0, 1.0, 0.0, r) = Q.Unfinished); ASSERT((r.calls = 0) & (r.value = 0.0) & (r.error = Numbers.Infinity)); ASSERT(Text.Find(Q.Describe(Q.Unfinished), "limits.calls") > 0);
+  limits.calls := -1; ASSERT(Try(0, 0.0, 0.0, 1.0, 0.0, r) = Q.Unfinished); ASSERT((r.calls = 0) & (r.value = 0.0) & (r.error = Numbers.Infinity)); Q.Defaults(limits);
+  (* A narrow peak at 0.5: the rounded places keep the error where it is, whatever the number of calls. At 0 there is no such thing. *)
+  limits.calls := 20000; ASSERT(Try(18, 0.5, -0.5, 1.5, 0.0, r) = Q.Unfinished); limits.calls := 80000; ASSERT(Try(18, 0.5, -0.5, 1.5, 0.0, s) = Q.Unfinished);
+  ASSERT(ABS(s.error - r.error) < 0.05 * r.error); ASSERT(ABS(s.error / s.size - 6.0E-17 * 0.5 * 1.0E+7) < 0.5E-10); Q.Defaults(limits); ASSERT(Try(18, 0.0, -1.0, 1.0, 0.0, r) = Q.Ok); ASSERT(r.calls < 10000);
+  ASSERT(Try(0, 0.0, 0.0, 1.0, -1.0, r) = Q.InvalidRange); ASSERT(Try(0, 0.0, 0.0, 1.0, Numbers.Infinity - Numbers.Infinity, r) = Q.InvalidRange)
+END Limits;
+
+PROCEDURE All;
+VAR r: Q.Integral; tolerance: REAL; k: INTEGER;
+BEGIN
+  Known(0, 0.0, 1.0, 1.718281828459045); Known(1, 0.0, 1.0, 2.0 / 3.0); Known(2, 0.0, 1.0, 2.0); Known(3, 0.0, 1.0, -1.0); Known(4, -1.0, 1.0, 0.4 * Math.Atan2(5.0, 1.0));
+  Known(5, 0.0, 10.0, Math.Sin(1000.0) / 100.0); Known(6, -Numbers.Infinity, Numbers.Infinity, Math.Sqrt(Pi)); Known(7, 0.0, Numbers.Infinity, 1.0); Known(0, -Numbers.Infinity, 0.0, 1.0);
+  Known(8, 1.0, Numbers.Infinity, 1.0); Known(8, -Numbers.Infinity, -2.0, 0.5); Known(9, 0.0, 1.0, 5.0 / 18.0); Known(10, 0.0, 1.0, 10.0); Known(11, 0.0, Numbers.Infinity, 0.5 * Pi);
+  Known(12, 0.0, 1.0, 1000.0 * (Math.Atan2(700.0, 1.0) + Math.Atan2(300.0, 1.0))); Known(13, -1.0, 1.0, 0.0); Known(14, 0.0, Numbers.Infinity, 2.0); Known(15, 0.0, 1.0, 0.7);
+  Known(6, 30.0, Numbers.Infinity, 0.0); Known(0, -700.0, 1.0, 2.718281828459045);
+  ASSERT(Try(16, 0.0, 0.0, 1.0, 0.0, r) = Q.Ok); ASSERT((r.value = 0.0) & (r.error = 0.0) & (r.size = 0.0));
+  ASSERT(Try(20, 0.0, 2.0, 2.0, 0.0, r) = Q.Ok); ASSERT((r.value = 0.0) & (r.calls = 0));
+  (* Infinite integrals are not given a value, however large the tolerance. *)
+  tolerance := 0.03;
+  FOR k := 1 TO 4 DO
+    ASSERT(Try(20, 0.0, 0.0, 1.0, tolerance, r) = Q.NotSettled); ASSERT(r.error = Numbers.Infinity); ASSERT(Try(21, 0.0, 0.0, 1.0, tolerance, r) = Q.NotSettled); ASSERT(r.error = Numbers.Infinity); ASSERT(Try(22, 0.0, 0.0, Numbers.Infinity, tolerance, r) = Q.NotSettled); ASSERT(r.error = Numbers.Infinity);
+    ASSERT(Try(25, 0.0, 1.0, Numbers.Infinity, tolerance, r) = Q.NotSettled); ASSERT(r.error = Numbers.Infinity); tolerance := tolerance / 100.0
+  END;
+  ASSERT(Try(23, 0.0, 1.0, Numbers.Infinity, 1.0E-6, r) = Q.NotSettled); ASSERT(ABS(r.value - 0.6247132564277136) <= r.error); ASSERT(Try(24, 0.0, 0.0, 1.0, 1.0E-6, r) = Q.NotSettled); ASSERT(ABS(r.value - 0.6247132564277136) <= r.error);
+  (* 0 at each first point: seen, because the halves of a panel ask at others *)
+  ASSERT((Try(27, 0.0, 0.0, 1.0, 1.0E-6, r) # Q.Ok) OR (ABS(r.value - 1.0) <= 0.01));
+  FOR k := 0 TO 99 DO ASSERT(Try(17, FLT(k) / 99.0, -1.0, 2.0, 1.0E-9, r) = Q.Ok); ASSERT(ABS(r.value - 0.01 * Math.Sqrt(Pi)) <= r.error) END;
+  (* An estimate is not a proof: this spike is not seen. A range that ends at it shows it. *)
+  ASSERT(Try(18, 0.4, 0.0, 1.0, 1.0E-9, r) = Q.Ok); ASSERT((r.value < 1.0E-20) & (r.error < 1.0E-20));
+  ASSERT(Try(18, 0.4, 0.4, 0.4001, 1.0E-9, r) = Q.Ok); ASSERT(ABS(r.value - 0.5E-7 * Math.Sqrt(Pi)) <= r.error);
+  ASSERT(Try(26, 0.0, 0.0, 1.0, 0.0, r) = Q.NotFinite); ASSERT(Try(0, 0.0, Numbers.Infinity - Numbers.Infinity, 1.0, 0.0, r) = Q.NotFinite); ASSERT(Try(0, 0.0, 0.0, Numbers.Infinity - Numbers.Infinity, 0.0, r) = Q.NotFinite);
+  ASSERT(Try(0, 0.0, 0.0, 1.0, -1.0, r) = Q.InvalidRange); ASSERT(Try(0, 0.0, 0.0, 1.0, Numbers.Infinity - Numbers.Infinity, r) = Q.InvalidRange)
+END All;
+
+(* Kinks and jumps at 400 places each, where a difference of two rules can be
+   small by chance. *)
+PROCEDURE Broken;
+VAR r: Q.Integral; k, kind, low: INTEGER; p, q, want, tolerance: REAL;
+BEGIN
+  low := 0;
+  FOR kind := 28 TO 31 DO
+    tolerance := 0.03;
+    FOR k := 0 TO 399 DO
+      p := FLT(k * 7919 MOD 400) / 400.0 + 1.0 / 1234.5; q := 1.0 - p;
+      want := 0.5 * (p * p + q * q); IF kind = 29 THEN want := q ELSIF kind = 30 THEN want := 2.0 / 3.0 * (p * Math.Sqrt(p) + q * Math.Sqrt(q)) ELSIF kind = 31 THEN want := q * q * q / 3.0 END;
+      ASSERT(Try(kind, p, 0.0, 1.0, tolerance, r) = Q.Ok); IF ABS(r.value - want) > r.error THEN INC(low) END;
+      tolerance := tolerance / 10.0; IF tolerance < 1.0E-12 THEN tolerance := 0.03 END
+    END
+  END;
+  ASSERT(C.PrintLine("estimates too low: " + Text.FromInt(low) + " of 1600") = IO.Ok); ASSERT(low = 0)
+END Broken;
+
+(* A jump is never taken for a part without bound, however small the tolerance. *)
+PROCEDURE Jumps;
+VAR r: Q.Integral; k: INTEGER; p, tolerance: REAL;
+BEGIN
+  FOR k := 0 TO 399 DO
+    p := FLT(k * 7919 MOD 400) / 400.0 + 1.0 / 1234.5; tolerance := 3.0E-14; IF ODD(k) THEN tolerance := 1.0E-15 END;
+    ASSERT(Try(29, p, 0.0, 1.0, tolerance, r) IN {Q.Ok, Q.NotSettled}); ASSERT(r.error < 1.0E-12); ASSERT(ABS(r.value - (1.0 - p)) <= r.error);
+    (* the smallest error reached, asked for as the tolerance: Try says whether the status fits it *)
+    tolerance := r.error / r.size; ASSERT(Try(29, p, 0.0, 1.0, tolerance, r) IN {Q.Ok, Q.NotSettled}); ASSERT(r.error < 1.0E-12)
+  END
+END Jumps;
+
+(* |x - q|^p, and log|x - q| for p = 0, with q inside the range *)
+PROCEDURE Inside(p, q, a, b, tolerance: REAL): INTEGER;
+VAR r: Q.Integral; want, u, v: REAL; status: INTEGER;
+BEGIN
+  u := q - a; v := b - q;
+  IF p = 0.0 THEN want := u * Math.Log(u) - u + v * Math.Log(v) - v ELSE want := (Math.Exp((p + 1.0) * Math.Log(u)) + Math.Exp((p + 1.0) * Math.Log(v))) / (p + 1.0) END;
+  IF p = 0.0 THEN status := Try(32, q, a, b, tolerance, r) ELSE power := p; status := Try(33, q, a, b, tolerance, r) END;
+  ASSERT((status = Q.Ok) OR (status = Q.NotSettled)); ASSERT(ABS(r.value - want) <= r.error + 2.0E-15 * (1.0 + ABS(want)))
+RETURN status
+END Inside;
+
+PROCEDURE Singular;
+VAR k, seed, settled: INTEGER; p, q, a, b: REAL;
+
+  PROCEDURE Next(): REAL;
+  BEGIN seed := (seed * 48271) MOD 2147483647
+  RETURN FLT(seed) / 2147483647.0
+  END Next;
+
+BEGIN
+  (* the two that showed an estimate 3.8 and 1.33 times too low *)
+  ASSERT(Inside(-0.37261023904485185, 2.9621114307450993, -0.7311308970648742, 3.8262861145702853, 0.0) IN {Q.Ok, Q.NotSettled});
+  ASSERT(Inside(-0.3631522029745005, 0.20267573610709855, -1.2350411818601073, 2.257774172819309, 0.0) IN {Q.Ok, Q.NotSettled});
+  seed := 20261226; settled := 0;
+  FOR k := 0 TO 599 DO
+    a := 4.0 * Next() - 3.0; b := a + 0.5 + 4.5 * Next(); q := a + (b - a) * (0.001 + 0.998 * Next()); p := 0.0; IF k MOD 4 # 0 THEN p := -0.02 - 0.58 * Next() END;
+    IF Inside(p, q, a, b, 0.0) = Q.Ok THEN INC(settled) ELSE ASSERT(p < -0.2) END; ASSERT(Inside(p, q, a, b, 1.0E-3) = Q.Ok)
+  END;
+  ASSERT(C.PrintLine("singular inside: " + Text.FromInt(settled) + " of 600 settled at 1e-10") = IO.Ok)
+END Singular;
+
+(* A narrow peak in the middle of the range, and one that is not there *)
+PROCEDURE Peak(x: REAL): REAL;
+RETURN Math.Exp(-1.0E8 * x * x)
+END Peak;
+
+PROCEDURE Moved(x: REAL): REAL;
+RETURN Math.Exp(-1.0E8 * (x - 0.1) * (x - 0.1))
+END Moved;
+
+PROCEDURE One(x: REAL): REAL;
+RETURN 1.0
+END One;
+
+PROCEDURE Straight(x: REAL): REAL;
+RETURN x
+END Straight;
+
+PROCEDURE Quotient(x: REAL): REAL;                      (* a NaN at 0 *)
+RETURN Math.Sin(x) / x
+END Quotient;
+
+PROCEDURE Pole(x: REAL): REAL;                          (* infinite at 0 *)
+RETURN 1.0 / Math.Sqrt(ABS(x))
+END Pole;
+
+PROCEDURE Middle;
+CONST Area = 1.7724538509055161E-4;             (* the root of pi / 1e8 *)
+VAR r: Q.Integral;
+BEGIN
+  r.tolerance := 1.0E-10;
+  ASSERT(Q.Integrate(Peak, -1.0, 1.0, r) = Q.Ok); ASSERT((ABS(r.value - Area) <= r.error) & (r.error <= 1.0E-10 * Area));
+  ASSERT(Q.Integrate(Peak, -Numbers.Infinity, Numbers.Infinity, r) = Q.Ok); ASSERT((ABS(r.value - Area) <= r.error) & (r.error <= 1.0E-10 * Area));
+  ASSERT(Q.Integrate(Moved, -0.9, 1.1, r) = Q.Ok); ASSERT((ABS(r.value - Area) <= r.error) & (r.error <= 1.0E-10 * Area));
+  ASSERT(Q.Integrate(Quotient, -1.0, 1.0, r) = Q.Ok); ASSERT(ABS(r.value - 1.892166140734366) <= r.error + 1.0E-15);
+  r.tolerance := 1.0E-6; ASSERT(Q.Integrate(Pole, -1.0, 1.0, r) = Q.Ok); ASSERT(ABS(r.value - 4.0) <= r.error)
+END Middle;
+
+(* Integrals near the largest REAL, and beyond it *)
+PROCEDURE Large;
+VAR r: Q.Integral; status: INTEGER;
+BEGIN
+  r.tolerance := 1.0E-10;
+  status := Q.Integrate(One, 0.0, 1.0E308, r); ASSERT((status = Q.Ok) OR (status = Q.NotSettled)); ASSERT(ABS(r.value - 1.0E308) <= r.error); ASSERT(r.error <= 1.0E294);
+  status := Q.Integrate(One, 1.0E308, -0.5E308, r); ASSERT((status = Q.Ok) OR (status = Q.NotSettled)); ASSERT(ABS(r.value + 1.5E308) <= r.error); ASSERT(r.error <= 1.0E294);
+  ASSERT(Q.Integrate(One, -1.0E308, 1.0E308, r) = Q.NotSettled); ASSERT((r.value = Numbers.Infinity) & (r.error = Numbers.Infinity));
+  ASSERT(Q.Integrate(Straight, 0.0, 1.0E200, r) = Q.NotSettled); ASSERT((r.value = Numbers.Infinity) & (r.error = Numbers.Infinity));
+  ASSERT(Q.Integrate(Straight, -1.0E200, 1.0E200, r) = Q.NotSettled); ASSERT((r.value = r.value) & (r.error = Numbers.Infinity))
+END Large;
+
+PROCEDURE Square(x: REAL): REAL;
+RETURN x * x
+END Square;
+
+(* With the word "broken" only that part runs: the estimates that are too low are
+   then counted before anything else can fail. *)
+PROCEDURE main(): INTEGER;
+VAR r: Q.Integral; part: STRING;
+BEGIN
+  Q.Defaults(limits);
+  IF Process.ArgumentCount() > 0 THEN
+    ASSERT(Process.Argument(0, part) = Process.Ok); ASSERT(part = "broken"); Broken
+  ELSE
+    ASSERT(Q.Integrate(Square, 0.0, 3.0, r) = Q.Ok); ASSERT((ABS(r.value - 9.0) <= r.error) & (r.error < 1.0E-14 * 9.0) & (r.calls = 319)); All; Limits; Jumps; Broken; Singular; Middle; Large; Far; Shifted;
+    ASSERT(C.PrintLine("largest true error " + Text.FromReal(closest) + " of the estimate, most calls " + Text.FromInt(most)) = IO.Ok)
+  END
+RETURN 0
+END main;
+END Main.

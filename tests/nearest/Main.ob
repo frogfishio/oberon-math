@@ -1,0 +1,78 @@
+MODULE Main;
+(* NearestFraction against a search of every denominator, in whole numbers only: a REAL is
+   m / 2^k, and p / q is |m q - p 2^k| / (q 2^k) away from it. *)
+IMPORT SYSTEM, N := Numbers, F := Numbers.NearestFraction, Math, Random, Text, IO, C := IO.Console;
+CONST Most = 255;            (* m q stays below 2^61 *)
+VAR cases, ties: INTEGER;
+
+PROCEDURE Less(a, b, c, d: INTEGER): INTEGER;      (* a b against c d: -1, 0 or 1 *)
+VAR p, q, s, t: UINT64; r: INTEGER;
+BEGIN
+  p := SYSTEM.MULHI64(SYSTEM.VAL(UINT64, a), SYSTEM.VAL(UINT64, b)); q := SYSTEM.MULHI64(SYSTEM.VAL(UINT64, c), SYSTEM.VAL(UINT64, d));
+  s := SYSTEM.MUL64(SYSTEM.VAL(UINT64, a), SYSTEM.VAL(UINT64, b)); t := SYSTEM.MUL64(SYSTEM.VAL(UINT64, c), SYSTEM.VAL(UINT64, d));
+  r := 1; IF (p < q) OR (p = q) & (s < t) THEN r := -1 ELSIF (p = q) & (s = t) THEN r := 0 END
+RETURN r
+END Less;
+
+(* The answer for x >= 0. Of equally near ones the first found stays: the smaller
+   denominator, and between two whole numbers the lower. *)
+PROCEDURE Search(x: REAL; largest: INTEGER; VAR above, below: INTEGER; VAR tie: BOOLEAN);
+VAR y: REAL; m, k, one, q, p, d, far, r: INTEGER; half: BOOLEAN;
+BEGIN
+  above := 0; below := 1; tie := FALSE;
+  IF x >= 9007199254740992.0 THEN above := FLOOR(x)            (* 2^53 and up: whole *)
+  ELSIF x >= 0.0009765625 THEN                                 (* 2^-10: k is at most 62 *)
+    y := x; UNPK(y, k); PACK(y, 52); m := FLOOR(y); k := 52 - k;
+    IF k < 0 THEN m := LSL(m, -k); k := 0 END; one := LSL(1, k); far := -1;
+    FOR q := 1 TO largest DO
+      p := m * q DIV one; d := m * q MOD one; half := d = one - d;
+      IF d > one - d THEN INC(p); d := one - d END;
+      IF far < 0 THEN r := -1 ELSE r := Less(d, below, far, q) END;
+      IF r < 0 THEN far := d; above := p; below := q; tie := half
+      ELSIF (r = 0) & (half OR (p * below # above * q)) THEN tie := TRUE
+      END
+    END
+  END                                  (* below 2^-10 no 1 / q with q to 255 is as near as 0 *)
+END Search;
+
+PROCEDURE Check(x: REAL; largest: INTEGER);
+VAR p, q, above, below: INTEGER; tie: BOOLEAN;
+BEGIN
+  Search(x, largest, p, q, tie); INC(cases); IF tie THEN INC(ties) END;
+  above := 5; below := 5; ASSERT(F.Find(x, largest, above, below) = N.Ok);
+  IF (above # p) OR (below # q) THEN ASSERT(C.PrintLine(Text.FromReal(x) + (" " + Text.FromInt(largest))) = IO.Ok) END;
+  ASSERT((above = p) & (below = q));
+  ASSERT(F.Find(-x, largest, above, below) = N.Ok); ASSERT((above = -p) & (below = q))
+END Check;
+
+PROCEDURE main(): INTEGER;
+VAR s: Random.State; i, j, k: INTEGER; x: REAL;
+BEGIN
+  Random.Seed(s, 7);
+  (* A REAL halfway between two best fractions is n + 1 / 2^(k + 1) or n - 1 / 2^(k + 1),
+     and the bound is 2^k: 0 and 1 / 4 are equally near to 1 / 8. *)
+  FOR k := 0 TO 7 DO FOR j := 1 TO 400 DO
+    x := 0.5; PACK(x, -k); IF ~ODD(j) THEN x := -x END; Check(FLT(j DIV 2 * j DIV 4 + 1) + x, LSL(1, k))
+  END END;
+  ASSERT(ties = cases);
+  (* Every j / 256 up to 2 with every bound up to 40. *)
+  FOR j := 0 TO 512 DO FOR k := 1 TO 40 DO Check(FLT(j) / 256.0, k) END END;
+  (* The neighbours of all fractions with small terms, and the fractions as REALs. *)
+  FOR j := 1 TO 40 DO FOR k := 1 TO 40 DO
+    x := FLT(j) / FLT(k); FOR i := 0 TO 3 DO Check(x, 1 + Random.Next(s) MOD Most); Check(N.NextUp(x), k); Check(N.NextDown(x), k) END
+  END END;
+  (* All sizes from 2^-1074 to 2^63, and then the usual ones. *)
+  FOR i := 1 TO 60000 DO
+    x := 1.0 + FLT(Random.Next(s) MOD 4503599627370496) / 4503599627370496.0;
+    IF i MOD 3 = 0 THEN k := Random.Next(s) MOD 1137 - 1074 ELSE k := Random.Next(s) MOD 73 - 11 END;
+    PACK(x, k); Check(x, 1 + Random.Next(s) MOD Most)
+  END;
+  (* Both ends of INTEGER. The least one is a REAL, 2^63 above is not an INTEGER. *)
+  j := 5; k := 5; ASSERT(F.Find(9223372036854775808.0, 3, j, k) = N.TooLarge); ASSERT((j = 5) & (k = 5));
+  ASSERT(F.Find(-9223372036854775808.0, 3, j, k) = N.Ok); ASSERT((j = ORD({63})) & (k = 1));
+  ASSERT(F.Find(N.NextDown(-9223372036854775808.0), 3, j, k) = N.TooLarge);
+  Check(N.MinReal, Most); Check(N.NextDown(9223372036854775808.0), Most); Check(0.0009765625, Most); Check(N.NextDown(0.0009765625), Most);
+  ASSERT(C.PrintLine(Text.FromInt(cases) + (" numbers, " + Text.FromInt(ties) + " halfway")) = IO.Ok)
+RETURN 0
+END main;
+END Main.

@@ -1,0 +1,37 @@
+MODULE Main;
+(* Measures what the README and docs/ACCURACY.md state.
+
+     measure table SHARE             the whole table of docs/ACCURACY.md: 1 with all points, 100 with a hundredth
+     measure accuracy ROW COUNT SEED errors of the functions in row 0 to 27, at COUNT points each
+     measure enclose LAW COUNT SEED  whether the neighbours of each inverse enclose the chance: 5 to 11 and 13
+                                     as numbered in Enclosure, 15 and 16 for Numbers.Special
+     measure tests PART              errors of the approximate p of Numbers.Tests, part 0 to 8
+     measure speed F                 microseconds for a call of function F, numbered in Accuracy
+     measure speeds                  the same for all functions
+     measure logarithm Q             milliseconds for logarithms where a prime below Q divides the order
+     measure factor                  milliseconds for products of two primes near 3e9
+     measure exact                   milliseconds for the exact tests at their limits *)
+IMPORT Accuracy, Enclosure, Approximations, Times, Process, Text, IO, C := IO.Console;
+
+PROCEDURE Number(i: INTEGER; VAR k: INTEGER): BOOLEAN;
+VAR s: STRING; at: INTEGER;
+BEGIN RETURN (Process.Argument(i, s) = Process.Ok) & (Text.ParseInt(s, k, at) = IO.Ok) END Number;
+
+PROCEDURE main(): INTEGER;
+VAR what: STRING; k, count, seed: INTEGER; known: BOOLEAN;
+BEGIN
+  known := (Process.Argument(0, what) = Process.Ok) & (Number(1, k) OR (what = "factor") OR (what = "exact") OR (what = "speeds"));
+  IF known THEN
+    IF what = "accuracy" THEN known := Number(2, count) & Number(3, seed); IF known THEN known := Accuracy.Table(k, count, seed) END
+    ELSIF what = "table" THEN known := Accuracy.Document(k) ELSIF what = "speeds" THEN Accuracy.Speeds
+    ELSIF what = "logarithm" THEN known := (k >= 1000) & (k <= 1000000000000000); IF known THEN Times.Logarithms(k) END
+    ELSIF what = "factor" THEN Times.Factors ELSIF what = "exact" THEN Times.Tests
+    ELSIF what = "enclose" THEN known := Number(2, count) & Number(3, seed) & (k IN {5 .. 11, 13, 15, 16}); IF known THEN Enclosure.Test(k, count, seed) END
+    ELSIF what = "speed" THEN known := Accuracy.Speed(k)
+    ELSE known := (what = "tests") & Approximations.Part(k)
+    END
+  END;
+  IF ~known THEN ASSERT(C.ErrorLine("measure table SHARE | measure accuracy ROW COUNT SEED | measure enclose LAW COUNT SEED | measure tests PART | measure speed F | measure speeds | measure logarithm Q | measure factor | measure exact") = IO.Ok) END
+RETURN ORD(~known)
+END main;
+END Main.

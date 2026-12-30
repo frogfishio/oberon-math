@@ -1,0 +1,294 @@
+MODULE Integrals;
+(* Exact values of the exponential integrals and their kin, of the inverse of w e^w and of the
+   zeta function. The library takes them from a continued fraction, asymptotic series and power
+   series. Here they are integrals, added up over double-exponential places: from 0 to 1 for
+   small arguments, and from 0 to infinity, with nothing that cancels, for the others. *)
+IMPORT Math, L := Long, F := Functions;
+
+CONST
+  Exponential* = 0; Sine* = 2; Cosine* = 3; FresnelSine* = 4; FresnelCosine* = 5; DawsonHere = 6;
+  WaveSine = 10; WaveCosine = 11; TurnSine = 12; TurnCosine = 13; Fall = 14; Rest = 15; DawsonFar = 16;
+  Steps = 64;                          (* to a unit of the variable that is added over *)
+
+TYPE Number = L.Number;
+
+VAR one: Number;
+
+(* sin a and cos a by their series, with the digits that cancel. *)
+PROCEDURE Circle*(a: Number; VAR s, c: Number);
+VAR t, z: Number; k, old, new: INTEGER; y: REAL;
+BEGIN
+  y := ABS(L.ToReal(a)); old := L.limbs; L.Keep(old + 3 + FLOOR(y / 20.0)); new := L.limbs; L.Multiply(a, a, z); L.FromInt(1, t); L.Copy(t, c); L.Copy(a, s); k := 0;
+  REPEAT
+    k := k + 2; L.Multiply(t, z, t); L.Over(t, -k * (k - 1), t); L.Add(c, t, c)
+  UNTIL (L.Sign(t) = 0) OR (FLT(k) > y) & (L.Top(t) < -new);
+  L.FromInt(1, t); k := 1; L.Copy(a, t);
+  REPEAT
+    k := k + 2; L.Multiply(t, z, t); L.Over(t, -k * (k - 1), t); L.Add(s, t, s)
+  UNTIL (L.Sign(t) = 0) OR (FLT(k) > y) & (L.Top(t) < L.Top(s) - new);
+  L.Keep(old)
+END Circle;
+
+(* The function to be integrated over 0 < t < 1. *)
+PROCEDURE Integrand(kind, n: INTEGER; x, t: Number; VAR r: Number);
+VAR a, b, c: Number; i: INTEGER;
+BEGIN
+  CASE kind OF
+    Exponential: L.Multiply(x, t, a); L.Exp(a, r); L.Subtract(r, one, r); L.Divide(r, t, r)      (* (e^(x t) - 1) / t *)
+  | Sine: L.Multiply(x, t, a); Circle(a, b, c); L.Divide(b, t, r)
+  | Cosine: L.Multiply(x, t, a); Circle(a, b, c); L.Subtract(c, one, r); L.Divide(r, t, r)
+  | FresnelSine, FresnelCosine: L.Multiply(x, t, a); L.Multiply(a, a, a); L.Pi(b); L.Multiply(a, b, a); L.Scale(a, -1, a); Circle(a, b, c); IF kind = FresnelSine THEN L.Multiply(b, x, r) ELSE L.Multiply(c, x, r) END
+  | DawsonHere: L.Multiply(t, t, a); L.Subtract(a, one, a); L.Multiply(a, x, a); L.Multiply(a, x, a); F.SafeExp(a, r); L.Multiply(r, x, r)
+  END
+END Integrand;
+
+(* The integral from 0 to 1, over t = 1 / (1 + e^(-2 sinh u)) for equal steps of u. *)
+PROCEDURE Integral(kind, n: INTEGER; x: Number; VAR r: Number);
+VAR u, e, s, c, t, f, w, sum: Number; k: INTEGER;
+BEGIN
+  L.FromInt(0, sum);
+  FOR k := -5 * Steps TO 5 * Steps DO
+    L.FromInt(k, u); L.Over(u, Steps, u); L.Exp(u, e); L.Divide(one, e, f); L.Subtract(e, f, s); L.Add(e, f, c);      (* 2 sinh u, 2 cosh u *)
+    L.Exp(s, e); L.Add(e, one, w); L.Divide(e, w, t); L.Divide(t, w, w); L.Multiply(w, c, w);      (* dt / du = t (1 - t) 2 cosh u *)
+    IF L.Compare(t, one) < 0 THEN Integrand(kind, n, x, t, f); L.Multiply(f, w, f); L.Add(sum, f, sum) END
+  END;
+  L.Over(sum, Steps, r)
+END Integral;
+
+(* The function to be integrated over u > 0. The scale of the places is in m. *)
+PROCEDURE Far(kind: INTEGER; n, x, m, u: Number; VAR r: Number);
+VAR a, b, t: Number;
+BEGIN
+  L.Divide(u, m, t);
+  CASE kind OF
+    WaveSine, WaveCosine:            (* e^-u / (1 + t^2), and t times it *)
+      L.Copy(u, a); L.Negate(a); F.SafeExp(a, r); L.Multiply(t, t, b); L.Add(b, one, b); L.Divide(r, b, r); IF kind = WaveCosine THEN L.Multiply(r, t, r) END
+  | TurnSine, TurnCosine:            (* e^(-u^2) / (1 + t^4), and t^2 times it *)
+      L.Multiply(u, u, a); L.Negate(a); F.SafeExp(a, r); L.Multiply(t, t, b); IF kind = TurnCosine THEN L.Multiply(r, b, r) END; L.Multiply(b, b, b); L.Add(b, one, b); L.Divide(r, b, r)
+  | Fall:                            (* e^(-x t) (1 + t)^-n *)
+      L.Add(t, one, a); L.Ln(a, a); L.Multiply(a, n, a); L.Multiply(x, t, b); L.Add(a, b, a); L.Negate(a); F.SafeExp(a, r)
+  | Rest: L.Multiply(t, t, a); L.Scale(u, 1, b); L.Add(a, b, a); L.Negate(a); F.SafeExp(a, r)             (* e^(-2 u - t^2) *)
+  | DawsonFar:                       (* e^(-2 u + t^2), for x > 40. What lies beyond 400 is below 1e-300. *)
+      IF L.ToReal(u) > 400.0 THEN L.FromInt(0, r) ELSE L.Multiply(t, t, a); L.Scale(u, 1, b); L.Subtract(a, b, a); F.SafeExp(a, r) END
+  END
+END Far;
+
+(* The integral from 0 to infinity, over u = e^(v - e^-v) for equal steps of v. *)
+PROCEDURE FarIntegral(kind: INTEGER; n, x, m: Number; VAR r: Number);
+VAR v, e, u, f, sum: Number; k: INTEGER;
+BEGIN
+  L.FromInt(0, sum);
+  FOR k := -5 * Steps TO 9 * Steps DO
+    L.FromInt(k, v); L.Over(v, Steps, v); L.Negate(v); L.Exp(v, e); L.Add(v, e, u); L.Negate(u); L.Exp(u, u);
+    Far(kind, n, x, m, u, f); L.Multiply(f, u, f); L.Add(e, one, e); L.Multiply(f, e, f); L.Add(sum, f, sum)
+  END;
+  L.Over(sum, Steps, r)
+END FarIntegral;
+
+(* sin and cos of q quarter turns, for q > 0. *)
+PROCEDURE Quarters(q: Number; VAR s, c: Number);
+VAR a, b: Number; k, e, old: INTEGER;
+BEGIN
+  old := L.Exactly(); L.Copy(q, a);
+  WHILE L.Exponent(a) > 52 DO e := L.Exponent(a) - 50; L.Scale(a, -e, b); L.FromInt(L.Floor(b), b); L.Scale(b, e, b); L.Subtract(a, b, a) END;      (* multiples of 4 *)
+  L.Scale(one, -1, b); L.Add(a, b, b); k := L.Floor(b); L.FromInt(k, b); L.Subtract(a, b, a); L.Keep(old);
+  L.Pi(b); L.Multiply(a, b, a); L.Scale(a, -1, a); Circle(a, s, c);
+  IF ODD(k) THEN L.Copy(s, b); L.Copy(c, s); L.Copy(b, c); L.Negate(c) END;
+  IF k MOD 4 >= 2 THEN L.Negate(s); L.Negate(c) END
+END Quarters;
+
+(* The sum of (+-1)^j x^k / (k k!) over k = first, first + step, ... , for j = 0, 1, ... *)
+PROCEDURE Sum(x: Number; first, step: INTEGER; turn: BOOLEAN; VAR r: Number);
+VAR t, u, s: Number; k: INTEGER; y: REAL;
+BEGIN
+  y := ABS(L.ToReal(x)); L.FromInt(1, t); L.FromInt(0, s); k := 0;
+  REPEAT
+    INC(k); L.Multiply(t, x, t); L.Over(t, k, t);
+    IF (k >= first) & ((k - first) MOD step = 0) THEN L.Over(t, k, u); IF turn & ODD((k - first) DIV step) THEN L.Negate(u) END; L.Add(s, u, s) END
+  UNTIL (FLT(k) > y) & (k > first) & ((L.Sign(t) = 0) OR (L.Top(t) < L.Top(s) - L.limbs));
+  L.Copy(s, r)
+END Sum;
+
+(* Euler + ln |x| *)
+PROCEDURE Base(x: Number; VAR r: Number);
+VAR a: Number;
+BEGIN L.Abs(x, a); L.Ln(a, a); F.Euler(r); L.Add(r, a, r) END Base;
+
+(* Ei(x), by the integral up to 2 and the series beyond. *)
+PROCEDURE Ei*(x: REAL; VAR v: F.Value);
+VAR a, b, s: Number; old: INTEGER;
+BEGIN
+  IF F.IsNaN(x) THEN F.Plain(x, v) ELSIF x = 0.0 THEN F.Plain(-L.Infinity(), v) ELSIF x > 720.0 THEN F.Plain(L.Infinity(), v) ELSIF x < -760.0 THEN F.Plain(-0.0, v)
+  ELSE
+    old := L.Digits(100 + FLOOR(0.9 * ABS(x)) + F.Lost(x)); L.FromReal(x, a); Base(a, b);
+    IF (ABS(x) <= 2.0) & (ABS(x) > 1.0E-15) THEN Integral(Exponential, 0, a, s) ELSE Sum(a, 1, 1, FALSE, s) END;
+    L.Add(b, s, s); F.Give(s, v); L.Keep(old)
+  END
+END Ei;
+
+(* Where Ei is 0, by Newton's method. *)
+PROCEDURE EiZero*(VAR r: Number);
+VAR a, b, s: Number; i: INTEGER;
+BEGIN
+  L.FromReal(0.37250741078136663, a);
+  FOR i := 1 TO 4 DO
+    Base(a, b); Integral(Exponential, 0, a, s); L.Add(b, s, s);
+    L.Exp(a, b); L.Divide(s, b, s); L.Multiply(s, a, s); L.Subtract(a, s, a)      (* the slope is e^a / a *)
+  END;
+  L.Copy(a, r)
+END EiZero;
+
+(* E(n, x). Up to n = 100 from E(1) by E(n + 1) = (e^-x - x E(n)) / n with the digits that it
+   loses, and above by the integral of e^(-x t) (1 + t)^-n over t > 0. *)
+PROCEDURE E*(n: INTEGER; x: REAL; VAR v: F.Value);
+VAR a, b, s, e: Number; old, k: INTEGER; w: F.Value;
+BEGIN
+  IF F.IsNaN(x) OR (n < 0) OR (x < 0.0) THEN F.Plain(L.NaN(), v) ELSIF x > 760.0 THEN F.Plain(0.0, v)
+  ELSIF x = 0.0 THEN IF n < 2 THEN F.Plain(L.Infinity(), v) ELSE L.FromInt(n - 1, a); old := L.Digits(80); L.Divide(one, a, a); F.Give(a, v); L.Keep(old) END
+  ELSIF n = 0 THEN old := L.Digits(80 + F.Lost(x)); L.FromReal(x, a); L.Copy(a, b); L.Negate(b); L.Exp(b, b); L.Divide(b, a, a); F.Give(a, v); L.Keep(old)
+  ELSIF n = 1 THEN Ei(-x, w); IF ~w.plain THEN L.Negate(w.long) END; v := w
+  ELSIF n <= 100 THEN
+    old := L.Digits(140 + F.Lost(x) + FLOOR(1.8 * x)); L.FromReal(x, a); L.Copy(a, b); L.Negate(b); L.Exp(b, e); Base(a, s); L.Copy(a, b); L.Negate(b); Sum(b, 1, 1, FALSE, b); L.Add(s, b, s); L.Negate(s);
+    FOR k := 1 TO n - 1 DO L.Multiply(a, s, s); L.Subtract(e, s, s); L.Over(s, k, s) END;
+    F.Give(s, v); L.Keep(old)
+  ELSE
+    old := L.Digits(80); L.FromReal(x, a); L.FromInt(n, s); L.Add(s, a, b); FarIntegral(Fall, s, a, b, e); L.Divide(e, b, e); L.Negate(a); L.Exp(a, a); L.Multiply(e, a, e); F.Give(e, v); L.Keep(old)
+  END
+END E;
+
+(* The integral of sin t / t from x to infinity, or minus that of cos t / t, by f and g, the
+   integrals of e^(-x t) / (1 + t^2) and t e^(-x t) / (1 + t^2) over t > 0. *)
+PROCEDURE Tail(a: Number; sine: BOOLEAN; VAR r: Number);
+VAR s, c, f, g, q: Number; old: INTEGER;
+BEGIN
+  L.Pi(q); L.Divide(a, q, q); L.Scale(q, 1, q); Quarters(q, s, c); old := L.Digits(100);      (* only the angle needs more for a large a *)
+  FarIntegral(WaveSine, one, a, a, f); FarIntegral(WaveCosine, one, a, a, g); L.Keep(old);
+  IF sine THEN L.Multiply(f, c, f); L.Multiply(g, s, g); L.Add(f, g, r) ELSE L.Multiply(f, s, f); L.Multiply(g, c, g); L.Subtract(f, g, r) END; L.Divide(r, a, r)
+END Tail;
+
+PROCEDURE Si*(x: REAL; VAR v: F.Value);
+VAR a, s: Number; old: INTEGER;
+BEGIN
+  IF F.IsNaN(x) OR (x = 0.0) THEN F.Plain(x, v)
+  ELSE
+    old := L.Digits(100 + F.Ahead(F.Smaller(ABS(x), 1.0E+300))); L.FromReal(F.Smaller(ABS(x), 1.0E+300), a);
+    IF ABS(x) > 6.0 THEN Tail(a, TRUE, s); L.Pi(a); L.Scale(a, -1, a); L.Subtract(a, s, s) ELSIF ABS(x) > 1.0E-15 THEN Integral(Sine, 0, a, s) ELSE Sum(a, 1, 2, TRUE, s) END;
+    IF x < 0.0 THEN L.Negate(s) END; F.Give(s, v); L.Keep(old)
+  END
+END Si;
+
+PROCEDURE Ci*(x: REAL; VAR v: F.Value);
+VAR a, b, s: Number; old: INTEGER;
+BEGIN
+  IF F.IsNaN(x) OR (x < 0.0) THEN F.Plain(L.NaN(), v) ELSIF x = 0.0 THEN F.Plain(-L.Infinity(), v) ELSIF x = L.Infinity() THEN F.Plain(0.0, v)
+  ELSE
+    old := L.Digits(100 + 2 * F.Ahead(x)); L.FromReal(x, a);
+    IF x > 6.0 THEN Tail(a, FALSE, s)
+    ELSE Base(a, b); IF x > 1.0E-15 THEN Integral(Cosine, 0, a, s) ELSE Sum(a, 2, 2, TRUE, s); L.Negate(s) END; L.Add(b, s, s)
+    END;
+    F.Give(s, v); L.Keep(old)
+  END
+END Ci;
+
+(* S and C: the integral up to 2. Beyond, with q = pi x^2 / 2, they are 1/2 - f cos q - g sin q
+   and 1/2 + f sin q - g cos q, where f and g are sqrt(2) / pi times the integrals of
+   e^(-q t^2) / (1 + t^4) and t^2 e^(-q t^2) / (1 + t^4) over t > 0. *)
+PROCEDURE Fresnel*(x: REAL; sine: BOOLEAN; VAR v: F.Value);
+VAR a, m, z, t, s, c, f, g: Number; old, i: INTEGER; y: REAL;
+BEGIN
+  y := F.Smaller(ABS(x), 1.0E+60);
+  IF F.IsNaN(x) OR (x = 0.0) THEN F.Plain(x, v)
+  ELSE
+    old := L.Digits(100 + 2 * F.Ahead(y) + 2 * F.Lost(y)); L.FromReal(y, a);
+    IF y > 2.0 THEN
+      L.Multiply(a, a, z); Quarters(z, s, c); L.Pi(t); L.Scale(t, -1, m); L.Sqrt(m, m); L.Multiply(m, a, m); i := L.Digits(100); FarIntegral(TurnSine, one, a, m, f); FarIntegral(TurnCosine, one, a, m, g); L.Keep(i);
+      IF sine THEN L.Multiply(f, c, f); L.Multiply(g, s, g); L.Add(f, g, f); L.Negate(f) ELSE L.Multiply(f, s, f); L.Multiply(g, c, g); L.Subtract(f, g, f) END;
+      L.Divide(f, m, f); L.Divide(f, t, f); L.FromInt(2, t); L.Sqrt(t, t); L.Multiply(f, t, f); L.Scale(one, -1, t); L.Add(f, t, s)
+    ELSIF y > 1.0E-9 THEN IF sine THEN i := FresnelSine ELSE i := FresnelCosine END; Integral(i, 0, a, s)
+    ELSIF sine THEN L.Multiply(a, a, z); L.Multiply(z, a, z); L.Pi(t); L.Multiply(z, t, z); L.Over(z, 6, s); L.Multiply(a, a, z); L.Multiply(z, z, z); L.Multiply(t, t, t); L.Multiply(z, t, z); L.Over(z, 56, z); L.Subtract(one, z, z); L.Multiply(s, z, s)
+    ELSE L.Multiply(a, a, z); L.Pi(t); L.Multiply(z, t, z); L.Multiply(z, z, z); L.Over(z, 40, z); L.Subtract(one, z, z); L.Multiply(z, a, s)      (* the first two terms of each *)
+    END;
+    IF x < 0.0 THEN L.Negate(s) END; F.Give(s, v); L.Keep(old)
+  END
+END Fresnel;
+
+(* e^(x^2) (1 - erf x), by the series of erf, and above 26 by 2 / sqrt(pi) times
+   the integral of e^(-t^2 - 2 x t) over t > 0. *)
+PROCEDURE Scaled*(x: REAL; VAR v: F.Value);
+VAR a, p, q, z: Number; old: INTEGER;
+BEGIN
+  IF F.IsNaN(x) THEN F.Plain(x, v) ELSIF x = L.Infinity() THEN F.Plain(0.0, v) ELSIF x < -30.0 THEN F.Plain(L.Infinity(), v)
+  ELSE
+    old := L.Digits(120); L.FromReal(x, a);
+    IF x <= 26.0 THEN F.ErfParts(a, p, q); old := L.Digits(400); L.Multiply(a, a, z); L.Exp(z, z); L.Multiply(q, z, q); F.Give(q, v)
+    ELSE L.Copy(a, z); FarIntegral(Rest, one, a, a, q); L.Scale(q, 1, q); L.Divide(q, a, q); L.Pi(p); L.Sqrt(p, p); L.Divide(q, p, q); F.Give(q, v)
+    END;
+    L.Keep(old)
+  END
+END Scaled;
+
+(* Dawson's function: the integral up to 3, the alternating series up to 40, and beyond the
+   integral of e^(-2 x t + t^2) over t from 0, where t is the distance from x. *)
+PROCEDURE Dawson*(x: REAL; VAR v: F.Value);
+VAR a, z, t, s: Number; k, old: INTEGER; y: REAL;
+BEGIN
+  y := ABS(x);
+  IF F.IsNaN(x) OR (x = 0.0) THEN F.Plain(x, v) ELSIF y = L.Infinity() THEN F.Plain(1.0 / x, v)
+  ELSIF y > 40.0 THEN old := L.Digits(120); L.FromReal(x, a); L.FromReal(y, a); FarIntegral(DawsonFar, one, a, a, s); L.Divide(s, a, s); IF x < 0.0 THEN L.Negate(s) END; F.Give(s, v); L.Keep(old)
+  ELSE
+    old := L.Digits(120 + FLOOR(y * y)); L.FromReal(x, a);
+    IF (y <= 3.0) & (y > 1.0E-9) THEN Integral(DawsonHere, 0, a, s)
+    ELSE      (* x times the sum of (-2 x^2)^k / (1 3 5 ... (2 k + 1)) *)
+      L.Multiply(a, a, z); L.Scale(z, 1, z); L.Copy(a, t); L.Copy(a, s); k := 0;
+      REPEAT INC(k); L.Multiply(t, z, t); L.Over(t, -(2 * k + 1), t); L.Add(s, t, s) UNTIL (L.Sign(t) = 0) OR (FLT(k) > y * y) & (L.Top(t) < L.Top(s) - L.limbs)
+    END;
+    F.Give(s, v); L.Keep(old)
+  END
+END Dawson;
+
+(* The w with w e^w = x, by halving: only the exponential is needed. *)
+PROCEDURE Lambert*(x: REAL; lower: BOOLEAN; VAR v: F.Value);
+VAR a, low, high, m, t: Number; old, k: INTEGER;
+BEGIN
+  IF F.IsNaN(x) OR (x < -0.36787944117144233) OR lower & (x > 0.0) THEN F.Plain(L.NaN(), v)
+  ELSIF x = -0.36787944117144233 THEN F.Plain(-1.0, v) ELSIF x = 0.0 THEN IF lower THEN F.Plain(-L.Infinity(), v) ELSE F.Plain(x, v) END ELSIF x = L.Infinity() THEN F.Plain(x, v)
+  ELSE
+    old := L.Digits(45 + F.Lost(x)); L.FromReal(x, a); L.FromInt(-1, low); L.FromInt(720, high); k := 160;
+    IF lower THEN L.FromInt(-800, high) ELSIF ABS(x) < 0.3 THEN L.Scale(a, 1, high); L.Scale(a, -1, low); IF x < 0.0 THEN L.Copy(high, m); L.Copy(low, high); L.Copy(m, low) END END;
+    WHILE k > 0 DO      (* w e^w rises from low to high *)
+      L.Add(low, high, m); L.Scale(m, -1, m); L.Exp(m, t); L.Multiply(t, m, t);
+      IF L.Compare(t, a) > 0 THEN L.Copy(m, high) ELSE L.Copy(m, low) END; DEC(k)
+    END;
+    F.Give(low, v); L.Keep(old)
+  END
+END Lambert;
+
+(* zeta(s) or zeta(s) - 1, by the sum of (-1)^k / (k + 1)^s with the weights of Borwein. It
+   holds below 0 too, and is divided by 1 - 2^(1 - s). *)
+PROCEDURE Zeta*(s: REAL; less: BOOLEAN; VAR v: F.Value);
+VAR n, k, old: INTEGER; d, e, t, p, l, sum: Number; y: REAL;
+BEGIN
+  y := ABS(s);
+  IF F.IsNaN(s) OR (s = 1.0) OR (s = -L.Infinity()) THEN F.Plain(L.NaN(), v)
+  ELSIF s > 1200.0 THEN IF less THEN F.Plain(0.0, v) ELSE F.Plain(1.0, v) END
+  ELSIF (s <= -2.0) & F.IsWhole(0.5 * s) THEN IF less THEN F.Plain(-1.0, v) ELSE F.Plain(0.0, v) END
+  ELSIF s < -400.0 THEN IF FLOOR(y) MOD 4 < 2 THEN F.Plain(-L.Infinity(), v) ELSE F.Plain(L.Infinity(), v) END      (* above 1e500, with the sign of -sin(pi y / 2) *)
+  ELSIF y < 1.0E-60 THEN      (* -1 / 2 - s ln(2 pi) / 2, and then terms in s^2 *)
+    old := L.Digits(700); L.Pi(l); L.Scale(l, 1, l); L.Ln(l, l); L.FromReal(s, p); L.Multiply(l, p, l); L.Add(l, one, l); L.Scale(l, -1, l); L.Negate(l); IF less THEN L.Subtract(l, one, l) END; F.Give(l, v); L.Keep(old)
+  ELSE
+    k := 90 + F.Lost(s - 1.0) + F.Lost(s) + F.Ahead(s); IF s > 0.0 THEN k := k + FLOOR(0.31 * y) ELSE k := k + FLOOR(3.0 * y) END;
+    old := L.Digits(2 * k); n := FLOOR(1.4 * FLT(k)) + FLOOR(2.0 * y); IF s > 0.0 THEN n := FLOOR(1.4 * FLT(k)) + 10 END;
+    L.FromReal(s, p); L.FromInt(1, t); L.FromInt(1, d);      (* t = n (n + i - 1)! 4^i / ((n - i)! (2 i)!), whose sum is d *)
+    FOR k := 1 TO n DO L.Times(t, 4 * (n + k - 1) * (n - k + 1), t); L.Over(t, 2 * k * (2 * k - 1), t); L.Add(d, t, d) END;
+    L.Copy(d, e); L.FromInt(0, sum); L.FromInt(1, t);
+    FOR k := 0 TO n - 1 DO      (* the weight is d less the sum up to i = k, over d *)
+      IF k > 0 THEN L.Times(t, 4 * (n + k - 1) * (n - k + 1), t); L.Over(t, 2 * k * (2 * k - 1), t) END; L.Subtract(e, t, e);
+      L.FromInt(k + 1, l); L.Ln(l, l); L.Multiply(l, p, l); L.Negate(l); L.Exp(l, l); L.Multiply(l, e, l); IF ODD(k) THEN L.Negate(l) END; L.Add(sum, l, sum)
+    END;
+    L.Divide(sum, d, sum); L.Subtract(one, p, p); L.FromInt(2, l); L.Ln(l, l); L.Multiply(l, p, l); L.Exp(l, l); L.Subtract(one, l, l); L.Divide(sum, l, sum);
+    IF less THEN L.Subtract(sum, one, sum) END; F.Give(sum, v); L.Keep(old)
+  END
+END Zeta;
+
+BEGIN L.FromInt(1, one)
+END Integrals.

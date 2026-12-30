@@ -1,0 +1,213 @@
+MODULE Numbers.Internal.Dense;
+(* Internal to @oberon/math: polynomials in one variable of a degree below 1024
+   whose coefficients are remainders by a prime p below 2^26, in plain arrays:
+   sums of 1024 products need no reduction, and nothing is on the heap but the
+   table for powers. The prime and the budget are those of the run, as in
+   Numbers.Internal.Modular, which is for larger degrees and primes. *)
+IMPORT Numbers.Internal.Modular;
+
+CONST
+  (* STOPGAP: above the degree, and what is larger goes the slow way of Numbers.Internal.Modular. Arrays in blocks, and a reduction after each 1024 products, replace it; from about there on products must be faster than with the square of the degree as well. *)
+  Size* = 1024;  (* LIMITS.md#degree-of-the-fast-way *)
+  MaxPrime* = 67108863;  (* LIMITS.md#limbs-of-a-long-number *)
+
+TYPE
+  Poly* = RECORD degree*: INTEGER; c*: ARRAY 2 * Size OF INTEGER END;              (* the degree of 0 is -1. LIMITS.md#limbs-of-a-long-number *)
+  Row = RECORD c: ARRAY Size OF INT32 END;
+  Rows* = ARRAY Size OF POINTER TO Row;                (* x^(p i) by a polynomial, for all i below its degree *)
+
+  (* Polynomials with first coefficient 1, which is left out, one after the
+     other in c. The irreducible factors of number i all have the degree each[i]. *)
+  Pieces* = RECORD count*: INTEGER; degree*, each*: ARRAY Size OF INTEGER; c*: ARRAY Size OF INTEGER END;
+
+(* ---- Arithmetic ---- *)
+
+PROCEDURE Trim*(VAR a: Poly; degree: INTEGER);
+BEGIN WHILE (degree >= 0) & (a.c[degree] = 0) DO DEC(degree) END; a.degree := degree
+END Trim;
+
+PROCEDURE Copy*(a: Poly; VAR b: Poly);
+VAR i: INTEGER;
+BEGIN FOR i := 0 TO a.degree DO b.c[i] := a.c[i] END; b.degree := a.degree
+END Copy;
+
+PROCEDURE MakeMonic*(VAR a: Poly; p: INTEGER);
+VAR i, x: INTEGER;
+BEGIN IF a.degree >= 0 THEN x := Modular.Inverse(a.c[a.degree], p); IF x # 1 THEN FOR i := 0 TO a.degree DO a.c[i] := a.c[i] * x MOD p END END END
+END MakeMonic;
+
+(* a := a MOD b, and the quotient. Only the sums at the end are reduced: they
+   stay below Size p^2 < 2^62. *)
+PROCEDURE DivMod*(VAR r: Modular.Run; VAR a: Poly; b: Poly; VAR quotient: Poly);
+VAR i, k, x, inverse, p: INTEGER;
+BEGIN
+  p := r.p; quotient.degree := -1;
+  IF a.degree >= b.degree THEN
+    Modular.Spend(r, (a.degree - b.degree + 1) * (b.degree + 1) DIV 64 + 1); inverse := Modular.Inverse(b.c[b.degree], p); quotient.degree := a.degree - b.degree;
+    FOR k := a.degree - b.degree TO 0 BY -1 DO
+      x := a.c[k + b.degree] MOD p * inverse MOD p; quotient.c[k] := x;
+      IF x # 0 THEN FOR i := 0 TO b.degree DO a.c[k + i] := a.c[k + i] - x * b.c[i] END END
+    END;
+    FOR i := 0 TO b.degree - 1 DO a.c[i] := a.c[i] MOD p END; Trim(a, b.degree - 1)
+  END
+END DivMod;
+
+(* a := a MOD b *)
+PROCEDURE Rest*(VAR r: Modular.Run; VAR a: Poly; b: Poly);
+VAR i, k, x, inverse, p: INTEGER;
+BEGIN
+  p := r.p;
+  IF a.degree >= b.degree THEN
+    Modular.Spend(r, (a.degree - b.degree + 1) * (b.degree + 1) DIV 64 + 1); inverse := 1; IF b.c[b.degree] # 1 THEN inverse := Modular.Inverse(b.c[b.degree], p) END;
+    FOR k := a.degree - b.degree TO 0 BY -1 DO x := a.c[k + b.degree] MOD p * inverse MOD p; IF x # 0 THEN FOR i := 0 TO b.degree - 1 DO a.c[k + i] := a.c[k + i] - x * b.c[i] END END END;
+    FOR i := 0 TO b.degree - 1 DO a.c[i] := a.c[i] MOD p END; Trim(a, b.degree - 1)
+  END
+END Rest;
+
+PROCEDURE Product*(VAR r: Modular.Run; a, b: Poly; VAR result: Poly);               (* another variable than a and b *)
+VAR i, j, x, p: INTEGER;
+BEGIN
+  p := r.p; result.degree := -1;
+  IF (a.degree >= 0) & (b.degree >= 0) THEN
+    Modular.Spend(r, (a.degree + 1) * (b.degree + 1) DIV 64 + 1); FOR i := 0 TO a.degree + b.degree DO result.c[i] := 0 END;
+    FOR i := 0 TO a.degree DO x := a.c[i]; IF x # 0 THEN FOR j := 0 TO b.degree DO result.c[i + j] := result.c[i + j] + x * b.c[j] END END END;
+    FOR i := 0 TO a.degree + b.degree DO result.c[i] := result.c[i] MOD p END; result.degree := a.degree + b.degree
+  END
+END Product;
+
+PROCEDURE GCD*(VAR r: Modular.Run; a, b: Poly; VAR g: Poly);                     (* the greatest common divisor *)
+VAR v: Poly; turn: BOOLEAN; u: Poly;
+BEGIN
+  Copy(a, u); Copy(b, v); turn := FALSE;
+  WHILE (r.stop = 0) & ((~turn & (v.degree >= 0)) OR (turn & (u.degree >= 0))) DO IF turn THEN Rest(r, v, u) ELSE Rest(r, u, v) END; turn := ~turn END;
+  IF turn THEN Copy(v, g) ELSE Copy(u, g) END; MakeMonic(g, r.p)
+END GCD;
+
+(* s and t with s a + t b = 1, for a and b without a common divisor and of degree 1 or more;
+   degree s < degree b and degree t < degree a. *)
+PROCEDURE Bezout*(VAR r: Modular.Run; a, b: Poly; VAR s, t: Poly);
+VAR u, v, w, x, y, z, q: Poly; i, k, factor, p: INTEGER;
+BEGIN
+  p := r.p; Copy(a, u); Copy(b, v); x.degree := 0; x.c[0] := 1; y.degree := -1;            (* u = x a + ... b, v = y a + ... b *)
+  WHILE (r.stop = 0) & (v.degree >= 0) DO
+    DivMod(r, u, v, q); Product(r, q, y, z);                               (* x - q y *)
+    k := x.degree; IF z.degree > k THEN k := z.degree END;
+    FOR i := 0 TO k DO factor := 0; IF i <= x.degree THEN factor := x.c[i] END; IF i <= z.degree THEN factor := factor - z.c[i] END; z.c[i] := factor MOD p END; Trim(z, k);
+    Copy(y, x); Copy(z, y); Copy(u, w); Copy(v, u); Copy(w, v)
+  END;
+  IF r.stop = 0 THEN
+    ASSERT(u.degree = 0); factor := Modular.Inverse(u.c[0], p); FOR i := 0 TO x.degree DO s.c[i] := x.c[i] * factor MOD p END; s.degree := x.degree;
+    Product(r, s, a, z); FOR i := 0 TO z.degree DO z.c[i] := -z.c[i] MOD p END; IF z.degree < 0 THEN z.c[0] := 0; z.degree := 0 END; z.c[0] := (z.c[0] + 1) MOD p; Trim(z, z.degree);
+    DivMod(r, z, b, t); ASSERT((r.stop # 0) OR (z.degree < 0))
+  END
+END Bezout;
+
+(* ---- Factors ---- *)
+
+PROCEDURE FreeRows*(VAR rows: Rows);
+VAR i: INTEGER;
+BEGIN i := 0; WHILE (i < Size) & (rows[ORD(i < Size) * i] # NIL) DO FREE(rows[i]); INC(i) END
+END FreeRows;
+
+(* The table for f with first coefficient 1. *)
+PROCEDURE MakeRows*(VAR r: Modular.Run; f: Poly; VAR rows: Rows);
+VAR i, k, j, n, p, x: INTEGER; c, step, next: Poly;
+BEGIN
+  n := f.degree; p := r.p; c.degree := 0; c.c[0] := 1; i := 0;
+  WHILE (r.stop = 0) & (i < n) DO
+    IF rows[i] = NIL THEN NEW(rows[i]) END;
+    IF rows[i] = NIL THEN r.stop := Modular.OutOfMemory
+    ELSE
+      FOR j := 0 TO c.degree DO rows[i].c[j] := c.c[j] END; FOR j := c.degree + 1 TO n - 1 DO rows[i].c[j] := 0; c.c[j] := 0 END;
+      IF (i = 0) OR (p < 24) THEN                      (* times x, p times *)
+        Modular.Spend(r, p * n DIV 64 + 1);
+        FOR k := 1 TO p DO x := c.c[n - 1]; FOR j := n - 1 TO 1 BY -1 DO c.c[j] := (c.c[j - 1] - x * f.c[j]) MOD p END; c.c[0] := -x * f.c[0] MOD p END; Trim(c, n - 1); IF i = 0 THEN Copy(c, step) END
+      ELSE Product(r, c, step, next); Rest(r, next, f); Copy(next, c)
+      END
+    END;
+    INC(i)
+  END
+END MakeRows;
+
+(* a := a^p by the polynomial of this degree. *)
+PROCEDURE Frobenius(VAR r: Modular.Run; rows: Rows; n: INTEGER; VAR a: Poly);
+VAR sum: ARRAY Size OF INTEGER; i, j, x: INTEGER; row: Row;
+BEGIN
+  Modular.Spend(r, (a.degree + 1) * n DIV 64 + 1);
+  FOR i := 0 TO a.degree DO x := a.c[i]; IF x # 0 THEN row := rows[i]^; FOR j := 0 TO n - 1 DO sum[j] := sum[j] + x * row.c[j] END END END;       (* a copy, because on the heap every use follows the pointer again *)
+  FOR j := 0 TO n - 1 DO a.c[j] := sum[j] MOD r.p END; Trim(a, n - 1)
+END Frobenius;
+
+(* Products of the irreducible factors of f that have the same degree: those of
+   degree d divide x^(p^d) - x, and with it all of a degree that divides d. F has
+   first coefficient 1, and no square as a factor. *)
+PROCEDURE ByDegree*(VAR r: Modular.Run; f: Poly; rows: Rows; VAR pieces: Pieces);
+CONST Block = 4;                    (* so many degrees are looked at together, once small ones are gone. LIMITS.md#two-ways-to-the-same-result *)
+VAR rest, h, k, g, q, all, t: Poly; d, used, i, count: INTEGER; power: ARRAY Block OF Poly;
+
+  PROCEDURE Put(g: Poly; each: INTEGER);
+  VAR i: INTEGER;
+  BEGIN pieces.degree[pieces.count] := g.degree; pieces.each[pieces.count] := each; FOR i := 0 TO g.degree - 1 DO pieces.c[used + i] := g.c[i] END; INC(used, g.degree); INC(pieces.count)
+  END Put;
+
+BEGIN
+  pieces.count := 0; used := 0; Copy(f, rest); h.degree := 1; h.c[1] := 1; d := 0;                (* f has degree 2 or more *)
+  WHILE (r.stop = 0) & (rest.degree > 0) DO
+    IF 2 * (d + 1) > rest.degree THEN Put(rest, rest.degree); rest.degree := 0     (* what is left is irreducible. LIMITS.md#facts-of-mathematics *)
+    ELSE
+      count := 1; IF d >= Block THEN count := Block END;
+      FOR i := 0 TO count - 1 DO
+        Frobenius(r, rows, f.degree, h); Copy(h, k); IF k.degree < 1 THEN k.c[1] := 0; IF k.degree < 0 THEN k.c[0] := 0 END; k.degree := 1 END;
+        k.c[1] := (k.c[1] - 1) MOD r.p; Trim(k, k.degree); Rest(r, k, rest); Copy(k, power[i]); IF i = 0 THEN Copy(k, all) ELSE Product(r, all, k, t); Rest(r, t, rest); Copy(t, all) END
+      END;
+      GCD(r, rest, all, g); i := 0;
+      WHILE (r.stop = 0) & (g.degree > 0) DO           (* some of these degrees are there *)
+        INC(d); IF count > 1 THEN GCD(r, g, power[i], k) ELSE Copy(g, k) END;
+        IF k.degree > 0 THEN Put(k, d); DivMod(r, rest, k, q); Copy(q, rest); DivMod(r, g, k, q); Copy(q, g) END; INC(i)
+      END;
+      INC(d, count - i)
+    END
+  END
+END ByDegree;
+
+(* Split every piece into its irreducible factors. By a factor of degree d, the
+   trace h + h^p + ... + h^(p^(d - 1)) of a polynomial h is one of the numbers from 0 to p - 1,
+   each as often, and its power (p - 1) / 2 is 1 for about half of these. One trace
+   serves all pieces with factors of the same degree. P is odd. *)
+PROCEDURE Separate*(VAR r: Modular.Run; n: INTEGER; rows: Rows; VAR pieces: Pieces);
+VAR at, start, i, e, made: INTEGER; a, trace, g, h, other, t, square: Poly; done: BOOLEAN;
+
+  PROCEDURE Trace(degree: INTEGER);
+  VAR i, k: INTEGER;
+  BEGIN
+    FOR i := 0 TO n - 1 DO r.seed := (r.seed * 48271 + 11) MOD 2147483647; h.c[i] := r.seed DIV 64 MOD r.p; trace.c[i] := h.c[i] END; Trim(h, n - 1);
+    FOR k := 2 TO degree DO Frobenius(r, rows, n, h); FOR i := 0 TO h.degree DO trace.c[i] := (trace.c[i] + h.c[i]) MOD r.p END END; Trim(trace, n - 1)
+  END Trace;
+
+BEGIN
+  done := FALSE;
+  WHILE ~done & (r.stop = 0) DO
+    done := TRUE; at := 0; start := 0; made := 0;
+    WHILE (r.stop = 0) & (at < pieces.count) DO
+      IF pieces.degree[at] > pieces.each[at] THEN
+        done := FALSE; IF made # pieces.each[at] THEN made := pieces.each[at]; Trace(made) END;
+        a.degree := pieces.degree[at]; FOR i := 0 TO a.degree - 1 DO a.c[i] := pieces.c[start + i] END; a.c[a.degree] := 1; Copy(trace, square); Rest(r, square, a);
+        e := (r.p - 1) DIV 2; h.degree := 0; h.c[0] := 1;
+        WHILE e > 0 DO
+          IF ODD(e) THEN Product(r, h, square, t); Rest(r, t, a); Copy(t, h) END; e := e DIV 2;
+          IF e > 0 THEN Product(r, square, square, t); Rest(r, t, a); Copy(t, square) END
+        END;
+        IF h.degree < 0 THEN h.degree := 0; h.c[0] := 0 END; h.c[0] := (h.c[0] - 1) MOD r.p; Trim(h, h.degree); GCD(r, a, h, g);
+        IF (r.stop = 0) & (g.degree > 0) & (g.degree < a.degree) THEN
+          DivMod(r, a, g, other); FOR i := pieces.count TO at + 2 BY -1 DO pieces.degree[i] := pieces.degree[i - 1]; pieces.each[i] := pieces.each[i - 1] END; INC(pieces.count);
+          pieces.degree[at] := g.degree; pieces.degree[at + 1] := other.degree; pieces.each[at + 1] := pieces.each[at];
+          FOR i := 0 TO g.degree - 1 DO pieces.c[start + i] := g.c[i] END; FOR i := 0 TO other.degree - 1 DO pieces.c[start + g.degree + i] := other.c[i] END;
+          INC(start, pieces.degree[at]); INC(at)
+        END
+      END;
+      INC(start, pieces.degree[at]); INC(at)
+    END
+  END
+END Separate;
+
+END Numbers.Internal.Dense.

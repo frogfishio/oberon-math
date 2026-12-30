@@ -1,0 +1,156 @@
+MODULE Numbers.Internal.Arrays;
+(* Internal to @oberon/math: working arrays whose size is known only while the
+   program runs. The language has no such arrays, but a procedure can take an
+   array of any size. So the caller hands over a procedure, and gets it called
+   with arrays from the least of these sizes that is enough. Memory that is
+   never written costs nothing on the systems Oberon runs on. *)
+
+TYPE
+  (* What the procedure needs besides. Extend it. *)
+  Task* = RECORD END;
+  (* The arrays are zero at the start. *)
+  Body* = PROCEDURE(VAR words: ARRAY OF SET; VAR numbers: ARRAY OF INTEGER; VAR raw: ARRAY OF BYTE; VAR task: Task);
+
+  W0 = POINTER TO RECORD a: ARRAY 512 OF SET END; N0 = POINTER TO RECORD a: ARRAY 512 OF INTEGER END; R0 = POINTER TO RECORD a: ARRAY 4096 OF BYTE END;  (* LIMITS.md#sizes-of-working-arrays *)
+  W1 = POINTER TO RECORD a: ARRAY 1024 OF SET END; N1 = POINTER TO RECORD a: ARRAY 1024 OF INTEGER END; R1 = POINTER TO RECORD a: ARRAY 8192 OF BYTE END;  (* LIMITS.md#sizes-of-working-arrays *)
+  W2 = POINTER TO RECORD a: ARRAY 2048 OF SET END; N2 = POINTER TO RECORD a: ARRAY 2048 OF INTEGER END; R2 = POINTER TO RECORD a: ARRAY 16384 OF BYTE END;  (* LIMITS.md#sizes-of-working-arrays *)
+  W3 = POINTER TO RECORD a: ARRAY 4096 OF SET END; N3 = POINTER TO RECORD a: ARRAY 4096 OF INTEGER END; R3 = POINTER TO RECORD a: ARRAY 32768 OF BYTE END;  (* LIMITS.md#sizes-of-working-arrays *)
+  W4 = POINTER TO RECORD a: ARRAY 8192 OF SET END; N4 = POINTER TO RECORD a: ARRAY 8192 OF INTEGER END; R4 = POINTER TO RECORD a: ARRAY 65536 OF BYTE END;  (* LIMITS.md#sizes-of-working-arrays *)
+  W5 = POINTER TO RECORD a: ARRAY 16384 OF SET END; N5 = POINTER TO RECORD a: ARRAY 16384 OF INTEGER END; R5 = POINTER TO RECORD a: ARRAY 131072 OF BYTE END;  (* LIMITS.md#sizes-of-working-arrays *)
+  W6 = POINTER TO RECORD a: ARRAY 32768 OF SET END; N6 = POINTER TO RECORD a: ARRAY 32768 OF INTEGER END; R6 = POINTER TO RECORD a: ARRAY 262144 OF BYTE END;  (* LIMITS.md#sizes-of-working-arrays *)
+  W7 = POINTER TO RECORD a: ARRAY 65536 OF SET END; N7 = POINTER TO RECORD a: ARRAY 65536 OF INTEGER END; R7 = POINTER TO RECORD a: ARRAY 524288 OF BYTE END;  (* LIMITS.md#sizes-of-working-arrays *)
+  W8 = POINTER TO RECORD a: ARRAY 131072 OF SET END; N8 = POINTER TO RECORD a: ARRAY 131072 OF INTEGER END; R8 = POINTER TO RECORD a: ARRAY 1048576 OF BYTE END;  (* LIMITS.md#sizes-of-working-arrays *)
+  W9 = POINTER TO RECORD a: ARRAY 262144 OF SET END; N9 = POINTER TO RECORD a: ARRAY 262144 OF INTEGER END; R9 = POINTER TO RECORD a: ARRAY 2097152 OF BYTE END;  (* LIMITS.md#sizes-of-working-arrays *)
+  W10 = POINTER TO RECORD a: ARRAY 524288 OF SET END; N10 = POINTER TO RECORD a: ARRAY 524288 OF INTEGER END; R10 = POINTER TO RECORD a: ARRAY 4194304 OF BYTE END;  (* LIMITS.md#sizes-of-working-arrays *)
+  W11 = POINTER TO RECORD a: ARRAY 1048576 OF SET END; N11 = POINTER TO RECORD a: ARRAY 1048576 OF INTEGER END; R11 = POINTER TO RECORD a: ARRAY 8388608 OF BYTE END;  (* LIMITS.md#sizes-of-working-arrays *)
+  W12 = POINTER TO RECORD a: ARRAY 2097152 OF SET END; N12 = POINTER TO RECORD a: ARRAY 2097152 OF INTEGER END; R12 = POINTER TO RECORD a: ARRAY 16777216 OF BYTE END;  (* LIMITS.md#sizes-of-working-arrays *)
+  W13 = POINTER TO RECORD a: ARRAY 4194304 OF SET END; N13 = POINTER TO RECORD a: ARRAY 4194304 OF INTEGER END; R13 = POINTER TO RECORD a: ARRAY 33554432 OF BYTE END;  (* LIMITS.md#sizes-of-working-arrays *)
+  W14 = POINTER TO RECORD a: ARRAY 8388608 OF SET END; N14 = POINTER TO RECORD a: ARRAY 8388608 OF INTEGER END; R14 = POINTER TO RECORD a: ARRAY 67108864 OF BYTE END;  (* LIMITS.md#sizes-of-working-arrays *)
+  W15 = POINTER TO RECORD a: ARRAY 16777216 OF SET END; N15 = POINTER TO RECORD a: ARRAY 16777216 OF INTEGER END; R15 = POINTER TO RECORD a: ARRAY 134217728 OF BYTE END;  (* LIMITS.md#sizes-of-working-arrays *)
+  W16 = POINTER TO RECORD a: ARRAY 33554432 OF SET END; N16 = POINTER TO RECORD a: ARRAY 33554432 OF INTEGER END; R16 = POINTER TO RECORD a: ARRAY 268435456 OF BYTE END;  (* LIMITS.md#sizes-of-working-arrays *)
+  W17 = POINTER TO RECORD a: ARRAY 67108864 OF SET END; N17 = POINTER TO RECORD a: ARRAY 67108864 OF INTEGER END; R17 = POINTER TO RECORD a: ARRAY 536870912 OF BYTE END;  (* LIMITS.md#sizes-of-working-arrays *)
+  W18 = POINTER TO RECORD a: ARRAY 134217728 OF SET END; N18 = POINTER TO RECORD a: ARRAY 134217728 OF INTEGER END; R18 = POINTER TO RECORD a: ARRAY 1073741824 OF BYTE END;  (* LIMITS.md#sizes-of-working-arrays *)
+  W19 = POINTER TO RECORD a: ARRAY 268435456 OF SET END; N19 = POINTER TO RECORD a: ARRAY 268435456 OF INTEGER END; R19 = POINTER TO RECORD a: ARRAY 2147483648 OF BYTE END;  (* LIMITS.md#sizes-of-working-arrays *)
+  W20 = POINTER TO RECORD a: ARRAY 536870912 OF SET END; N20 = POINTER TO RECORD a: ARRAY 536870912 OF INTEGER END; R20 = POINTER TO RECORD a: ARRAY 4294967296 OF BYTE END;  (* LIMITS.md#sizes-of-working-arrays *)
+  W21 = POINTER TO RECORD a: ARRAY 1073741824 OF SET END; N21 = POINTER TO RECORD a: ARRAY 1073741824 OF INTEGER END; R21 = POINTER TO RECORD a: ARRAY 8589934592 OF BYTE END;  (* LIMITS.md#sizes-of-working-arrays *)
+  W22 = POINTER TO RECORD a: ARRAY 2147483648 OF SET END; N22 = POINTER TO RECORD a: ARRAY 2147483648 OF INTEGER END; R22 = POINTER TO RECORD a: ARRAY 17179869184 OF BYTE END;  (* LIMITS.md#sizes-of-working-arrays *)
+  W23 = POINTER TO RECORD a: ARRAY 4294967296 OF SET END; N23 = POINTER TO RECORD a: ARRAY 4294967296 OF INTEGER END; R23 = POINTER TO RECORD a: ARRAY 34359738368 OF BYTE END;  (* LIMITS.md#sizes-of-working-arrays *)
+  W24 = POINTER TO RECORD a: ARRAY 8589934592 OF SET END; N24 = POINTER TO RECORD a: ARRAY 8589934592 OF INTEGER END; R24 = POINTER TO RECORD a: ARRAY 68719476736 OF BYTE END;  (* LIMITS.md#sizes-of-working-arrays *)
+  W25 = POINTER TO RECORD a: ARRAY 17179869184 OF SET END; N25 = POINTER TO RECORD a: ARRAY 17179869184 OF INTEGER END; R25 = POINTER TO RECORD a: ARRAY 137438953472 OF BYTE END;  (* LIMITS.md#sizes-of-working-arrays *)
+
+PROCEDURE WithRaw(raw: INTEGER; VAR words: ARRAY OF SET; VAR numbers: ARRAY OF INTEGER; body: Body; VAR task: Task): BOOLEAN;  (* LIMITS.md#sizes-of-working-arrays *)
+VAR small: ARRAY 512 OF BYTE; good: BOOLEAN;
+  r0: R0; r1: R1; r2: R2; r3: R3; r4: R4; r5: R5; r6: R6; r7: R7; r8: R8; r9: R9; r10: R10; r11: R11; r12: R12; r13: R13; r14: R14; r15: R15; r16: R16; r17: R17; r18: R18; r19: R19; r20: R20; r21: R21; r22: R22; r23: R23; r24: R24; r25: R25;
+BEGIN
+  good := FALSE;
+  IF raw <= LEN(small) THEN body(words, numbers, small, task); good := TRUE
+  ELSIF raw <= 4096 THEN NEW(r0); IF r0 # NIL THEN body(words, numbers, r0.a, task); good := TRUE; FREE(r0) END
+  ELSIF raw <= 8192 THEN NEW(r1); IF r1 # NIL THEN body(words, numbers, r1.a, task); good := TRUE; FREE(r1) END
+  ELSIF raw <= 16384 THEN NEW(r2); IF r2 # NIL THEN body(words, numbers, r2.a, task); good := TRUE; FREE(r2) END
+  ELSIF raw <= 32768 THEN NEW(r3); IF r3 # NIL THEN body(words, numbers, r3.a, task); good := TRUE; FREE(r3) END
+  ELSIF raw <= 65536 THEN NEW(r4); IF r4 # NIL THEN body(words, numbers, r4.a, task); good := TRUE; FREE(r4) END
+  ELSIF raw <= 131072 THEN NEW(r5); IF r5 # NIL THEN body(words, numbers, r5.a, task); good := TRUE; FREE(r5) END
+  ELSIF raw <= 262144 THEN NEW(r6); IF r6 # NIL THEN body(words, numbers, r6.a, task); good := TRUE; FREE(r6) END
+  ELSIF raw <= 524288 THEN NEW(r7); IF r7 # NIL THEN body(words, numbers, r7.a, task); good := TRUE; FREE(r7) END
+  ELSIF raw <= 1048576 THEN NEW(r8); IF r8 # NIL THEN body(words, numbers, r8.a, task); good := TRUE; FREE(r8) END
+  ELSIF raw <= 2097152 THEN NEW(r9); IF r9 # NIL THEN body(words, numbers, r9.a, task); good := TRUE; FREE(r9) END
+  ELSIF raw <= 4194304 THEN NEW(r10); IF r10 # NIL THEN body(words, numbers, r10.a, task); good := TRUE; FREE(r10) END
+  ELSIF raw <= 8388608 THEN NEW(r11); IF r11 # NIL THEN body(words, numbers, r11.a, task); good := TRUE; FREE(r11) END
+  ELSIF raw <= 16777216 THEN NEW(r12); IF r12 # NIL THEN body(words, numbers, r12.a, task); good := TRUE; FREE(r12) END
+  ELSIF raw <= 33554432 THEN NEW(r13); IF r13 # NIL THEN body(words, numbers, r13.a, task); good := TRUE; FREE(r13) END
+  ELSIF raw <= 67108864 THEN NEW(r14); IF r14 # NIL THEN body(words, numbers, r14.a, task); good := TRUE; FREE(r14) END
+  ELSIF raw <= 134217728 THEN NEW(r15); IF r15 # NIL THEN body(words, numbers, r15.a, task); good := TRUE; FREE(r15) END
+  ELSIF raw <= 268435456 THEN NEW(r16); IF r16 # NIL THEN body(words, numbers, r16.a, task); good := TRUE; FREE(r16) END
+  ELSIF raw <= 536870912 THEN NEW(r17); IF r17 # NIL THEN body(words, numbers, r17.a, task); good := TRUE; FREE(r17) END
+  ELSIF raw <= 1073741824 THEN NEW(r18); IF r18 # NIL THEN body(words, numbers, r18.a, task); good := TRUE; FREE(r18) END
+  ELSIF raw <= 2147483648 THEN NEW(r19); IF r19 # NIL THEN body(words, numbers, r19.a, task); good := TRUE; FREE(r19) END
+  ELSIF raw <= 4294967296 THEN NEW(r20); IF r20 # NIL THEN body(words, numbers, r20.a, task); good := TRUE; FREE(r20) END
+  ELSIF raw <= 8589934592 THEN NEW(r21); IF r21 # NIL THEN body(words, numbers, r21.a, task); good := TRUE; FREE(r21) END
+  ELSIF raw <= 17179869184 THEN NEW(r22); IF r22 # NIL THEN body(words, numbers, r22.a, task); good := TRUE; FREE(r22) END
+  ELSIF raw <= 34359738368 THEN NEW(r23); IF r23 # NIL THEN body(words, numbers, r23.a, task); good := TRUE; FREE(r23) END
+  ELSIF raw <= 68719476736 THEN NEW(r24); IF r24 # NIL THEN body(words, numbers, r24.a, task); good := TRUE; FREE(r24) END
+  ELSIF raw <= 137438953472 THEN NEW(r25); IF r25 # NIL THEN body(words, numbers, r25.a, task); good := TRUE; FREE(r25) END
+  END
+RETURN good
+END WithRaw;
+
+PROCEDURE WithNumbers(numbers, raw: INTEGER; VAR words: ARRAY OF SET; body: Body; VAR task: Task): BOOLEAN;  (* LIMITS.md#sizes-of-working-arrays *)
+VAR small: ARRAY 64 OF INTEGER; good: BOOLEAN;
+  n0: N0; n1: N1; n2: N2; n3: N3; n4: N4; n5: N5; n6: N6; n7: N7; n8: N8; n9: N9; n10: N10; n11: N11; n12: N12; n13: N13; n14: N14; n15: N15; n16: N16; n17: N17; n18: N18; n19: N19; n20: N20; n21: N21; n22: N22; n23: N23; n24: N24; n25: N25;
+BEGIN
+  good := FALSE;
+  IF numbers <= LEN(small) THEN good := WithRaw(raw, words, small, body, task)
+  ELSIF numbers <= 512 THEN NEW(n0); IF n0 # NIL THEN good := WithRaw(raw, words, n0.a, body, task); FREE(n0) END
+  ELSIF numbers <= 1024 THEN NEW(n1); IF n1 # NIL THEN good := WithRaw(raw, words, n1.a, body, task); FREE(n1) END
+  ELSIF numbers <= 2048 THEN NEW(n2); IF n2 # NIL THEN good := WithRaw(raw, words, n2.a, body, task); FREE(n2) END
+  ELSIF numbers <= 4096 THEN NEW(n3); IF n3 # NIL THEN good := WithRaw(raw, words, n3.a, body, task); FREE(n3) END
+  ELSIF numbers <= 8192 THEN NEW(n4); IF n4 # NIL THEN good := WithRaw(raw, words, n4.a, body, task); FREE(n4) END
+  ELSIF numbers <= 16384 THEN NEW(n5); IF n5 # NIL THEN good := WithRaw(raw, words, n5.a, body, task); FREE(n5) END
+  ELSIF numbers <= 32768 THEN NEW(n6); IF n6 # NIL THEN good := WithRaw(raw, words, n6.a, body, task); FREE(n6) END
+  ELSIF numbers <= 65536 THEN NEW(n7); IF n7 # NIL THEN good := WithRaw(raw, words, n7.a, body, task); FREE(n7) END
+  ELSIF numbers <= 131072 THEN NEW(n8); IF n8 # NIL THEN good := WithRaw(raw, words, n8.a, body, task); FREE(n8) END
+  ELSIF numbers <= 262144 THEN NEW(n9); IF n9 # NIL THEN good := WithRaw(raw, words, n9.a, body, task); FREE(n9) END
+  ELSIF numbers <= 524288 THEN NEW(n10); IF n10 # NIL THEN good := WithRaw(raw, words, n10.a, body, task); FREE(n10) END
+  ELSIF numbers <= 1048576 THEN NEW(n11); IF n11 # NIL THEN good := WithRaw(raw, words, n11.a, body, task); FREE(n11) END
+  ELSIF numbers <= 2097152 THEN NEW(n12); IF n12 # NIL THEN good := WithRaw(raw, words, n12.a, body, task); FREE(n12) END
+  ELSIF numbers <= 4194304 THEN NEW(n13); IF n13 # NIL THEN good := WithRaw(raw, words, n13.a, body, task); FREE(n13) END
+  ELSIF numbers <= 8388608 THEN NEW(n14); IF n14 # NIL THEN good := WithRaw(raw, words, n14.a, body, task); FREE(n14) END
+  ELSIF numbers <= 16777216 THEN NEW(n15); IF n15 # NIL THEN good := WithRaw(raw, words, n15.a, body, task); FREE(n15) END
+  ELSIF numbers <= 33554432 THEN NEW(n16); IF n16 # NIL THEN good := WithRaw(raw, words, n16.a, body, task); FREE(n16) END
+  ELSIF numbers <= 67108864 THEN NEW(n17); IF n17 # NIL THEN good := WithRaw(raw, words, n17.a, body, task); FREE(n17) END
+  ELSIF numbers <= 134217728 THEN NEW(n18); IF n18 # NIL THEN good := WithRaw(raw, words, n18.a, body, task); FREE(n18) END
+  ELSIF numbers <= 268435456 THEN NEW(n19); IF n19 # NIL THEN good := WithRaw(raw, words, n19.a, body, task); FREE(n19) END
+  ELSIF numbers <= 536870912 THEN NEW(n20); IF n20 # NIL THEN good := WithRaw(raw, words, n20.a, body, task); FREE(n20) END
+  ELSIF numbers <= 1073741824 THEN NEW(n21); IF n21 # NIL THEN good := WithRaw(raw, words, n21.a, body, task); FREE(n21) END
+  ELSIF numbers <= 2147483648 THEN NEW(n22); IF n22 # NIL THEN good := WithRaw(raw, words, n22.a, body, task); FREE(n22) END
+  ELSIF numbers <= 4294967296 THEN NEW(n23); IF n23 # NIL THEN good := WithRaw(raw, words, n23.a, body, task); FREE(n23) END
+  ELSIF numbers <= 8589934592 THEN NEW(n24); IF n24 # NIL THEN good := WithRaw(raw, words, n24.a, body, task); FREE(n24) END
+  ELSIF numbers <= 17179869184 THEN NEW(n25); IF n25 # NIL THEN good := WithRaw(raw, words, n25.a, body, task); FREE(n25) END
+  END
+RETURN good
+END WithNumbers;
+
+(* A limit below 0 allows what 0 does: nothing. *)
+PROCEDURE Allowed*(limit: INTEGER): INTEGER;
+BEGIN IF limit < 0 THEN limit := 0 END
+RETURN limit
+END Allowed;
+
+(* Call body with at least so many words, numbers and bytes. FALSE if there is
+   no memory for them. Then body was not called. *)
+PROCEDURE Give*(words, numbers, raw: INTEGER; body: Body; VAR task: Task): BOOLEAN;  (* LIMITS.md#sizes-of-working-arrays *)
+VAR small: ARRAY 64 OF SET; good: BOOLEAN;
+  w0: W0; w1: W1; w2: W2; w3: W3; w4: W4; w5: W5; w6: W6; w7: W7; w8: W8; w9: W9; w10: W10; w11: W11; w12: W12; w13: W13; w14: W14; w15: W15; w16: W16; w17: W17; w18: W18; w19: W19; w20: W20; w21: W21; w22: W22; w23: W23; w24: W24; w25: W25;
+BEGIN
+  good := FALSE;
+  IF words <= LEN(small) THEN good := WithNumbers(numbers, raw, small, body, task)
+  ELSIF words <= 512 THEN NEW(w0); IF w0 # NIL THEN good := WithNumbers(numbers, raw, w0.a, body, task); FREE(w0) END
+  ELSIF words <= 1024 THEN NEW(w1); IF w1 # NIL THEN good := WithNumbers(numbers, raw, w1.a, body, task); FREE(w1) END
+  ELSIF words <= 2048 THEN NEW(w2); IF w2 # NIL THEN good := WithNumbers(numbers, raw, w2.a, body, task); FREE(w2) END
+  ELSIF words <= 4096 THEN NEW(w3); IF w3 # NIL THEN good := WithNumbers(numbers, raw, w3.a, body, task); FREE(w3) END
+  ELSIF words <= 8192 THEN NEW(w4); IF w4 # NIL THEN good := WithNumbers(numbers, raw, w4.a, body, task); FREE(w4) END
+  ELSIF words <= 16384 THEN NEW(w5); IF w5 # NIL THEN good := WithNumbers(numbers, raw, w5.a, body, task); FREE(w5) END
+  ELSIF words <= 32768 THEN NEW(w6); IF w6 # NIL THEN good := WithNumbers(numbers, raw, w6.a, body, task); FREE(w6) END
+  ELSIF words <= 65536 THEN NEW(w7); IF w7 # NIL THEN good := WithNumbers(numbers, raw, w7.a, body, task); FREE(w7) END
+  ELSIF words <= 131072 THEN NEW(w8); IF w8 # NIL THEN good := WithNumbers(numbers, raw, w8.a, body, task); FREE(w8) END
+  ELSIF words <= 262144 THEN NEW(w9); IF w9 # NIL THEN good := WithNumbers(numbers, raw, w9.a, body, task); FREE(w9) END
+  ELSIF words <= 524288 THEN NEW(w10); IF w10 # NIL THEN good := WithNumbers(numbers, raw, w10.a, body, task); FREE(w10) END
+  ELSIF words <= 1048576 THEN NEW(w11); IF w11 # NIL THEN good := WithNumbers(numbers, raw, w11.a, body, task); FREE(w11) END
+  ELSIF words <= 2097152 THEN NEW(w12); IF w12 # NIL THEN good := WithNumbers(numbers, raw, w12.a, body, task); FREE(w12) END
+  ELSIF words <= 4194304 THEN NEW(w13); IF w13 # NIL THEN good := WithNumbers(numbers, raw, w13.a, body, task); FREE(w13) END
+  ELSIF words <= 8388608 THEN NEW(w14); IF w14 # NIL THEN good := WithNumbers(numbers, raw, w14.a, body, task); FREE(w14) END
+  ELSIF words <= 16777216 THEN NEW(w15); IF w15 # NIL THEN good := WithNumbers(numbers, raw, w15.a, body, task); FREE(w15) END
+  ELSIF words <= 33554432 THEN NEW(w16); IF w16 # NIL THEN good := WithNumbers(numbers, raw, w16.a, body, task); FREE(w16) END
+  ELSIF words <= 67108864 THEN NEW(w17); IF w17 # NIL THEN good := WithNumbers(numbers, raw, w17.a, body, task); FREE(w17) END
+  ELSIF words <= 134217728 THEN NEW(w18); IF w18 # NIL THEN good := WithNumbers(numbers, raw, w18.a, body, task); FREE(w18) END
+  ELSIF words <= 268435456 THEN NEW(w19); IF w19 # NIL THEN good := WithNumbers(numbers, raw, w19.a, body, task); FREE(w19) END
+  ELSIF words <= 536870912 THEN NEW(w20); IF w20 # NIL THEN good := WithNumbers(numbers, raw, w20.a, body, task); FREE(w20) END
+  ELSIF words <= 1073741824 THEN NEW(w21); IF w21 # NIL THEN good := WithNumbers(numbers, raw, w21.a, body, task); FREE(w21) END
+  ELSIF words <= 2147483648 THEN NEW(w22); IF w22 # NIL THEN good := WithNumbers(numbers, raw, w22.a, body, task); FREE(w22) END
+  ELSIF words <= 4294967296 THEN NEW(w23); IF w23 # NIL THEN good := WithNumbers(numbers, raw, w23.a, body, task); FREE(w23) END
+  ELSIF words <= 8589934592 THEN NEW(w24); IF w24 # NIL THEN good := WithNumbers(numbers, raw, w24.a, body, task); FREE(w24) END
+  ELSIF words <= 17179869184 THEN NEW(w25); IF w25 # NIL THEN good := WithNumbers(numbers, raw, w25.a, body, task); FREE(w25) END
+  END
+RETURN good
+END Give;
+END Numbers.Internal.Arrays.

@@ -1,0 +1,273 @@
+(** Statistics of values that arrive one by one and are not kept. A Summary is a
+   plain value: a new one is empty, it may be assigned, and two of them merge into
+   the summary of all their values. Numbers.Statistics offers the same for arrays.
+
+   Sample... estimates the property of the population the values were drawn from,
+   and so divides by count - 1. Population... takes the values as the whole
+   population and divides by count.
+
+   Every result comes with a status. TooFew: more values are needed. NotFinite: a
+   NaN or an infinity was added. Undefined: the values are all equal, so there is
+   no shape. TooLarge: the result exceeds the REALs. On failure the result
+   variable stays as it was. *)
+MODULE Numbers.Running;
+IMPORT Math, N := Numbers, W := Numbers.Internal.Wide, Sums := Numbers.Internal.ExactSum;
+
+TYPE
+  (* The moments are about the running mean, by the updating formulas of Welford
+     and Pebay with 32 digits. The mean is kept as its distance from the first
+     value, which is exact for each value and small when the values lie close
+     together. All are scaled by 2^-power, so that no value exceeds 1 and no
+     moment overflows. *)
+  (** What is known of the values added so far. Its size does not grow with them. A new one is empty. *)
+  Summary* = RECORD
+    count, power: INTEGER;
+    broken: BOOLEAN;                   (* a value was not finite *)
+    first, least, greatest: REAL;
+    total: Sums.Sum;                   (* exact *)
+    offset, m2, m3, m4: W.Real         (* offset is mean - first *)
+  END;
+
+(** Make s empty again. *)
+PROCEDURE Reset*(VAR s: Summary);
+VAR empty: Summary;
+BEGIN s := empty END Reset;
+
+(* Change the scale so that values up to size fit. *)
+PROCEDURE Fit(VAR s: Summary; power: INTEGER);
+VAR d: INTEGER;
+BEGIN
+  d := s.power - power; s.power := power;
+  W.Scale(s.offset, d); W.Scale(s.m2, 2 * d); W.Scale(s.m3, 3 * d); W.Scale(s.m4, 4 * d)
+END Fit;
+
+(* The power of two just above |x|, for x # 0. *)
+PROCEDURE PowerAbove(x: REAL): INTEGER;
+VAR n: INTEGER;
+BEGIN UNPK(x, n) RETURN n + 1 END PowerAbove;
+
+(* x - first, scaled. *)
+PROCEDURE FromFirst(s: Summary; x: REAL; VAR d: W.Real);
+VAR y: REAL;
+BEGIN y := -s.first; PACK(x, -s.power); PACK(y, -s.power); W.Sum(x, y, d) END FromFirst;
+
+(* A summary that has seen only zeros has no scale of its own. *)
+PROCEDURE Blank(s: Summary): BOOLEAN;
+BEGIN RETURN (s.least = 0.0) & (s.greatest = 0.0) END Blank;
+
+(** Add one value. A NaN or an infinity is counted, and every result is NotFinite from then on. *)
+PROCEDURE Add*(VAR s: Summary; x: REAL);
+VAR d, dn, dn2, t, u, v: W.Real; n: INTEGER;
+BEGIN
+  INC(s.count);
+  IF ~Math.IsFinite(x) THEN s.broken := TRUE
+  ELSE
+    Sums.Add(s.total, x);
+    IF s.count = 1 THEN s.first := x END;
+    IF x # 0.0 THEN
+      n := PowerAbove(x);
+      IF Blank(s) THEN s.power := n ELSIF n > s.power THEN Fit(s, n) END
+    END;
+    IF (s.count = 1) OR (x < s.least) THEN s.least := x END;
+    IF (s.count = 1) OR (x > s.greatest) THEN s.greatest := x END;
+    n := s.count; FromFirst(s, x, d); W.Subtract(d, s.offset, d); W.DivideReal(d, FLT(n), dn);
+    W.Multiply(dn, dn, dn2); W.Multiply(d, dn, t); W.MultiplyReal(t, FLT(n - 1), t);
+    (* m4 := m4 + t dn^2 ((n - 1) (n - 2) + 1) + 6 dn^2 m2 - 4 dn m3 *)
+    W.Product(FLT(n - 1), FLT(n - 2), u); W.AddReal(u, 1.0, u);
+    W.Multiply(u, dn2, u); W.Multiply(u, t, u); W.Add(s.m4, u, s.m4);
+    W.Multiply(dn2, s.m2, u); W.MultiplyReal(u, 6.0, u); W.Add(s.m4, u, s.m4);
+    W.Multiply(dn, s.m3, u); W.MultiplyReal(u, -4.0, u); W.Add(s.m4, u, s.m4);
+    (* m3 := m3 + t dn (n - 2) - 3 dn m2 *)
+    W.Multiply(t, dn, u); W.MultiplyReal(u, FLT(n - 2), u);
+    W.Multiply(dn, s.m2, v); W.MultiplyReal(v, -3.0, v);
+    W.Add(u, v, u); W.Add(s.m3, u, s.m3);
+    W.Add(s.m2, t, s.m2); W.Add(s.offset, dn, s.offset)
+  END
+END Add;
+
+(** Add everything that t holds. t keeps its value and may be s itself. *)
+PROCEDURE Merge*(VAR s: Summary; t: Summary);
+VAR a, b: Summary; d, d2, fa, fb, u, v, w: W.Real; n, power: INTEGER;
+BEGIN
+  IF t.count > 0 THEN
+    IF s.count = 0 THEN s := t
+    ELSE
+      a := s; b := t; n := a.count + b.count; power := Math.Max(a.power, b.power);
+      IF Blank(a) THEN power := b.power ELSIF Blank(b) THEN power := a.power END;
+      Fit(a, power); Fit(b, power);
+      s.count := n; s.power := power; s.broken := a.broken OR b.broken;
+      IF b.least < a.least THEN s.least := b.least END;
+      IF b.greatest > a.greatest THEN s.greatest := b.greatest END;
+      Sums.Merge(s.total, b.total);
+      (* The shares fa and fb of the counts, and the distance d of the means. *)
+      W.Ratio(FLT(a.count), FLT(n), fa); W.Ratio(FLT(b.count), FLT(n), fb);
+      FromFirst(s, b.first, u); W.Add(b.offset, u, d); W.Subtract(d, a.offset, d); W.Multiply(d, d, d2);
+      W.Multiply(d2, fb, u); W.MultiplyReal(u, FLT(a.count), u);
+      W.Add(a.m2, b.m2, s.m2); W.Add(s.m2, u, s.m2);
+      (* d^3 na fb (fa - fb) + 3 d (fa b2 - fb a2) *)
+      W.Subtract(fa, fb, v); W.Multiply(v, d, v); W.Multiply(v, u, v);
+      W.Add(a.m3, b.m3, s.m3); W.Add(s.m3, v, s.m3);
+      W.Multiply(fa, b.m2, v); W.Multiply(fb, a.m2, w); W.Subtract(v, w, v);
+      W.Multiply(v, d, v); W.MultiplyReal(v, 3.0, v); W.Add(s.m3, v, s.m3);
+      (* d^4 na fb (1 - 3 fa fb) + 6 d^2 (fa^2 b2 + fb^2 a2) + 4 d (fa b3 - fb a3) *)
+      W.Multiply(fa, fb, v); W.MultiplyReal(v, -3.0, v); W.AddReal(v, 1.0, v);
+      W.Multiply(v, d2, v); W.Multiply(v, u, v);
+      W.Add(a.m4, b.m4, s.m4); W.Add(s.m4, v, s.m4);
+      W.Multiply(fa, fa, v); W.Multiply(v, b.m2, v);
+      W.Multiply(fb, fb, w); W.Multiply(w, a.m2, w); W.Add(v, w, v);
+      W.Multiply(v, d2, v); W.MultiplyReal(v, 6.0, v); W.Add(s.m4, v, s.m4);
+      W.Multiply(fa, b.m3, v); W.Multiply(fb, a.m3, w); W.Subtract(v, w, v);
+      W.Multiply(v, d, v); W.MultiplyReal(v, 4.0, v); W.Add(s.m4, v, s.m4);
+      W.Multiply(d, fb, v); W.Add(a.offset, v, s.offset)
+    END
+  END
+END Merge;
+
+(* ---- Results ---- *)
+
+(** How many values were added. *)
+PROCEDURE Count*(s: Summary): INTEGER;
+BEGIN RETURN s.count END Count;
+
+PROCEDURE Check(s: Summary; needed: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := N.Ok;
+  IF s.count < needed THEN status := N.TooFew ELSIF s.broken THEN status := N.NotFinite END
+RETURN status
+END Check;
+
+(* Deliver a * 2^n unless it is too large. *)
+PROCEDURE Give(a: W.Real; n: INTEGER; VAR result: REAL): INTEGER;
+VAR x: REAL; status: INTEGER;
+BEGIN
+  x := W.Round(a, n); status := N.TooLarge;
+  IF Math.IsFinite(x) THEN result := x; status := N.Ok END
+RETURN status
+END Give;
+
+(** From the exact sum, so that the order of the values does not matter. *)
+PROCEDURE Mean*(s: Summary; VAR mean: REAL): INTEGER;
+VAR status, e: INTEGER; r: W.Real;
+BEGIN
+  status := Check(s, 1);
+  IF status = N.Ok THEN
+    Sums.Extended(s.total, r, e); W.DivideReal(r, FLT(s.count), r); status := Give(r, e, mean)
+  END
+RETURN status
+END Mean;
+
+(** The least value. *)
+PROCEDURE Minimum*(s: Summary; VAR least: REAL): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := Check(s, 1); IF status = N.Ok THEN least := s.least END
+RETURN status
+END Minimum;
+
+(** The greatest value. *)
+PROCEDURE Maximum*(s: Summary; VAR greatest: REAL): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := Check(s, 1); IF status = N.Ok THEN greatest := s.greatest END
+RETURN status
+END Maximum;
+
+(* The sum of squares about the mean, over divisor and further. *)
+PROCEDURE Spread(s: Summary; needed, divisor, further: INTEGER; root: BOOLEAN; VAR result: REAL): INTEGER;
+VAR status: INTEGER; r: W.Real;
+BEGIN
+  status := Check(s, needed);
+  IF status = N.Ok THEN
+    W.DivideReal(s.m2, FLT(divisor), r); W.DivideReal(r, FLT(further), r);
+    IF root THEN W.Sqrt(r, r); status := Give(r, s.power, result)
+    ELSE status := Give(r, 2 * s.power, result)
+    END
+  END
+RETURN status
+END Spread;
+
+(** The sum of (x - mean)^2, over count - 1. Needs two values. *)
+PROCEDURE SampleVariance*(s: Summary; VAR variance: REAL): INTEGER;
+BEGIN RETURN Spread(s, 2, s.count - 1, 1, FALSE, variance) END SampleVariance;
+
+(** The sum of (x - mean)^2, over count. *)
+PROCEDURE PopulationVariance*(s: Summary; VAR variance: REAL): INTEGER;
+BEGIN RETURN Spread(s, 1, s.count, 1, FALSE, variance) END PopulationVariance;
+
+(** The square root of SampleVariance. *)
+PROCEDURE SampleDeviation*(s: Summary; VAR deviation: REAL): INTEGER;
+BEGIN RETURN Spread(s, 2, s.count - 1, 1, TRUE, deviation) END SampleDeviation;
+
+(** The square root of PopulationVariance. *)
+PROCEDURE PopulationDeviation*(s: Summary; VAR deviation: REAL): INTEGER;
+BEGIN RETURN Spread(s, 1, s.count, 1, TRUE, deviation) END PopulationDeviation;
+
+(** The standard error of the mean: SampleDeviation over the root of count. *)
+PROCEDURE StandardError*(s: Summary; VAR error: REAL): INTEGER;
+BEGIN RETURN Spread(s, 2, s.count - 1, s.count, TRUE, error) END StandardError;
+
+(* The third or fourth central moment over the matching power of the second:
+   n^(k/2 - 1) m(k) / m2^(k/2). *)
+PROCEDURE Shape(s: Summary; k, needed: INTEGER; VAR r: W.Real): INTEGER;
+VAR status: INTEGER; t: W.Real;
+BEGIN
+  status := Check(s, needed);
+  IF (status = N.Ok) & (s.m2.hi <= 0.0) THEN status := N.Undefined END;
+  IF status = N.Ok THEN
+    IF k = 3 THEN
+      W.Divide(s.m3, s.m2, r); W.Ratio(FLT(s.count), 1.0, t); W.Divide(t, s.m2, t); W.Sqrt(t, t);
+      W.Multiply(r, t, r)
+    ELSE
+      W.Divide(s.m4, s.m2, r); W.Divide(r, s.m2, r); W.MultiplyReal(r, FLT(s.count), r);
+      W.AddReal(r, -3.0, r)
+    END
+  END
+RETURN status
+END Shape;
+
+(** g1 = the mean of ((x - mean) / PopulationDeviation)^3. Positive when the longer
+   tail is on the right. *)
+PROCEDURE PopulationSkewness*(s: Summary; VAR skewness: REAL): INTEGER;
+VAR status: INTEGER; r: W.Real;
+BEGIN
+  status := Shape(s, 3, 1, r); IF status = N.Ok THEN status := Give(r, 0, skewness) END
+RETURN status
+END PopulationSkewness;
+
+(** G1 = g1 sqrt(n (n - 1)) / (n - 2), as spreadsheets give. Needs three values. *)
+PROCEDURE SampleSkewness*(s: Summary; VAR skewness: REAL): INTEGER;
+VAR status: INTEGER; r, t: W.Real;
+BEGIN
+  status := Shape(s, 3, 3, r);
+  IF status = N.Ok THEN
+    W.Product(FLT(s.count), FLT(s.count - 1), t); W.Sqrt(t, t); W.Multiply(r, t, r);
+    W.DivideReal(r, FLT(s.count - 2), r); status := Give(r, 0, skewness)
+  END
+RETURN status
+END SampleSkewness;
+
+(** g2 = the mean of ((x - mean) / PopulationDeviation)^4, less 3: the excess over
+   the normal distribution, which has 0. *)
+PROCEDURE PopulationKurtosis*(s: Summary; VAR excess: REAL): INTEGER;
+VAR status: INTEGER; r: W.Real;
+BEGIN
+  status := Shape(s, 4, 1, r); IF status = N.Ok THEN status := Give(r, 0, excess) END
+RETURN status
+END PopulationKurtosis;
+
+(** G2 = ((n + 1) g2 + 6) (n - 1) / ((n - 2) (n - 3)), as spreadsheets give. Needs
+   four values. *)
+PROCEDURE SampleKurtosis*(s: Summary; VAR excess: REAL): INTEGER;
+VAR status: INTEGER; r: W.Real;
+BEGIN
+  status := Shape(s, 4, 4, r);
+  IF status = N.Ok THEN
+    W.MultiplyReal(r, FLT(s.count + 1), r); W.AddReal(r, 6.0, r);
+    W.MultiplyReal(r, FLT(s.count - 1), r); W.DivideReal(r, FLT(s.count - 2), r);
+    W.DivideReal(r, FLT(s.count - 3), r); status := Give(r, 0, excess)
+  END
+RETURN status
+END SampleKurtosis;
+
+END Numbers.Running.

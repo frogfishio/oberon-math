@@ -1,0 +1,426 @@
+(** Checks an answer to a linear program. It shares nothing with Numbers.Optimum
+    but the program itself and the arithmetic, and it does not matter how the
+    answer was found.
+    - A point is right if it satisfies every constraint.
+    - It is best because of a sum: each constraint times a factor, all added up.
+      A factor may turn no inequality around, so the sum is true for every
+      point. If its left side is the sum to be maximized, its right side is a
+      bound, and if that is the value of the point, no other point is better.
+    - There is no point if some such sum says that 0 is at most a number below 0.
+    - Where whole values are asked for, the point must have them, and such sums
+      need only hold for whole values. So the proof is a tree. A split says that
+      a variable is at most k or at least k + 1, which is true of every whole
+      value. At each leaf the splits above it are constraints that can be used
+      as well.
+    - The program is unbounded if there is a point and a direction in which no
+      constraint is ever broken and the value always gets better. *)
+MODULE Numbers.Certificate;
+IMPORT Common := Numbers, Sentences := Numbers.Text, Rational := Numbers.Rational, Numbers.Rationals, Numbers.List, Program := Numbers.Program, Text;
+
+CONST
+  (* What an answer says. *)
+  (** The answer says nothing about the program. *)
+  Undecided* = 68;
+  (** The answer says that its point meets the constraints and that no point is better. *)
+  Optimal* = 1;
+  (** The answer says that no point meets the constraints. *)
+  Infeasible* = 2;
+  (** The answer says that from its point one can go on for ever in the direction ray, and it gets better all the way. *)
+  Unbounded* = 3;
+
+  (* What Check says. *)
+  (** What the answer says about the program is true. *)
+  Ok* = Common.Ok;
+  (** The answer is undecided or was never given, so there is nothing to check. *)
+  Nothing* = 54;
+  (** The point breaks a constraint, or its value is not the one that the answer states. *)
+  WrongPoint* = 55;
+  (** The direction leaves the constraints or does not get better. *)
+  WrongRay* = 56;
+  (** The factors do not prove that there is no point, or none that is better. *)
+  WrongBound* = 57;
+  (** The answer has lists of the wrong length, or numbers that make no sense. *)
+  Malformed* = 58;
+  (** There was not enough memory, and the answer was not checked. *)
+  NoMemory* = Common.NoMemory;
+
+  (** So many splits can be above a leaf of the tree. *)
+  MaxDepth* = 1000000;                              (* LIMITS.md#splits-above-each-other *)
+  Page = 64; Rows = 128; Racks = 128;               (* together above MaxDepth. LIMITS.md#pages-of-a-table *)
+  (** The kind of a leaf that shows: no point is here. *)
+  Empty* = 0;
+  (** The kind of a leaf that shows: no point here is better than the one of the answer. *)
+  Bound* = 1;
+  (** The kind of a leaf that shows: a sum would have to lie between two whole numbers, so no point with whole values is here. *)
+  Gap* = 2;
+
+TYPE
+  (** What Optimum.Solve found, with all that is needed to check it.
+
+      verdict is Undecided, Optimal, Infeasible or Unbounded, and reason says why it is undecided: see Numbers.Optimum. point has the
+      value of variable v at position v - 1, for Optimal and Unbounded. value is the value of the goal there, for Optimal. ray is the
+      direction for Unbounded, in whole numbers where whole values are asked for. steps is the work it took.
+
+      used and factors are the proof for Optimal and Infeasible: constraints, and what each is multiplied by. Their sum shows that no
+      point is better, or that there is none. If whole values are asked for, a constraint may be used with a right side that is
+      rounded: 2 x + 4 y <= 7 says 2 x + 4 y <= 6, for 2 divides both factors. Then divisors has the 2 at the same position, and 0 where
+      nothing is rounded. It is empty if nothing is.
+
+      tree is empty if no split was needed. A split is variable, side, and the next value b in splits belongs to it: on one side the
+      variable is at most b, on the other at least b + 1. Side is Program.AtMost or Program.AtLeast and says which of them comes first.
+      Then come the trees for both sides. A leaf is 0, count, kind: the next count values in used and factors belong to it.
+      In used, a number above that of the constraints is a split: that number + 1 is the first one.
+      The kind Empty has factors that add up to something false, Bound has some that prove the value, and Gap is for an equation as
+      2 x + 2 y = 3: half of it says x + y <= 3/2, which is at most 1, and half of it with changed signs says -x - y <= -3/2, which is
+      at most -2. So the first half of its count gives one sum, and the second half the same with changed signs. *)
+  Answer* = RECORD
+    verdict*: INTEGER;
+    reason*: INTEGER;               (* Undecided: why. See Numbers.Optimum. *)
+    value*: Rational.Number;        (* Optimal: the value of the point *)
+    point*: Rationals.List;         (* Optimal, Unbounded: the value of variable v at position v - 1 *)
+    ray*: Rationals.List;           (* Unbounded: the direction, in whole numbers where whole values are asked for *)
+    used*: List.List;               (* Optimal, Infeasible: constraints with a factor in the sum *)
+    factors*: Rationals.List;       (* the factor of each of them *)
+    divisors*: Rationals.List;      (* empty, or for each of them 0 or what its right side is rounded to a multiple of *)
+    tree*: List.List; splits*: Rationals.List;
+    steps*: INTEGER                 (* the work it took *)
+  END;
+
+  (* Fractions that are 0 at first, with memory only for the places up to the
+     highest one asked for. *)
+  Column = RECORD page: ARRAY Program.MaxVariables DIV Page + 1 OF POINTER TO RECORD at: ARRAY Page OF Rational.Number END; pages: INTEGER END;
+  Totals = RECORD left: Column; right: Rational.Number END;
+
+  Shelf = POINTER TO RECORD
+    at: ARRAY Page OF RECORD variable, side: INTEGER; below, bound: Rational.Number; second: BOOLEAN END       (* second: one side is done *)
+  END;
+  Rack = POINTER TO RECORD at: ARRAY Rows OF Shelf END;
+
+  (* Where the check is, and the splits above that place, in a table that grows with the depth. *)
+  Walk = RECORD depth, node, entry, split: INTEGER; rack: ARRAY Racks OF Rack; held: INTEGER END;
+
+  (* Format: the splits whose other side is not written yet. *)
+  Open = POINTER TO RECORD above: Open; variable, side, split: INTEGER END;
+
+(** What a status of this module means, in a sentence for a person. *)
+PROCEDURE Describe*(status: INTEGER): STRING;
+VAR text: STRING;
+BEGIN
+  IF status = Ok THEN text := "The answer is right."
+  ELSIF status = Nothing THEN text := "There is no answer to check."
+  ELSIF status = WrongPoint THEN text := "The point breaks a constraint, or has another value."
+  ELSIF status = WrongRay THEN text := "The direction does not show that the program is unbounded."
+  ELSIF status = WrongBound THEN text := "The factors do not prove the bound."
+  ELSIF status = Malformed THEN text := "The answer does not fit the program."
+  ELSIF status = NoMemory THEN text := "There was not enough memory for the check."
+  ELSE text := Sentences.Describe(status)
+  END
+RETURN text
+END Describe;
+
+(* FALSE if there is no memory for it. *)
+PROCEDURE Reach(VAR c: Column; place: INTEGER): BOOLEAN;
+VAR good: BOOLEAN;
+BEGIN
+  good := TRUE;
+  WHILE good & (c.pages <= place DIV Page) DO NEW(c.page[c.pages]); good := c.page[c.pages] # NIL; IF good THEN INC(c.pages) END END
+RETURN good
+END Reach;
+
+PROCEDURE Drop(VAR c: Column);
+BEGIN WHILE c.pages > 0 DO DEC(c.pages); FREE(c.page[c.pages]) END
+END Drop;
+
+PROCEDURE Increase(VAR c: Column; place: INTEGER; x: Rational.Number);
+BEGIN Rational.Add(c.page[place DIV Page].at[place MOD Page], x, c.page[place DIV Page].at[place MOD Page])
+END Increase;
+
+(* The table has a place for split i. FALSE if there is no memory for it. *)
+PROCEDURE Hold(VAR w: Walk; i: INTEGER): BOOLEAN;
+VAR r: Rack; s: Shelf; good: BOOLEAN;
+BEGIN
+  good := TRUE;
+  WHILE good & (i >= w.held) DO
+    r := w.rack[w.held DIV (Page * Rows)]; IF r = NIL THEN NEW(r); w.rack[w.held DIV (Page * Rows)] := r END;
+    IF r # NIL THEN NEW(s); r.at[w.held DIV Page MOD Rows] := s; good := s # NIL ELSE good := FALSE END;
+    IF good THEN INC(w.held, Page) END
+  END
+RETURN good
+END Hold;
+
+PROCEDURE ShelfOf(VAR w: Walk; i: INTEGER): Shelf;
+RETURN w.rack[i DIV (Page * Rows)].at[i DIV Page MOD Rows]
+END ShelfOf;
+
+PROCEDURE FreeWalk(VAR w: Walk);
+VAR i: INTEGER; s: Shelf;
+BEGIN
+  WHILE w.held > 0 DO DEC(w.held, Page); s := ShelfOf(w, w.held); FREE(s) END;
+  FOR i := 0 TO Racks - 1 DO IF w.rack[i] # NIL THEN FREE(w.rack[i]) END END
+END FreeWalk;
+
+(** What the sum in a constraint comes to at the point x, or the sum in the goal for constraint 0. Position v - 1 of x has the value
+    of variable v. *)
+PROCEDURE Evaluate*(p: Program.Program; constraint: INTEGER; x: Rationals.List; VAR total: Rational.Number);
+VAR i, variable: INTEGER; factor, value, new: Rational.Number;
+BEGIN
+  FOR i := 0 TO Program.Terms(p, constraint) - 1 DO
+    Program.Term(p, constraint, i, factor, variable); Rationals.Get(x, variable - 1, value);
+    IF Rational.Sign(value) # 0 THEN Rational.Multiply(factor, value, value); Rational.Add(new, value, new) END
+  END;
+  total := new
+END Evaluate;
+
+(* Every constraint is true at x. With "ray", every one stays true along x: it
+   is true for the direction and 0 in place of its right side. *)
+PROCEDURE Holds(p: Program.Program; x: Rationals.List; ray: BOOLEAN): BOOLEAN;
+VAR i, side: INTEGER; holds: BOOLEAN; left, right: Rational.Number;
+BEGIN
+  holds := Rationals.Count(x) = Program.Variables(p); i := 1;
+  WHILE holds & (i <= Program.Constraints(p)) DO
+    Evaluate(p, i, x, left); IF ~ray THEN Program.Right(p, i, right) END; side := Rational.Compare(left, right);
+    holds := (side = 0) OR (side = Program.Relation(p, i)); INC(i)
+  END;
+  FOR i := 1 TO Program.Variables(p) DO
+    IF holds & Program.IsInteger(p, i) THEN Rationals.Get(x, i - 1, left); holds := Rational.IsInteger(left) END
+  END
+RETURN holds
+END Holds;
+
+(* Add a constraint times a factor, or the sum of the goal for constraint 0. *)
+PROCEDURE Accumulate(p: Program.Program; constraint: INTEGER; factor: Rational.Number; VAR t: Totals);
+VAR i, variable: INTEGER; x: Rational.Number;
+BEGIN
+  FOR i := 0 TO Program.Terms(p, constraint) - 1 DO
+    Program.Term(p, constraint, i, x, variable); Rational.Multiply(x, factor, x); Increase(t.left, variable, x)
+  END;
+  IF constraint > 0 THEN Program.Right(p, constraint, x); Rational.Multiply(x, factor, x); Rational.Add(t.right, x, t.right) END
+END Accumulate;
+
+(* Every point with the whole values asked for has a whole value of the goal. *)
+PROCEDURE WholeGoal(p: Program.Program): BOOLEAN;
+VAR i, variable: INTEGER; factor: Rational.Number; whole: BOOLEAN;
+BEGIN
+  whole := TRUE; FOR i := 0 TO Program.Terms(p, 0) - 1 DO Program.Term(p, 0, i, factor, variable); whole := whole & Program.IsInteger(p, variable) & Rational.IsInteger(factor) END
+RETURN whole
+END WholeGoal;
+
+(* Constraint c holds for whole values with a right side that is rounded: each of its factors is a whole number of divisors, at a
+   variable with whole values, so the left side is too. The sum t gets the difference. *)
+PROCEDURE RoundRight(p: Program.Program; c: INTEGER; factor, divisor: Rational.Number; VAR t: Totals): BOOLEAN;
+VAR i, variable: INTEGER; good: BOOLEAN; x, y: Rational.Number;
+BEGIN
+  good := (c <= Program.Constraints(p)) & (Rational.Sign(divisor) > 0); IF good THEN good := Program.Relation(p, c) # Program.Equal END;
+  IF good THEN
+    FOR i := 0 TO Program.Terms(p, c) - 1 DO
+      Program.Term(p, c, i, x, variable); IF Rational.Sign(x) # 0 THEN ASSERT(Rational.Divide(x, divisor, x) = Rational.Ok); good := good & Program.IsInteger(p, variable) & Rational.IsInteger(x) END
+    END;
+    Program.Right(p, c, x); ASSERT(Rational.Divide(x, divisor, y) = Rational.Ok);
+    IF Program.Relation(p, c) = Program.AtLeast THEN Rational.Negate(y, y); Rational.Floor(y, y); Rational.Negate(y, y) ELSE Rational.Floor(y, y) END;
+    Rational.Multiply(y, divisor, y); Rational.Subtract(y, x, y); Rational.Multiply(y, factor, y); Rational.Add(t.right, y, t.right)
+  END
+RETURN good
+END RoundRight;
+
+(* The next count constraints and splits, times their factors. Side: with 1 the sum must be an upper bound, with -1 a lower one. *)
+PROCEDURE Sum(p: Program.Program; a: Answer; count, side: INTEGER; VAR w: Walk; VAR t: Totals): INTEGER;
+VAR i, c, relation, status: INTEGER; factor, divisor: Rational.Number; s: Shelf;
+BEGIN
+  status := Ok; IF ~Reach(t.left, Program.Variables(p)) THEN status := NoMemory ELSIF (count < 0) OR (count > List.Count(a.used) - w.entry) THEN status := Malformed END; i := 0;
+  WHILE (status = Ok) & (i < count) DO
+    c := List.Get(a.used, w.entry); Rationals.Get(a.factors, w.entry, factor); IF Rationals.Count(a.divisors) > 0 THEN Rationals.Get(a.divisors, w.entry, divisor) END; INC(w.entry); INC(i);
+    IF (c < 1) OR (c > Program.Constraints(p) + w.depth) THEN status := Malformed
+    ELSE
+      IF c <= Program.Constraints(p) THEN relation := Program.Relation(p, c) ELSE s := ShelfOf(w, c - Program.Constraints(p)); relation := s.at[(c - Program.Constraints(p)) MOD Page].side END;
+      IF Rational.Sign(factor) * side * relation > 0 THEN status := WrongBound
+      ELSE
+        IF Rational.Sign(divisor) # 0 THEN IF ~RoundRight(p, c, factor, divisor, t) THEN status := WrongBound END END;
+        IF c <= Program.Constraints(p) THEN Accumulate(p, c, factor, t)
+        ELSE
+          c := (c - Program.Constraints(p)) MOD Page; Increase(t.left, s.at[c].variable, factor);
+          Rational.Multiply(factor, s.at[c].bound, factor); Rational.Add(t.right, factor, t.right)
+        END
+      END
+    END
+  END
+RETURN status
+END Sum;
+
+(* The next count factors prove that the goal is not better than bound, or for
+   an Empty leaf that there is no point at all. *)
+PROCEDURE Proves(p: Program.Program; a: Answer; count, kind: INTEGER; bound: Rational.Number; VAR w: Walk): INTEGER;
+VAR t: POINTER TO Totals; i, side, status: INTEGER; factor, limit, one: Rational.Number;
+BEGIN
+  (* The side on which a sum is an upper bound. For the least value it must be
+     a lower one. *)
+  side := 1; IF (kind = Bound) & (Program.Goal(p) = Program.Minimize) THEN side := -1 END;
+  NEW(t); status := NoMemory; IF t # NIL THEN status := Sum(p, a, count, side, w, t^) END;
+  IF status = Ok THEN
+    IF kind = Bound THEN Rational.FromInteger(-1, factor); Accumulate(p, 0, factor, t^) END;     (* what is left must be 0 *)
+    FOR i := 1 TO Program.Variables(p) DO IF Rational.Sign(t.left.page[i DIV Page].at[i MOD Page]) # 0 THEN status := WrongBound END END;
+    IF kind = Empty THEN IF Rational.Sign(t.right) >= 0 THEN status := WrongBound END
+    ELSE                                               (* a better whole value is better by 1 *)
+      Rational.FromInteger(side, one); Rational.Add(bound, one, limit);
+      IF (Rational.Compare(t.right, bound) * side > 0) & ~(WholeGoal(p) & (Rational.Compare(t.right, limit) * side < 0)) THEN status := WrongBound END
+    END
+  END;
+  IF t # NIL THEN Drop(t.left); FREE(t) END
+RETURN status
+END Proves;
+
+(* The next count factors prove that no whole values are here. Their first half says that a sum with whole factors is at most some
+   number, so at most the whole number below it. The second half says the same of the sum with all signs changed. If both cannot be,
+   the sum would have to lie between two whole numbers. *)
+PROCEDURE ProvesGap(p: Program.Program; a: Answer; count: INTEGER; VAR w: Walk): INTEGER;
+VAR t, u: POINTER TO Totals; i, status: INTEGER; x, y: Rational.Number;
+BEGIN
+  NEW(t); NEW(u); status := NoMemory;
+  IF ODD(count) THEN status := Malformed
+  ELSIF (t # NIL) & (u # NIL) THEN status := Sum(p, a, count DIV 2, 1, w, t^); IF status = Ok THEN status := Sum(p, a, count DIV 2, 1, w, u^) END
+  END;
+  IF status = Ok THEN
+    FOR i := 1 TO Program.Variables(p) DO
+      x := t.left.page[i DIV Page].at[i MOD Page]; Rational.Add(x, u.left.page[i DIV Page].at[i MOD Page], y);
+      IF (Rational.Sign(y) # 0) OR (Rational.Sign(x) # 0) & ~(Program.IsInteger(p, i) & Rational.IsInteger(x)) THEN status := WrongBound END
+    END;
+    Rational.Floor(t.right, x); Rational.Floor(u.right, y); Rational.Add(x, y, x); IF Rational.Sign(x) >= 0 THEN status := WrongBound END
+  END;
+  IF t # NIL THEN Drop(t.left); FREE(t) END; IF u # NIL THEN Drop(u.left); FREE(u) END
+RETURN status
+END ProvesGap;
+
+(* The limit that the split at place "at" sets on its present side. *)
+PROCEDURE Turn(VAR s: Shelf; at: INTEGER; below: Rational.Number);
+VAR one: Rational.Number;
+BEGIN
+  s.at[at].below := below; s.at[at].bound := below;
+  IF s.at[at].side = Program.AtLeast THEN Rational.FromInteger(1, one); Rational.Add(below, one, s.at[at].bound) END
+END Turn;
+
+(* Every leaf of the tree proves its part. *)
+PROCEDURE Follow(p: Program.Program; a: Answer; bound: Rational.Number; VAR w: Walk): INTEGER;
+VAR variable, side, kind, at, status: INTEGER; k: Rational.Number; s: Shelf; down: BOOLEAN;
+BEGIN
+  status := Ok; down := TRUE;
+  WHILE (status = Ok) & down DO
+    status := Malformed;
+    IF w.node + 2 <= List.Count(a.tree) THEN  (* LIMITS.md#counts-of-the-method *)
+      variable := List.Get(a.tree, w.node); side := List.Get(a.tree, w.node + 1); INC(w.node, 2);
+      IF variable = 0 THEN
+        IF w.node < List.Count(a.tree) THEN
+          kind := List.Get(a.tree, w.node); INC(w.node);
+          IF kind = Gap THEN status := ProvesGap(p, a, side, w) ELSIF (kind = Empty) OR (kind = Bound) & (a.verdict = Optimal) THEN status := Proves(p, a, side, kind, bound, w) END
+        END;
+        (* Back to the last split with a side left. Down says that there is one. *)
+        down := FALSE;
+        WHILE (status = Ok) & ~down & (w.depth > 0) DO
+          s := ShelfOf(w, w.depth); at := w.depth MOD Page;
+          IF s.at[at].second THEN DEC(w.depth) ELSE s.at[at].second := TRUE; s.at[at].side := -s.at[at].side; Turn(s, at, s.at[at].below); down := TRUE END
+        END
+      ELSIF (variable > 0) & (variable <= Program.Variables(p)) & (ABS(side) = 1) & (w.depth < MaxDepth) & (w.split < Rationals.Count(a.splits)) THEN
+        Rationals.Get(a.splits, w.split, k); INC(w.split);
+        IF ~(Program.IsInteger(p, variable) & Rational.IsInteger(k)) THEN      (* it leaves out points between the two sides *)
+        ELSIF ~Hold(w, w.depth + 1) THEN status := NoMemory
+        ELSE INC(w.depth); s := ShelfOf(w, w.depth); at := w.depth MOD Page; s.at[at].variable := variable; s.at[at].side := side; s.at[at].second := FALSE; Turn(s, at, k); status := Ok
+        END
+      END
+    END
+  END
+RETURN status
+END Follow;
+
+(* The factors, with the tree if there is one, prove the verdict. *)
+PROCEDURE Proof(p: Program.Program; a: Answer; bound: Rational.Number): INTEGER;
+VAR w: POINTER TO Walk; status: INTEGER;
+BEGIN
+  status := Malformed;
+  IF (List.Count(a.used) = Rationals.Count(a.factors)) & ((Rationals.Count(a.divisors) = 0) OR (List.Count(a.used) = Rationals.Count(a.divisors))) THEN
+    NEW(w);
+    IF w = NIL THEN status := NoMemory
+    ELSIF List.Count(a.tree) = 0 THEN status := Proves(p, a, List.Count(a.used), ORD(a.verdict = Optimal), bound, w^) ELSE status := Follow(p, a, bound, w^) END;
+    IF (status = Ok) & ((w.node # List.Count(a.tree)) OR (w.entry # List.Count(a.used)) OR (w.split # Rationals.Count(a.splits))) THEN status := Malformed END;
+    IF w # NIL THEN FreeWalk(w^); FREE(w) END
+  END
+RETURN status
+END Proof;
+
+(** Ok means that what the answer says about the program is true. *)
+PROCEDURE Check*(p: Program.Program; answer: Answer): INTEGER;
+VAR status: INTEGER; value: Rational.Number;
+BEGIN
+  IF answer.verdict = Optimal THEN
+    status := WrongPoint;
+    IF Holds(p, answer.point, FALSE) THEN
+      Evaluate(p, 0, answer.point, value); IF Rational.Equal(value, answer.value) THEN status := Proof(p, answer, value) END
+    END
+  ELSIF answer.verdict = Infeasible THEN status := Proof(p, answer, value)
+  ELSIF answer.verdict = Unbounded THEN
+    status := WrongPoint;
+    IF Holds(p, answer.point, FALSE) THEN
+      status := WrongRay;
+      IF Holds(p, answer.ray, TRUE) THEN Evaluate(p, 0, answer.ray, value); IF Rational.Sign(value) * Program.Goal(p) > 0 THEN status := Ok END END
+    END
+  ELSIF (answer.verdict = Undecided) OR (answer.verdict = 0) THEN status := Nothing
+  ELSE status := Malformed
+  END
+RETURN status
+END Check;
+
+(** The answer in plain text, for a person or another checker. A split is
+    written as "split x <= 3", then its first side, "else x >= 4" and its other
+    side. A factor "of split 2" is for the second split from the top. "Rounded by 2"
+    says that the right side is the next multiple of 2. "No whole value" is a
+    leaf with two sums, whose limits are rounded to whole numbers. *)
+PROCEDURE Format*(p: Program.Program; answer: Answer): STRING;
+VAR text: STRING; entry: INTEGER;
+
+  PROCEDURE Factors(count: INTEGER);
+  VAR i, c: INTEGER; x, divisor: Rational.Number; of, rounded: STRING;
+  BEGIN
+    FOR i := entry TO entry + count - 1 DO
+      Rationals.Get(answer.factors, i, x); c := List.Get(answer.used, i); of := " of constraint ";
+      IF c > Program.Constraints(p) THEN c := c - Program.Constraints(p); of := " of split " END;
+      rounded := ""; IF Rationals.Count(answer.divisors) > 0 THEN Rationals.Get(answer.divisors, i, divisor); IF Rational.Sign(divisor) # 0 THEN rounded := " rounded by " + Rational.Format(divisor) END END;
+      text := text + ("factor " + Rational.Format(x) + of) + (Text.FromInt(c) + rounded + "\n")
+    END;
+    INC(entry, count)
+  END Factors;
+
+  (* Position "split" in splits is written with the word, and as the first or the other side. *)
+  PROCEDURE Side(word: STRING; variable, side, split: INTEGER);
+  VAR k, one: Rational.Number;
+  BEGIN
+    Rationals.Get(answer.splits, split, k);
+    IF side = Program.AtLeast THEN Rational.FromInteger(1, one); Rational.Add(k, one, one); text := text + (word + Program.Name(p, variable) + " >= " + Rational.Format(one) + "\n")
+    ELSE text := text + (word + Program.Name(p, variable) + " <= " + Rational.Format(k) + "\n")
+    END
+  END Side;
+
+  PROCEDURE Tree;
+  VAR node, split, variable, side: INTEGER; open, next: Open;
+  BEGIN
+    node := 0; split := 0; open := NIL;
+    REPEAT
+      variable := List.Get(answer.tree, node); side := List.Get(answer.tree, node + 1); INC(node, 2);
+      IF variable # 0 THEN
+        Side("split ", variable, side, split); NEW(next); ASSERT(next # NIL); next.above := open; next.variable := variable; next.side := -side; next.split := split; open := next; INC(split)
+      ELSE
+        IF List.Get(answer.tree, node) = Gap THEN text := text + "no whole value\n"; Factors(side DIV 2); text := text + "and\n"; Factors(side DIV 2)
+        ELSE IF List.Get(answer.tree, node) = Empty THEN text := text + "empty\n" ELSE text := text + "bound\n" END; Factors(side)
+        END;
+        INC(node);
+        IF open # NIL THEN Side("else ", open.variable, open.side, open.split); next := open; open := open.above; FREE(next) ELSE node := List.Count(answer.tree) END
+      END
+    UNTIL node >= List.Count(answer.tree)
+  END Tree;
+
+BEGIN
+  IF answer.verdict = Optimal THEN text := "optimal " + Rational.Format(answer.value) + "\n"
+  ELSIF answer.verdict = Infeasible THEN text := "infeasible\n" ELSIF answer.verdict = Unbounded THEN text := "unbounded\n" ELSE text := "undecided\n"
+  END;
+  IF Rationals.Count(answer.point) > 0 THEN text := text + ("point " + Rationals.Format(answer.point) + "\n") END;
+  IF Rationals.Count(answer.ray) > 0 THEN text := text + ("ray " + Rationals.Format(answer.ray) + "\n") END;
+  IF List.Count(answer.tree) > 0 THEN Tree ELSE Factors(List.Count(answer.used)) END
+RETURN text
+END Format;
+END Numbers.Certificate.

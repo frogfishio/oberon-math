@@ -1,0 +1,335 @@
+MODULE Trials;
+(* Exact results of hypothesis tests. Moments are exact. The chances of ranks come from
+   counting all choices, those of Fisher's test from binomial coefficients, of two samples
+   from counted paths, and of one sample from the law of the counts between break points.
+   The library adds probabilities step by step, or uses the matrix of Durbin. *)
+IMPORT Math, L := Long, F := Functions, S := Samples, D := Laws;
+
+CONST
+  None = -1.0E+99;                     (* what the tests say for no result *)
+  Tail = 0.025000000000000022;         (* half of what the REAL 0.95 leaves, exactly *)
+  Rows = 51; Width = 40400; Part = 1152921504606846976;      (* 2^60 *)
+
+TYPE Number = L.Number;
+VAR
+  ways: ARRAY Rows, 4, 40400 OF INTEGER;      (* ways[k][..][s]: how often k values have the rank sum s *)
+  row: ARRAY 2001 OF Number; one: Number;
+
+(* From both tails to field k: p, less, greater. *)
+PROCEDURE Tails(k: INTEGER; less, greater: Number; VAR v: F.Value);
+VAR p: Number;
+BEGIN
+  IF k = 2 THEN L.Copy(less, p) ELSIF k = 3 THEN L.Copy(greater, p)
+  ELSE IF L.Compare(less, greater) < 0 THEN L.Scale(less, 1, p) ELSE L.Scale(greater, 1, p) END; IF L.Compare(p, one) > 0 THEN L.Copy(one, p) END
+  END;
+  F.Give(p, v)
+END Tails;
+
+(* The fields from a mean, its squared error and the degrees of freedom. The estimate is
+   given on its own, and the interval is moved by it. *)
+PROCEDURE Student(k: INTEGER; mean, square, nu, estimate: Number; VAR v: F.Value);
+VAR t, a, b: Number;
+BEGIN
+  IF L.Sign(square) = 0 THEN F.Plain(None, v)
+  ELSIF k = 0 THEN L.Sqrt(square, t); L.Divide(mean, t, t); F.Give(t, v)
+  ELSIF k <= 3 THEN
+    IF L.Sign(mean) = 0 THEN L.Scale(one, -1, a); L.Copy(a, b)
+    ELSE L.Multiply(nu, square, t); L.Divide(t, mean, t); L.Divide(t, mean, t); IF L.Sign(mean) > 0 THEN D.StudentTail(nu, t, b, a) ELSE D.StudentTail(nu, t, a, b) END
+    END;
+    Tails(k, a, b, v)
+  ELSIF k = 4 THEN F.Give(nu, v) ELSIF k = 5 THEN F.Give(estimate, v)
+  ELSE D.StudentPoint(nu, 2.0 * Tail, t); L.Sqrt(square, a); L.Multiply(t, a, t); IF k = 6 THEN L.Negate(t) END; L.Add(estimate, t, t); F.Give(t, v)
+  END
+END Student;
+
+PROCEDURE OneMean(f, k, n: INTEGER; mu: REAL; VAR v: F.Value);
+VAR s, t, u, w, nu: Number; i, old: INTEGER;
+BEGIN
+  old := L.Exactly(); L.FromInt(0, s); L.FromInt(0, t);
+  FOR i := 0 TO n - 1 DO L.FromReal(S.first[i], u); IF f = 1 THEN L.FromReal(S.second[i], w); L.Subtract(u, w, u) END; L.Add(s, u, s); L.Multiply(u, u, u); L.Add(t, u, t) END;
+  L.Times(t, n, t); L.Multiply(s, s, u); L.Subtract(t, u, t); L.Copy(s, w);
+  IF f = 0 THEN L.FromReal(mu, u); L.Times(u, n, u); L.Subtract(w, u, w) END; L.Keep(old);
+  L.Over(w, n, w); L.Over(s, n, s); L.Over(t, n * n, t); L.Over(t, n - 1, t); L.FromInt(n - 1, nu); Student(k, w, t, nu, s, v)
+END OneMean;
+
+PROCEDURE TwoMeans(f, k, n, m: INTEGER; VAR v: F.Value);
+VAR sx, sy, xx, yy, t, u, d, nu: Number; old: INTEGER;
+BEGIN
+  S.Spread(S.first, n, sx, xx); S.Spread(S.second, m, sy, yy); old := L.Exactly(); L.Times(sx, m, d); L.Times(sy, n, t); L.Subtract(d, t, d); L.Keep(old); L.Over(d, n * m, d);
+  IF f = 2 THEN L.Over(xx, n, xx); L.Over(yy, m, yy); L.Add(xx, yy, t); L.Over(t, n + m - 2, t); L.Times(t, n + m, t); L.Over(t, n * m, t); L.FromInt(n + m - 2, nu)
+  ELSE
+    L.Over(xx, n * n * (n - 1), xx); L.Over(yy, m * m * (m - 1), yy); L.Add(xx, yy, t);
+    IF L.Sign(t) > 0 THEN L.Multiply(xx, xx, u); L.Over(u, n - 1, u); L.Multiply(yy, yy, sy); L.Over(sy, m - 1, sy); L.Add(u, sy, u); L.Multiply(t, t, nu); L.Divide(nu, u, nu) END
+  END;
+  Student(k, d, t, nu, d, v)
+END TwoMeans;
+
+PROCEDURE Variances(f, k, n, m: INTEGER; variance: REAL; VAR v: F.Value);
+VAR s, t, u, w, p, q: Number; r: F.Value;
+BEGIN
+  S.Spread(S.first, n, u, s); L.Over(s, n, s);
+  IF f = 4 THEN L.FromReal(variance, t) ELSE S.Spread(S.second, m, u, t); L.Over(t, m, t); L.Over(t, m - 1, t); L.Over(s, n - 1, s) END;
+  IF (L.Sign(s) = 0) OR (L.Sign(t) = 0) THEN F.Plain(None, v)
+  ELSE
+    L.Divide(s, t, w);      (* the statistic *)
+    IF (k = 0) OR (k = 5) & (f = 5) THEN F.Give(w, v) ELSIF k = 4 THEN F.Plain(FLT(n - 1), v) ELSIF k = 5 THEN L.Over(s, n - 1, u); F.Give(u, v)
+    ELSIF f = 4 THEN
+      IF k <= 3 THEN L.Scale(w, -1, w); L.FromReal(0.5 * FLT(n - 1), p); F.GammaParts(p, w, p, q); Tails(k, p, q, v)
+      ELSE F.InverseGamma(0.5 * FLT(n - 1), Tail, k = 6, r); L.Scale(s, -1, u); L.Divide(u, r.long, u); F.Give(u, v)
+      END
+    ELSE
+      L.FromInt(n - 1, p); L.Scale(p, -1, p); L.FromInt(m - 1, q); L.Scale(q, -1, q);
+      IF k <= 3 THEN L.Times(w, n - 1, w); L.Over(w, m - 1, w); F.OddsParts(p, q, w, t, u); Tails(k, t, u, v)
+      ELSE F.InverseOdds(p, q, Tail, k = 6, u); L.Divide(w, u, w); L.Times(w, n - 1, w); L.Over(w, m - 1, w); F.Give(w, v)
+      END
+    END
+  END
+END Variances;
+
+(* The counts are the first sample, in rows of m values for a table. *)
+PROCEDURE Counts(f, k, n, m: INTEGER; VAR v: F.Value);
+VAR total, i, j, old, free: INTEGER; all, e, o, t, sum, least: Number; bad: BOOLEAN; p, q: Number;
+
+  PROCEDURE Line(from, step, count: INTEGER): INTEGER;
+  VAR s, i: INTEGER;
+  BEGIN s := 0; FOR i := 0 TO count - 1 DO s := s + FLOOR(S.first[from + i * step]) END RETURN s END Line;
+
+BEGIN
+  total := Line(0, 1, n); L.FromInt(0, sum); L.FromInt(0, least); bad := FALSE; old := L.Exactly(); L.FromInt(0, all);
+  IF f = 6 THEN free := n - 1 - m; FOR i := 0 TO n - 1 DO L.FromReal(S.second[i], t); L.Add(all, t, all) END
+  ELSE
+    free := (n DIV m - 1) * (m - 1); L.FromInt(total, all);
+    FOR i := 0 TO n DIV m - 1 DO IF Line(i * m, 1, m) = 0 THEN bad := TRUE END END; FOR j := 0 TO m - 1 DO IF Line(j, m, n DIV m) = 0 THEN bad := TRUE END END
+  END;
+  IF bad THEN F.Plain(None, v)
+  ELSE
+    FOR i := 0 TO n - 1 DO      (* e is the expected count times all *)
+      IF f = 6 THEN L.FromReal(S.second[i], e); L.Times(e, total, e) ELSE L.FromInt(Line(i DIV m * m, 1, m), e); L.Times(e, Line(i MOD m, m, n DIV m), e) END;
+      IF (i = 0) OR (L.Compare(e, least) < 0) THEN L.Copy(e, least) END;
+      L.Times(all, FLOOR(S.first[i]), o); L.Subtract(o, e, o); L.Multiply(o, o, o); L.Multiply(e, all, t); L.Keep(old); L.Divide(o, t, o); L.Add(sum, o, sum); j := L.Exactly()
+    END;
+    L.Keep(old);
+    IF k = 0 THEN F.Give(sum, v) ELSIF k = 4 THEN F.Plain(FLT(free), v) ELSIF k = 8 THEN L.Divide(least, all, t); F.Give(t, v)
+    ELSIF L.Sign(sum) = 0 THEN F.Plain(1.0, v) ELSE L.Scale(sum, -1, sum); L.FromReal(0.5 * FLT(free), p); F.GammaParts(p, sum, p, q); F.Give(q, v)
+    END
+  END;
+  L.Keep(old)
+END Counts;
+
+(* The table a b / c d. An end of the interval is the odds ratio e^l at which one tail has
+   the chance Tail. *)
+PROCEDURE Fisher(k: INTEGER; VAR v: F.Value);
+VAR a, b, c, d, n, first, last, i, step, old: INTEGER; w, t, all, part, g, h, l, z: Number; more: BOOLEAN; x, y, middle, top, u, s: REAL; ln: ARRAY 2001 OF REAL;
+BEGIN
+  a := FLOOR(S.first[0]); b := FLOOR(S.first[1]); c := FLOOR(S.first[2]); d := FLOOR(S.first[3]); n := a + b;
+  IF (n = 0) OR (c + d = 0) OR (a + c = 0) OR (b + d = 0) THEN F.Plain(None, v)
+  ELSIF (k = 0) OR (k = 6) & (a * d = 0) OR (k = 7) & (b * c = 0) THEN
+    IF b * c = 0 THEN IF k = 6 THEN F.Plain(0.0, v) ELSE F.Plain(L.Infinity(), v) END ELSE L.FromInt(a * d, t); L.Over(t, b * c, t); F.Give(t, v) END;
+    IF (k # 7) & (a * d = 0) & (b * c # 0) OR (k = 6) THEN F.Plain(0.0, v) END
+  ELSE
+    first := Math.Max(0, a - d); last := Math.Min(n, a + c); old := L.Exactly(); L.FromInt(0, all);      (* row[i]: C(a + c, i) C(b + d, n - i) *)
+    D.Choose(a + c, first, w); D.Choose(b + d, n - first, t); L.Multiply(w, t, w);
+    FOR i := first TO last DO
+      L.Copy(w, row[i]); L.Add(all, w, all);
+      IF i < last THEN L.Times(w, a + c - i, w); L.Times(w, n - i, w); L.Over(w, i + 1, w); L.Over(w, b + d - n + i + 1, w) END
+    END;
+    IF k <= 3 THEN
+      L.FromInt(0, part); FOR i := first TO last DO IF (k = 1) & (L.Compare(row[i], row[a]) <= 0) OR (k = 2) & (i <= a) OR (k = 3) & (i >= a) THEN L.Add(part, row[i], part) END END;
+      L.Keep(old); L.Divide(part, all, t); F.Give(t, v)
+    ELSE
+      L.Keep(old); more := k = 6; FOR i := first TO last DO L.Ln(row[i], t); ln[i] := L.ToReal(t) END; x := -700.0; y := 700.0;
+      FOR step := 1 TO 60 DO
+        middle := 0.5 * (x + y); top := -1.0E+300; FOR i := first TO last DO top := F.Larger(top, ln[i] + middle * FLT(i - a)) END; u := 0.0; s := 0.0;
+        FOR i := first TO last DO s := s + Math.Exp(ln[i] + middle * FLT(i - a) - top); IF (i >= a) & more OR (i <= a) & ~more THEN u := u + Math.Exp(ln[i] + middle * FLT(i - a) - top) END END;
+        IF (u / s > Tail) = more THEN y := middle ELSE x := middle END
+      END;
+      L.FromReal(y, l);
+      FOR step := 1 TO 4 DO                      (* Newton, with all digits *)
+        L.FromInt(0, all); L.FromInt(0, part); L.FromInt(0, g); L.FromInt(0, h); L.Exp(l, z); L.Times(l, first - a, w); L.Exp(w, w);
+        FOR i := first TO last DO
+          L.Multiply(row[i], w, t); L.Add(all, t, all); L.Multiply(w, z, w); IF (i >= a) & more OR (i <= a) & ~more THEN L.Add(part, t, part); L.Times(t, i, t); L.Add(h, t, h) ELSE L.Times(t, i, t) END; L.Add(g, t, g)
+        END;
+        L.Divide(g, all, g); L.Divide(h, part, h); L.Subtract(h, g, h); L.Divide(part, all, w); L.FromReal(Tail, t); L.Subtract(w, t, t); L.Divide(t, w, t); L.Divide(t, h, t); L.Subtract(l, t, l)
+      END;
+      L.Exp(l, t); F.Give(t, v)
+    END;
+    L.Keep(old)
+  END
+END Fisher;
+
+(* ---- Ranks ---- *)
+
+(* Count the choices of values with the doubled ranks r[0 .. count - 1]: of rows values, or
+   of any number of them if rows = 0. *)
+PROCEDURE CountWays(r: ARRAY OF INTEGER; count, rows, top: INTEGER);
+VAR i, j, k, s, x, from: INTEGER;
+BEGIN
+  ASSERT((rows < Rows) & (top < Width)); FOR k := 0 TO rows DO FOR j := 0 TO 3 DO FOR s := 0 TO top DO ways[k][j][s] := 0 END END END; ways[0][0][0] := 1;
+  FOR i := 0 TO count - 1 DO
+    FOR k := rows TO Math.Min(rows, 1) BY -1 DO
+      from := Math.Max(0, k - 1);
+      FOR s := top TO r[i] BY -1 DO
+        x := 0; FOR j := 0 TO 3 DO x := x + ways[k][j][s] + ways[from][j][s - r[i]]; ways[k][j][s] := x MOD Part; x := x DIV Part END
+      END
+    END
+  END
+END CountWays;
+
+PROCEDURE RankTails(rows, own, top: INTEGER; VAR less, greater: Number);
+VAR j, s, old: INTEGER; w, t, all: Number;
+BEGIN
+  old := L.Exactly(); L.FromInt(0, less); L.FromInt(0, greater); L.FromInt(0, all);
+  FOR s := 0 TO top DO
+    L.FromInt(0, w); FOR j := 3 TO 0 BY -1 DO L.Scale(w, 60, w); L.FromInt(ways[rows][j][s], t); L.Add(w, t, w) END;
+    L.Add(all, w, all); IF s <= own THEN L.Add(less, w, less) END; IF s >= own THEN L.Add(greater, w, greater) END
+  END;
+  L.Keep(old); L.Divide(less, all, less); L.Divide(greater, all, greater)
+END RankTails;
+
+(* The tails of the normal curve with this mean and variance, half a step further out. *)
+PROCEDURE NormalRanks(v, mean, variance: Number; VAR less, greater: Number);
+VAR s, half, a, b, t: Number;
+BEGIN
+  L.Sqrt(variance, s); L.Scale(one, -1, half); L.Subtract(v, mean, a); L.Add(a, half, b); L.Divide(b, s, b); D.NormalTails(b, less, t); L.Subtract(a, half, b); L.Divide(b, s, b); D.NormalTails(b, t, greater)
+END NormalRanks;
+
+(* The doubled middle ranks of z[0 .. n - 1], which is sorted, and the sum of t^3 - t over ties. *)
+PROCEDURE Ranks(z: S.List; n: INTEGER; VAR r: ARRAY OF INTEGER; VAR ties: INTEGER);
+VAR i, j, k: INTEGER;
+BEGIN
+  i := 0; ties := 0;
+  WHILE i < n DO j := i; WHILE (j < n) & (z[j] = z[i]) DO INC(j) END; FOR k := i TO j - 1 DO r[k] := i + j + 1 END; k := j - i; ties := ties + k * k * k - k; i := j END
+END Ranks;
+
+PROCEDURE RankOf(z: S.List; r: ARRAY OF INTEGER; x: REAL): INTEGER;
+VAR i: INTEGER;
+BEGIN i := 0; WHILE z[i] # x DO INC(i) END RETURN r[i] END RankOf;
+
+PROCEDURE MannWhitney(k, n, m: INTEGER; VAR v: F.Value);
+VAR z: S.List; r: ARRAY 4096 OF INTEGER; i, all, ties, own, total, few: INTEGER; u, mean, variance, less, greater: Number;
+BEGIN
+  all := n + m; FOR i := 0 TO m - 1 DO z[n + i] := S.second[i] END; FOR i := 0 TO n - 1 DO z[i] := S.first[i] END; S.Sort(z, all, z); Ranks(z, all, r, ties);
+  own := 0; FOR i := 0 TO n - 1 DO own := own + RankOf(z, r, S.first[i]) END;
+  IF z[0] = z[all - 1] THEN F.Plain(None, v)
+  ELSIF k = 0 THEN L.FromInt(own - n * (n + 1), u); L.Scale(u, -1, u); F.Give(u, v)
+  ELSE
+    IF (all > 100) & ((all > 1000) OR (Math.Min(n, m) > 8)) THEN
+      L.FromInt(own - n * (n + 1), u); L.Scale(u, -1, u); L.FromInt(n * m, mean); L.Scale(mean, -1, mean);
+      L.FromInt(all * (all - 1) * (all + 1) - ties, variance); L.Over(variance, 12 * all * (all - 1), variance); L.Times(variance, n * m, variance); NormalRanks(u, mean, variance, less, greater)
+    ELSE
+      total := all * (all + 1); few := n; IF m < n THEN few := m; own := total - own END;      (* count the smaller sample *)
+      total := 0; FOR i := all - few TO all - 1 DO total := total + r[i] END;
+      CountWays(r, all, few, total); IF m < n THEN RankTails(few, own, total, greater, less) ELSE RankTails(few, own, total, less, greater) END
+    END;
+    Tails(k, less, greater, v)
+  END
+END MannWhitney;
+
+PROCEDURE Wilcoxon(k, n: INTEGER; VAR v: F.Value);
+VAR z, y: S.List; r: ARRAY 4096 OF INTEGER; i, count, ties, own: INTEGER; u, w, mean, variance, less, greater: Number; up: ARRAY 4096 OF BOOLEAN;
+BEGIN
+  count := 0;
+  FOR i := 0 TO n - 1 DO IF S.first[i] # S.second[i] THEN z[count] := ABS(S.first[i] - S.second[i]); y[count] := z[count]; up[count] := S.first[i] > S.second[i]; INC(count) END END;
+  IF count = 0 THEN F.Plain(None, v)
+  ELSE
+    S.Sort(z, count, z); Ranks(z, count, r, ties); own := 0; FOR i := 0 TO count - 1 DO IF up[i] THEN own := own + RankOf(z, r, y[i]) END END; L.FromInt(own, u); L.Scale(u, -1, u);
+    IF k = 0 THEN F.Give(u, v)
+    ELSE
+      IF count > 200 THEN
+        L.FromInt(count * (count + 1), mean); L.Scale(mean, -2, mean); L.FromInt(2 * count * (count + 1) * (2 * count + 1) - ties, variance); L.Over(variance, 48, w); NormalRanks(u, mean, w, less, greater)
+      ELSE CountWays(r, count, 0, count * (count + 1)); RankTails(0, own, count * (count + 1), less, greater)
+      END;
+      Tails(k, less, greater, v)
+    END
+  END
+END Wilcoxon;
+
+(* ---- Kolmogorov and Smirnov ---- *)
+
+PROCEDURE Limit(t: Number; VAR p: Number);
+VAR q, u: Number; k: INTEGER;
+BEGIN
+  L.FromInt(1, p);
+  IF L.ToReal(t) > 0.15 THEN
+    L.FromInt(0, p); L.Multiply(t, t, q); FOR k := 1 TO 59 DO L.Times(q, -2 * k * k, u); L.Exp(u, u); IF ~ODD(k) THEN L.Negate(u) END; L.Add(p, u, p) END; L.Scale(p, 1, p)
+  END
+END Limit;
+
+(* The chance that the counts of n uniform values stay within d / n of the line. The
+   places are n times the values, with a break at each i + d and i - d. *)
+PROCEDURE Inside(n: INTEGER; d: Number; VAR p: Number);
+VAR a, b, t, u, g, shift: Number; power: ARRAY 401 OF Number; next: ARRAY 401 OF Number; i, j, k, low, high, was, end, old: INTEGER; done: BOOLEAN;
+
+  (* The first break after a: some i + d, some i - d, or n. *)
+  PROCEDURE Break(a, d: Number; n: INTEGER; VAR b: Number);
+  VAR t, u: Number;
+  BEGIN
+    L.FromInt(n, b); L.Subtract(a, d, t); L.FromInt(L.Floor(t) + 1, u); L.Add(u, d, u); IF L.Compare(u, b) < 0 THEN L.Copy(u, b) END;
+    L.Add(a, d, t); L.FromInt(L.Floor(t) + 1, u); L.Subtract(u, d, u); IF L.Compare(u, b) < 0 THEN L.Copy(u, b) END
+  END Break;
+
+BEGIN
+  ASSERT(n <= 400); L.FromInt(0, a); L.FromInt(1, row[0]); was := 0; end := 0; done := FALSE; L.FromInt(1, power[0]);
+  REPEAT
+    old := L.Exactly(); Break(a, d, n, b); L.Subtract(b, a, g); L.Add(a, d, t); high := Math.Min(n, L.Floor(t)); L.Subtract(b, d, u); low := Math.Max(0, L.Floor(u) + 1); L.Keep(old);
+    FOR i := 1 TO n DO L.Multiply(power[i - 1], g, power[i]); L.Over(power[i], i, power[i]) END;
+    FOR k := low TO high DO L.FromInt(0, t); FOR j := was TO Math.Min(end, k) DO L.Multiply(row[j], power[k - j], u); L.Add(t, u, t) END; L.Copy(t, next[k]) END;
+    FOR k := low TO high DO L.Copy(next[k], row[k]) END; was := low; end := high; L.FromInt(n, shift); done := L.Compare(b, shift) = 0; L.Copy(b, a)
+  UNTIL done;
+  L.FromInt(0, p); IF (was <= n) & (end >= n) THEN L.Copy(row[n], p); FOR i := 1 TO n DO L.Times(p, i, p); L.Over(p, n, p) END END
+END Inside;
+
+PROCEDURE OneCurve(k, n: INTEGER; VAR v: F.Value);
+VAR y: S.List; d, t, u: Number; i, old: INTEGER; r: Number;
+BEGIN
+  S.Sort(S.first, n, y); old := L.Exactly(); L.FromInt(0, d);      (* n times the distance *)
+  FOR i := 0 TO n - 1 DO
+    L.FromReal(F.Smaller(F.Larger(y[i], 0.0), 1.0), t); L.Times(t, n, t); L.FromInt(i, u); L.Subtract(t, u, t); IF L.Compare(t, d) > 0 THEN L.Copy(t, d) END;
+    L.Subtract(one, t, t); IF L.Compare(t, d) > 0 THEN L.Copy(t, d) END
+  END;
+  L.Keep(old); L.Over(d, n, t); L.Scale(d, 1, u);
+  IF k = 0 THEN F.Give(t, v) ELSIF L.Compare(u, one) <= 0 THEN F.Plain(1.0, v)
+  ELSIF n > 2000 THEN
+    L.FromInt(n, r); L.Sqrt(r, r); L.Multiply(t, r, t); L.Times(r, 6, u); L.Divide(one, u, u); L.Add(u, t, u); L.Subtract(t, one, t); L.Over(t, 4 * n, t); L.Add(u, t, u); Limit(u, t); F.Give(t, v)
+  ELSIF L.Compare(t, one) >= 0 THEN F.Plain(0.0, v)
+  ELSE Inside(n, d, u); L.Subtract(one, u, u); F.Give(u, v)
+  END
+END OneCurve;
+
+PROCEDURE TwoCurves(k, n, m: INTEGER; VAR v: F.Value);
+VAR x, y: S.List; ends: ARRAY 8192 OF BOOLEAN; i, j, far, a, b, old: INTEGER; s, t, z: Number; least: REAL;
+BEGIN
+  S.Sort(S.first, n, x); S.Sort(S.second, m, y); FOR i := 0 TO n + m DO ends[i] := FALSE END; i := 0; j := 0; far := 0;
+  WHILE i + j < n + m DO
+    least := L.Infinity(); IF i < n THEN least := x[i] END; IF j < m THEN least := F.Smaller(least, y[j]) END;
+    WHILE (i < n) & (x[i] = least) DO INC(i) END; WHILE (j < m) & (y[j] = least) DO INC(j) END; ends[i + j] := TRUE; far := Math.Max(far, ABS(i * m - j * n))
+  END;
+  L.FromInt(far, s); L.Over(s, n * m, s);
+  IF k = 0 THEN F.Give(s, v) ELSIF far = 0 THEN F.Plain(1.0, v)
+  ELSIF n * m > 1000000 THEN
+    a := n; b := m; WHILE b # 0 DO i := a MOD b; a := b; b := i END; L.FromInt(a, t); L.Over(t, 2 * n * m, t); L.Subtract(s, t, s);
+    L.FromInt(n * m, z); L.Over(z, n + m, z); L.Sqrt(z, z); L.Multiply(s, z, s); L.FromInt(n + m + Math.Min(n, m), t); L.Over(t, 6 * (n + m), t); L.Divide(t, z, t); L.Add(s, t, s);
+    Limit(s, t); IF L.Compare(t, one) > 0 THEN L.Copy(one, t) END; F.Give(t, v)
+  ELSE      (* row[j]: the paths to (i, j) that stay close *)
+    old := L.Exactly(); FOR j := 0 TO m DO L.FromInt(0, row[j]) END; L.FromInt(1, row[0]);
+    FOR i := 0 TO n DO FOR j := 0 TO m DO
+      IF j > 0 THEN L.Add(row[j], row[j - 1], row[j]) END; IF ends[i + j] & (ABS(i * m - j * n) >= far) THEN L.FromInt(0, row[j]) END
+    END END;
+    D.Choose(n + m, n, t); L.Subtract(t, row[m], s); L.Keep(old); L.Divide(s, t, s); F.Give(s, v)
+  END
+END TwoCurves;
+
+(* Field k of test f, as in Trial of tests/tests. *)
+PROCEDURE Trial*(f, k, n, m: INTEGER; x: REAL; VAR v: F.Value);
+VAR old: INTEGER;
+BEGIN
+  old := L.Digits(120);
+  CASE f OF
+    0, 1: OneMean(f, k, n, x, v) | 2, 3: TwoMeans(f, k, n, m, v) | 4, 5: Variances(f, k, n, m, x, v) | 6, 7: Counts(f, k, n, m, v) | 8: Fisher(k, v)
+  | 9: MannWhitney(k, n, m, v) | 10: Wilcoxon(k, n, v) | 11: OneCurve(k, n, v) | 12: TwoCurves(k, n, m, v)
+  END;
+  L.Keep(old)
+END Trial;
+
+BEGIN L.FromInt(1, one)
+END Trials.

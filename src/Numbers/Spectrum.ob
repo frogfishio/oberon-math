@@ -1,0 +1,821 @@
+(** Eigenvalues, singular values, and what follows from them: rank, spectral
+   norm, pseudo-inverse and least squares of any rank. Also the exponential of
+   a matrix. The matrices and the statuses are those of Numbers.Matrix.
+
+   Every iteration has a limit. NotSettled says that it was reached.
+
+   Where a call promises a bound relative to the largest element of a, that element must be at least about
+   1e-308. Below that the values are rounded once more, by up to 2.5e-324, to fit into a REAL. *)
+MODULE Numbers.Spectrum;
+IMPORT Math, Grid := Numbers.Internal.Grid, M := Numbers.Matrix, Z := Numbers.Complex, Check := Numbers.Internal.Check, Store := Numbers.Internal.Store, Mistake := Numbers.Internal.Mistake, Lines := Numbers.Internal.Lines;
+
+CONST
+  (** The result is there, with the accuracy that the call promises. *)
+  Ok* = M.Ok;
+  (** A result passes the largest REAL. `Exponential` also: the matrix is too large for any digit to be right. *)
+  TooLarge* = M.TooLarge;
+  (** An operand holds a NaN or an infinity. *)
+  NotFinite* = M.NotFinite;
+  (** Symmetric: the matrix is not symmetric to the last bit. *)
+  NotSymmetric* = M.NotSymmetric;
+  (** The iteration did not end within its limit, or a result is not as accurate as promised. No matrix is known that does this. *)
+  NotSettled* = M.NotSettled;
+  (** The system refuses the memory that the work would take. Nothing was changed. On macOS this cannot always be told before. *)
+  NoMemory* = M.NoMemory;
+
+  Unit = 1.1102230246251565E-16;        (* 2^-53. LIMITS.md#form-of-a-real *)
+  Faint = 2.6469779601696886E-23;       (* 2^-75 *)
+  Round = 1.1102230246251565E-16;        (* 2^-53: what rounding does to a line in one turn, beside the two lines it comes from *)
+  Tiny = 3.4395525670743494E-136;       (* 2^-450. LIMITS.md#staying-inside-the-reals *)
+  MaxSweeps = 60;                       (* Jacobi settles in about ten. LIMITS.md#rounds-for-eigenvalues *)
+  MaxTries = 60;                        (* for one eigenvalue; two or three are usual. LIMITS.md#rounds-for-eigenvalues *)
+  Patience = 15;                        (* steps for one eigenvalue before the measure of a small element changes. LIMITS.md#rounds-for-eigenvalues *)
+
+(* The tangent of the angle that makes the element c between a and b zero. With
+   ratio r it is that for a, b * r * r and c * r, divided by r. *)
+PROCEDURE Tangent(a, b, c, ratio: REAL): REAL;
+VAR x, t: REAL;
+BEGIN
+  x := 0.5 * (b * ratio * ratio - a) / c;
+  IF ABS(x) > 1.0E+100 THEN t := 0.5 / x ELSE t := 1.0 / (ABS(x) + Math.Sqrt(x * x + ratio * ratio)); IF x < 0.0 THEN t := -t END END
+RETURN t
+END Tangent;
+
+(* u * a * v / (|u| |v|) for one line of u and of v, with about 32 digits. The
+   lines of a are columns. If u and v are nearly singular or eigenvectors, the
+   error of the value is the square of theirs. *)
+PROCEDURE Quotient(u, a, v: Grid.Grid; k: INTEGER): REAL;
+VAR j: INTEGER; hi, lo, nh, nl, dh, dl, eh, el, x, t: REAL;
+BEGIN
+  nh := 0.0; nl := 0.0;
+  FOR j := 0 TO a.lines - 1 DO
+    hi := 0.0; lo := 0.0; Grid.WideDot(a, j, u, k, hi, lo); t := Grid.Get(v, k, j);
+    nl := nl + t * lo; Grid.AddProduct(t, hi, nh, nl)
+  END;
+  dh := 0.0; dl := 0.0; Grid.WideDot(u, k, u, k, dh, dl); eh := 0.0; el := 0.0; Grid.WideDot(v, k, v, k, eh, el);
+  (* Both lengths are 1 to about 16 digits, so the root of their product is 1 + e / 2. *)
+  t := 0.5 * (((dh - 1.0) + dl) + ((eh - 1.0) + el)); x := nh + (nl - nh * t)
+RETURN x
+END Quotient;
+
+(* Scale a line to length 1, with its first largest element positive if sign. *)
+PROCEDURE Normalize(VAR g: Grid.Grid; line: INTEGER; sign: BOOLEAN);
+VAR j: INTEGER; hi, lo, most: REAL;
+BEGIN
+  hi := 0.0; lo := 0.0; Grid.WideDot(g, line, g, line, hi, lo); hi := 1.0 / Math.Sqrt(hi);
+  IF sign THEN
+    most := 0.0;
+    FOR j := 0 TO g.size - 1 DO IF ABS(Grid.Get(g, line, j)) > ABS(most) * 1.0000001 THEN most := Grid.Get(g, line, j) END END;
+    IF most < 0.0 THEN hi := -hi END
+  END;
+  Grid.Scale(g, line, hi, 0)
+END Normalize;
+
+(* The values of the line go up, or down. The lines of the others follow. *)
+PROCEDURE Sort(VAR values, g, h: Grid.Grid; up, both: BOOLEAN);
+VAR i, k, best: INTEGER; x, y: REAL;
+BEGIN
+  FOR i := 0 TO values.size - 2 DO  (* LIMITS.md#counts-of-the-method *)
+    best := i;
+    FOR k := i + 1 TO values.size - 1 DO
+      x := Grid.Get(values, 0, k); y := Grid.Get(values, 0, best);
+      IF up & (x < y) OR ~up & (x > y) THEN best := k END
+    END;
+    IF best # i THEN
+      x := Grid.Get(values, 0, i); Grid.Put(values, 0, i, Grid.Get(values, 0, best)); Grid.Put(values, 0, best, x);
+      Grid.Swap(g, i, best); IF both THEN Grid.Swap(h, i, best) END
+    END
+  END
+END Sort;
+
+PROCEDURE Unscale(VAR values: Grid.Grid; n: INTEGER): BOOLEAN;
+BEGIN Lines.ScaleLine(values, 0, n)
+RETURN Math.IsFinite(Grid.Largest(values, 0, 0))
+END Unscale;
+
+PROCEDURE ScaleAll(VAR g: Grid.Grid; n: INTEGER);
+VAR i: INTEGER;
+BEGIN FOR i := 0 TO g.lines - 1 DO Lines.ScaleLine(g, i, n) END END ScaleAll;
+
+(* Lines whose sizes are alike. Then small eigenvalues come from the difference of
+   large numbers, and no method can know more digits of them than another. *)
+PROCEDURE Alike(g: Grid.Grid): BOOLEAN;
+VAR i: INTEGER; x, low, high: REAL;
+BEGIN
+  low := 0.0; high := 0.0;
+  FOR i := 0 TO g.lines - 1 DO x := Grid.Largest(g, i, 0); IF x > high THEN high := x END; IF (x > 0.0) & ((low = 0.0) OR (x < low)) THEN low := x END END
+RETURN low >= 1.0E-6 * high  (* LIMITS.md#improvements-of-an-eigenvector *)
+END Alike;
+
+(* The symmetric g by mirrors to three diagonals d and e, and the lines of z := those
+   mirrors. g is destroyed. *)
+PROCEDURE ThreeDiagonals(VAR g, z, d, e: Grid.Grid);
+VAR v, p, tau: Grid.Grid; n, i, k: INTEGER; x, y, norm, f: REAL;
+BEGIN
+  n := g.lines; Grid.Open(v, n, n); DEFER Grid.Close(v); Grid.Open(p, 1, n); DEFER Grid.Close(p); Grid.Open(tau, 1, n); DEFER Grid.Close(tau);
+  FOR k := 0 TO n - 2 DO  (* LIMITS.md#counts-of-the-method *)
+    Grid.Put(d, 0, k, Grid.Get(g, k, k)); x := Grid.Get(g, k, k + 1); y := Grid.Dot(g, k, g, k, k + 2, n);
+    IF y = 0.0 THEN Grid.Put(e, 0, k, x)
+    ELSE
+      norm := Math.Sqrt(x * x + y); f := 1.0 / (norm * (norm + ABS(x))); IF x > 0.0 THEN norm := -norm END;
+      Grid.Copy(v, k, g, k, k + 1); Grid.Put(v, k, k + 1, x - norm); Grid.Put(e, 0, k, norm); Grid.Put(tau, 0, k, f);
+      y := 0.0; FOR i := k + 1 TO n - 1 DO x := f * Grid.Dot(g, i, v, k, k + 1, n); Grid.Put(p, 0, i, x); y := y + x * Grid.Get(v, k, i) END;
+      Grid.AddScaled(p, 0, -0.5 * f * y, v, k, k + 1);
+      FOR i := k + 1 TO n - 1 DO Grid.AddScaled(g, i, -Grid.Get(v, k, i), p, 0, k + 1); Grid.AddScaled(g, i, -Grid.Get(p, 0, i), v, k, k + 1) END
+    END
+  END;
+  Grid.Put(d, 0, n - 1, Grid.Get(g, n - 1, n - 1));
+  FOR i := 0 TO n - 1 DO Grid.Scale(z, i, 0.0, 0); Grid.Put(z, i, i, 1.0) END;
+  FOR k := n - 2 TO 0 BY -1 DO
+    f := Grid.Get(tau, 0, k); IF f # 0.0 THEN FOR i := k + 1 TO n - 1 DO Grid.AddScaled(z, i, -f * Grid.Dot(z, i, v, k, k + 1, n), v, k, k + 1) END END
+  END
+END ThreeDiagonals;
+
+(* Turn the lines of z until e, beside the diagonal d, is gone: the steps of QL with
+   Wilkinson's shift. FALSE if that does not end. *)
+PROCEDURE TurnAway(VAR d, e, z: Grid.Grid): BOOLEAN;
+VAR n, l, m, i, tries: INTEGER; small, x, g, r, s, c, p, f, b: REAL; good: BOOLEAN;
+BEGIN
+  n := d.size; small := 0.0; FOR i := 0 TO n - 1 DO x := ABS(Grid.Get(d, 0, i)) + ABS(Grid.Get(e, 0, i)); IF x > small THEN small := x END END; small := 0.25 * Unit * small;
+  good := TRUE; l := 0; tries := 0;
+  WHILE good & (l < n) DO
+    m := l; WHILE (m < n - 1) & (ABS(Grid.Get(e, 0, m)) > small) DO INC(m) END;
+    IF m = l THEN INC(l); tries := 0
+    ELSIF tries = MaxTries THEN good := FALSE
+    ELSE
+      INC(tries); x := Grid.Get(e, 0, l); g := (Grid.Get(d, 0, l + 1) - Grid.Get(d, 0, l)) / (2.0 * x);
+      IF ABS(g) > 1.0E+100 THEN r := ABS(g) ELSE r := Math.Sqrt(g * g + 1.0) END; IF g < 0.0 THEN r := -r END;
+      g := Grid.Get(d, 0, m) - Grid.Get(d, 0, l) + x / (g + r); s := 1.0; c := 1.0; p := 0.0; i := m - 1; r := 1.0;
+      WHILE (i >= l) & (r # 0.0) DO
+        x := Grid.Get(e, 0, i); f := s * x; b := c * x; r := Math.Sqrt(f * f + g * g); Grid.Put(e, 0, i + 1, r);
+        IF r = 0.0 THEN Grid.Put(d, 0, i + 1, Grid.Get(d, 0, i + 1) - p); Grid.Put(e, 0, m, 0.0)      (* it falls apart here *)
+        ELSE
+          s := f / r; c := g / r; g := Grid.Get(d, 0, i + 1) - p; x := (Grid.Get(d, 0, i) - g) * s + 2.0 * c * b; p := s * x;
+          Grid.Put(d, 0, i + 1, g + p); g := c * x - b; Grid.Rotate(z, i, i + 1, c, s); DEC(i)
+        END
+      END;
+      IF r # 0.0 THEN Grid.Put(d, 0, l, Grid.Get(d, 0, l) - p); Grid.Put(e, 0, l, g); Grid.Put(e, 0, m, 0.0) END
+    END
+  END
+RETURN good
+END TurnAway;
+
+(* What Symmetric and SVD promise, in units of the last digit for a matrix with so many lines *)
+PROCEDURE Promised(lines: INTEGER): REAL;
+RETURN 8.0 * FLT(lines) * Unit
+END Promised;
+
+(* ---- Symmetric matrices ---- *)
+
+(** The eigenvalues and eigenvectors of a symmetric matrix: a * vectors = vectors * the diagonal matrix of values. The values are a vector and
+    go up. Column k of vectors belongs to value k, and the columns are orthonormal.
+
+    Ok means that this was checked. Each element of a * vectors - vectors * diagonal is within 8 * n * 2^-53 of the largest element of a, for n
+    rows, and the vectors are orthonormal within 8 * n * 2^-53. NotSymmetric if a is not symmetric to the last bit, NotSettled if no such
+    result was found. On failure values and vectors stay as they were. *)
+PROCEDURE Symmetric*(a: M.Matrix; VAR values, vectors: M.Matrix): INTEGER;
+VAR g, h, v, w, beside: Grid.Grid; i, p, q, n, shift, sweeps, status: INTEGER; x, y, z, t, c, s, faint: REAL; turned: BOOLEAN; one: M.Matrix;
+BEGIN
+  Mistake.NeedSquare("Spectrum.Symmetric", a); n := M.Rows(a);
+  status := Store.Check(a, 8);
+  IF status # Ok THEN (* that is the answer *)
+  ELSIF ~M.IsSymmetric(a) THEN status := NotSymmetric
+  ELSE
+    Store.Load(a, FALSE, g); DEFER Grid.Close(g); M.Identity(n, one); Store.Load(one, FALSE, v); DEFER Grid.Close(v);
+    Grid.Open(w, 1, n); DEFER Grid.Close(w); Grid.Open(h, n, n); DEFER Grid.Close(h);
+    x := M.Largest(a); shift := 0; IF x > 0.0 THEN shift := Lines.Gentle(x, 900) END; PACK(x, -shift); faint := Faint * x;  (* LIMITS.md#staying-inside-the-reals *)
+    ScaleAll(g, -shift); FOR i := 0 TO n - 1 DO Grid.Copy(h, i, g, i, 0) END;
+    (* By way of three diagonals it takes a small part of the time. The turns of Jacobi keep digits of small
+       eigenvalues where the lines are of very different size, and for few lines they are as fast. *)
+    turned := TRUE; sweeps := 0;
+    IF (n >= 16) & (x > 0.0) & Alike(g) THEN  (* LIMITS.md#two-ways-to-the-same-result *)
+      Grid.Open(beside, 1, n); DEFER Grid.Close(beside); ScaleAll(g, -Lines.Exponent(x));
+      ThreeDiagonals(g, v, w, beside); turned := ~TurnAway(w, beside, v);
+      IF turned THEN FOR i := 0 TO n - 1 DO Grid.Copy(g, i, h, i, 0); Grid.Scale(v, i, 0.0, 0); Grid.Put(v, i, i, 1.0) END END
+    END;
+    WHILE turned & (sweeps < MaxSweeps) DO
+      turned := FALSE; INC(sweeps);
+      FOR p := 0 TO n - 2 DO  (* LIMITS.md#counts-of-the-method *)
+        FOR q := p + 1 TO n - 1 DO
+          x := Grid.Get(g, p, p); y := Grid.Get(g, q, q); z := Grid.Get(g, p, q);
+          IF (ABS(z) > faint) & (ABS(z) > Unit * Math.Sqrt(ABS(x)) * Math.Sqrt(ABS(y))) THEN
+            turned := TRUE; t := Tangent(x, y, z, 1.0); c := 1.0 / Math.Sqrt(t * t + 1.0); s := t * c;
+            Grid.Rotate(g, p, q, c, s); Grid.Rotate(v, p, q, c, s);
+            Grid.Put(g, p, p, x - t * z); Grid.Put(g, q, q, y + t * z); Grid.Put(g, p, q, 0.0); Grid.Put(g, q, p, 0.0);
+            FOR i := 0 TO n - 1 DO
+              IF (i # p) & (i # q) THEN Grid.Put(g, i, p, Grid.Get(g, p, i)); Grid.Put(g, i, q, Grid.Get(g, q, i)) END
+            END
+          END
+        END
+      END
+    END;
+    IF turned THEN status := NotSettled
+    ELSE
+      FOR i := 0 TO n - 1 DO Normalize(v, i, TRUE); Grid.Put(w, 0, i, Quotient(v, h, v, i)) END;
+      Sort(w, v, v, TRUE, FALSE);
+      x := M.Largest(a); PACK(x, -shift); s := Promised(n);
+      IF ~(Check.Fits(h, v, v, w, s * x) & Check.Straight(v, s)) THEN status := NotSettled
+      ELSIF Unscale(w, shift) THEN Store.Save(w, TRUE, values); Store.Save(v, TRUE, vectors) ELSE status := TooLarge END
+    END
+  END
+RETURN status
+END Symmetric;
+
+(* ---- Singular values ---- *)
+
+(* The first "count" lines are orthonormal. Fill in the others. *)
+PROCEDURE Complete(VAR v: Grid.Grid; count: INTEGER);
+VAR g, h, tau, q: Grid.Grid; i: INTEGER;
+BEGIN
+  Grid.Open(g, count, v.size); DEFER Grid.Close(g); Grid.Open(h, count, v.size); DEFER Grid.Close(h);
+  Grid.Open(tau, 1, count); DEFER Grid.Close(tau); Grid.Open(q, v.lines, v.size); DEFER Grid.Close(q);
+  FOR i := 0 TO count - 1 DO Grid.Copy(g, i, v, i, 0) END;
+  Lines.Reflect(g, h, tau); Lines.Gather(h, tau, q);
+  FOR i := count TO v.lines - 1 DO Grid.Copy(v, i, q, i, 0) END
+END Complete;
+
+(* Bring the largest element of line i between 1 and 2, and add the power of two
+   that was taken out to cell i of power. The squares of a line are then never
+   lost, however small it is beside others. *)
+PROCEDURE Renew(VAR w: Grid.Grid; i: INTEGER; VAR power, loss: Grid.Grid);
+VAR n: INTEGER; most, x: REAL;
+BEGIN
+  most := Grid.Largest(w, i, 0);
+  IF most > 0.0 THEN n := Lines.Exponent(most); IF n # 0 THEN Lines.ScaleLine(w, i, -n); Grid.Put(power, 0, i, Grid.Get(power, 0, i) + FLT(n)); x := Grid.Get(loss, 0, i); PACK(x, -n); Grid.Put(loss, 0, i, x) END END
+END Renew;
+
+(* a = u * diag(s) * transposed v for lines that are columns, m >= n. All grids
+   but a are opened here. *)
+PROCEDURE Decompose(VAR a, u, s, v: Grid.Grid): INTEGER;
+VAR g, reflections, tau, q, p, w, power, loss, squares: Grid.Grid; i, j, k, n, e, sweeps, status: INTEGER; x, y, z, t, c, d, ratio, limit, mine, other: REAL; turned: BOOLEAN;
+BEGIN
+  n := a.lines; status := Ok;
+  Grid.Open(u, n, a.size); Grid.Open(s, 1, n); Grid.Open(v, n, n);
+  Grid.Open(g, n, a.size); DEFER Grid.Close(g); Grid.Open(reflections, n, a.size); DEFER Grid.Close(reflections);
+  Grid.Open(tau, 1, n); DEFER Grid.Close(tau); Grid.Open(q, n, a.size); DEFER Grid.Close(q);
+  Grid.Open(p, n, n); DEFER Grid.Close(p); Grid.Open(w, n, n); DEFER Grid.Close(w);
+  Grid.Open(power, 1, n); DEFER Grid.Close(power);
+  Grid.Open(loss, 1, n); DEFER Grid.Close(loss);        (* what rounding has done to each line, in its own unit *)
+  Grid.Open(squares, 1, n); DEFER Grid.Close(squares);  (* the sum of the squares of each line of w, formed anew when the line changes *)
+  FOR i := 0 TO n - 1 DO Grid.Copy(g, i, a, i, 0); Grid.Put(p, i, i, 1.0) END;
+  Lines.Reflect(g, reflections, tau); Lines.Gather(reflections, tau, q);
+  (* a = q * r. Rotate the columns of transposed r, the lines of w, until they
+     are at right angles: transposed r * p = v * s, so a = (q * p) * s * transposed v. *)
+  FOR i := 0 TO n - 1 DO
+    FOR j := i TO n - 1 DO Grid.Put(w, i, j, Grid.Get(g, j, i)) END;
+    Renew(w, i, power, loss); Grid.Put(squares, 0, i, Grid.Dot(w, i, w, i, 0, n))
+  END;
+  limit := 2.0 * Unit * Math.Sqrt(FLT(Math.Max(n, 1))); sweeps := 0;
+  REPEAT
+    turned := FALSE; INC(sweeps);
+    FOR i := 0 TO n - 2 DO  (* LIMITS.md#counts-of-the-method *)
+      FOR k := i + 1 TO n - 1 DO
+        x := Grid.Get(squares, 0, i); y := Grid.Get(squares, 0, k); e := FLOOR(Grid.Get(power, 0, k) - Grid.Get(power, 0, i));
+        t := y; PACK(t, Math.Min(2 * e, 100));
+        IF (x < t) OR (x = 0.0) & (y > 0.0) THEN          (* the order of the pairs changes, so one may be left out of this sweep *)
+          turned := TRUE;
+          Grid.Swap(w, i, k); Grid.Swap(p, i, k); t := x; x := y; y := t;
+          t := Grid.Get(power, 0, i); Grid.Put(power, 0, i, Grid.Get(power, 0, k)); Grid.Put(power, 0, k, t); e := -e;
+          t := Grid.Get(loss, 0, i); Grid.Put(loss, 0, i, Grid.Get(loss, 0, k)); Grid.Put(loss, 0, k, t);
+          Grid.Put(squares, 0, i, x); Grid.Put(squares, 0, k, y)
+        END;
+        IF y > 0.0 THEN
+          z := Grid.Dot(w, i, w, k, 0, n);
+          IF ABS(z) > limit * Math.Sqrt(x) * Math.Sqrt(y) THEN
+            turned := TRUE; ratio := 1.0; PACK(ratio, e);
+            t := Tangent(x, y, z, ratio); d := t * ratio; c := 1.0 / Math.Sqrt(d * d + 1.0);
+            Grid.Blend(w, i, k, c, c * d * ratio, c * t); Grid.Rotate(p, i, k, c, c * d);
+            (* A turn keeps the sum of the squares of what was lost. To add the sizes would double them at each turn by 45 degrees. *)
+            mine := Grid.Get(loss, 0, i); other := Grid.Get(loss, 0, k); d := d * ratio;
+            Grid.Put(loss, 0, i, c * Math.Sqrt(mine * mine + d * other * (d * other) + Round * Round * (x + d * y * d)));
+            Grid.Put(loss, 0, k, c * Math.Sqrt(other * other + t * mine * (t * mine) + Round * Round * (y + t * x * t)));
+            (* A line no larger than what rounding has done to it says nothing. It would turn
+               for ever, each time around a smaller remainder, and never be 0. Before Renew: a
+               line of almost nothing would make its loss larger than any REAL. *)
+            IF Math.Sqrt(Grid.Dot(w, k, w, k, 0, n)) <= Grid.Get(loss, 0, k) THEN Grid.Scale(w, k, 0.0, 0) END;
+            Renew(w, i, power, loss); Renew(w, k, power, loss);
+            Grid.Put(squares, 0, i, Grid.Dot(w, i, w, i, 0, n)); Grid.Put(squares, 0, k, Grid.Dot(w, k, w, k, 0, n))
+          END
+        END
+      END
+    END
+  UNTIL ~turned OR (sweeps = MaxSweeps);
+  IF turned THEN status := NotSettled
+  ELSE
+    FOR k := 0 TO n - 1 DO x := Math.Sqrt(Grid.Dot(w, k, w, k, 0, n)); PACK(x, FLOOR(Grid.Get(power, 0, k))); Grid.Put(s, 0, k, x) END;
+    Sort(s, w, p, FALSE, TRUE);
+    k := 0;
+    WHILE (k < n) & (Grid.Get(s, 0, k) > 0.0) DO Grid.Copy(v, k, w, k, 0); Normalize(v, k, FALSE); INC(k) END;
+    IF k < n THEN Complete(v, k) END;
+    FOR k := 0 TO n - 1 DO
+      Normalize(p, k, FALSE);
+      FOR i := 0 TO n - 1 DO Grid.AddScaled(u, k, Grid.Get(p, k, i), q, i, 0) END; Normalize(u, k, FALSE)
+    END;
+    FOR k := 0 TO n - 1 DO                      (* sharpen the values where that helps *)
+      IF Grid.Get(s, 0, k) > 1.5E-8 * Grid.Get(s, 0, 0) THEN Grid.Put(s, 0, k, Quotient(u, a, v, k)) END
+    END;
+    Sort(s, u, v, FALSE, TRUE)
+  END
+RETURN status
+END Decompose;
+
+
+(* The parts of a, which must be finite, each opened here. shift is the power of
+   two that was taken out of s. *)
+PROCEDURE Parts(a: M.Matrix; VAR u, s, v: Grid.Grid; VAR shift: INTEGER): INTEGER;
+VAR g, h: Grid.Grid; most, limit: REAL; wide, good: BOOLEAN; status: INTEGER;
+BEGIN
+  wide := M.Rows(a) < M.Columns(a); Store.Load(a, ~wide, g); DEFER Grid.Close(g);
+  most := M.Largest(a); shift := 0; IF most > 0.0 THEN shift := Lines.Gentle(most, 900) END; ScaleAll(g, -shift);  (* LIMITS.md#staying-inside-the-reals *)
+  IF wide THEN status := Decompose(g, v, s, u) ELSE status := Decompose(g, u, s, v) END;
+  IF status = Ok THEN                                   (* no Ok without a look at the result *)
+    Store.Load(a, wide, h); DEFER Grid.Close(h); ScaleAll(h, -shift); PACK(most, -shift); limit := Promised(Math.Max(g.lines, g.size));
+    IF wide THEN good := Check.Fits(g, v, u, s, limit * most) & Check.Fits(h, u, v, s, limit * most)
+    ELSE good := Check.Fits(h, v, u, s, limit * most) & Check.Fits(g, u, v, s, limit * most)
+    END;
+    IF ~(good & Check.Straight(u, limit) & Check.Straight(v, limit)) THEN status := NotSettled END
+  END
+RETURN status
+END Parts;
+
+(** The singular values: a = u * diag(s) * transposed v for m rows and n columns. With k the smaller of m and n, u is m by k and v is n by k,
+    both with orthonormal columns, and s is a vector of the k singular values, which go down and are not negative.
+
+    Ok means that this was checked. Each element of a * v - u * diag(s) is within 8 * 2^-53 of the largest element of a, times the larger of m
+    and n, and so is each element of transposed a * u - v * diag(s). So a small singular value has fewer correct digits. NotSettled if no such
+    result was found. On failure u, s and v stay as they were. *)
+PROCEDURE SVD*(a: M.Matrix; VAR u, s, v: M.Matrix): INTEGER;
+VAR g, h, w: Grid.Grid; shift, status: INTEGER;
+BEGIN
+  status := Store.Check(a, 8);
+  IF status # Ok THEN (* that is the answer *)
+  ELSE
+    status := Parts(a, g, w, h, shift); DEFER Grid.Close(g); DEFER Grid.Close(w); DEFER Grid.Close(h);
+    IF status = Ok THEN
+      IF Unscale(w, shift) THEN Store.Save(g, TRUE, u); Store.Save(w, TRUE, s); Store.Save(h, TRUE, v) ELSE status := TooLarge END
+    END
+  END
+RETURN status
+END SVD;
+
+(* The number of singular values that count: those above the largest times
+   2^-52 times the larger of m and n. Smaller ones cannot be told from the
+   rounding of a itself. *)
+PROCEDURE Counting(a: M.Matrix; s: Grid.Grid): INTEGER;
+VAR k: INTEGER; limit: REAL;
+BEGIN
+  k := 0;
+  IF s.size > 0 THEN
+    limit := 2.0 * Unit * FLT(Math.Max(M.Rows(a), M.Columns(a))) * Grid.Get(s, 0, 0);
+    WHILE (k < s.size) & (Grid.Get(s, 0, Math.Min(k, s.size - 1)) > limit) DO INC(k) END
+  END
+RETURN k
+END Counting;
+
+(** The number of independent columns, or rows, as far as the digits tell: how many singular values pass 2^-52 of the largest one, times the
+    larger of rows and columns. For another limit count the values of `SVD` yourself. On failure rank stays as it was. *)
+PROCEDURE Rank*(a: M.Matrix; VAR rank: INTEGER): INTEGER;
+VAR g, h, w: Grid.Grid; shift, status: INTEGER;
+BEGIN
+  status := Store.Check(a, 8);
+  IF status # Ok THEN (* that is the answer *)
+  ELSE
+    status := Parts(a, g, w, h, shift); DEFER Grid.Close(g); DEFER Grid.Close(w); DEFER Grid.Close(h);
+    IF status = Ok THEN rank := Counting(a, w) END
+  END
+RETURN status
+END Rank;
+
+(** The most that a can stretch a vector: the largest singular value, or 0 for a matrix without elements. On failure norm stays as it was. *)
+PROCEDURE SpectralNorm*(a: M.Matrix; VAR norm: REAL): INTEGER;
+VAR u, s, v: M.Matrix; status: INTEGER;
+BEGIN
+  status := SVD(a, u, s, v);
+  IF status = Ok THEN IF M.Rows(s) = 0 THEN norm := 0.0 ELSE norm := M.Item(s, 0) END END
+RETURN status
+END SpectralNorm;
+
+(** Least squares for a matrix of any shape and rank: of all x that make the sum of the squares of a * x - b least, the shortest. It uses the
+    singular values that `Rank` counts. For independent columns Linear.LeastSquares is more accurate. On failure x stays as it was. *)
+PROCEDURE MinimumNorm*(a, b: M.Matrix; VAR x: M.Matrix): INTEGER;
+VAR g, h, w, sides, r: Grid.Grid; i, k, n, shift, power, status: INTEGER; y, most: REAL; t: M.Matrix;
+BEGIN
+  IF M.Rows(a) # M.Rows(b) THEN Mistake.Mismatch("Spectrum.MinimumNorm", a, b) END;
+  status := Store.Check(a, 8); IF status = Ok THEN status := Store.Check(b, 4) END;
+  IF status # Ok THEN (* that is the answer *)
+  ELSE
+    status := Parts(a, g, w, h, shift); DEFER Grid.Close(g); DEFER Grid.Close(w); DEFER Grid.Close(h);
+    IF status = Ok THEN
+      Store.Load(b, TRUE, sides); DEFER Grid.Close(sides); Grid.Open(r, sides.lines, M.Columns(a)); DEFER Grid.Close(r);
+      n := Counting(a, w); most := M.Largest(b); power := 0; IF most > 0.0 THEN power := Lines.Exponent(most) END; ScaleAll(sides, -power);
+      FOR i := 0 TO sides.lines - 1 DO
+        FOR k := 0 TO n - 1 DO
+          y := Grid.Dot(g, k, sides, i, 0, sides.size) / Grid.Get(w, 0, k); Grid.AddScaled(r, i, y, h, k, 0)
+        END
+      END;
+      ScaleAll(r, power - shift); Store.Save(r, TRUE, t); IF M.IsFinite(t) THEN x := t ELSE status := TooLarge END
+    END
+  END
+RETURN status
+END MinimumNorm;
+
+(** The matrix x for which x * b is MinimumNorm(a, b) for every b, also called after Moore and Penrose. On failure x stays as it was. *)
+PROCEDURE PseudoInverse*(a: M.Matrix; VAR x: M.Matrix): INTEGER;
+VAR one: M.Matrix;
+BEGIN M.Identity(M.Rows(a), one)
+RETURN MinimumNorm(a, one, x)
+END PseudoInverse;
+
+(* ---- General matrices ---- *)
+
+(* h := transposed z * h * z with zeros below the first subdiagonal. The lines
+   of h are rows and the lines of z columns. *)
+PROCEDURE Hessenberg(VAR h, z: Grid.Grid);
+VAR v, w: Grid.Grid; i, k, n, e: INTEGER; most, alpha, length, beta, t: REAL;
+BEGIN
+  n := h.lines; Grid.Open(v, 1, n); DEFER Grid.Close(v); Grid.Open(w, 1, n); DEFER Grid.Close(w);
+  FOR k := 0 TO n - 3 DO  (* LIMITS.md#counts-of-the-method *)
+    most := 0.0; FOR i := k + 2 TO n - 1 DO IF ABS(Grid.Get(h, i, k)) > most THEN most := ABS(Grid.Get(h, i, k)) END END;
+    IF most > 0.0 THEN
+      IF ABS(Grid.Get(h, k + 1, k)) > most THEN most := ABS(Grid.Get(h, k + 1, k)) END;
+      e := Lines.Exponent(most); Grid.Scale(v, 0, 0.0, 0);
+      FOR i := k + 1 TO n - 1 DO Grid.Put(v, 0, i, Grid.Get(h, i, k)) END; Lines.ScaleLine(v, 0, -e);
+      alpha := Grid.Get(v, 0, k + 1); length := Math.Sqrt(Grid.Dot(v, 0, v, 0, k + 1, n));
+      IF alpha < 0.0 THEN beta := length ELSE beta := -length END;
+      Grid.Put(v, 0, k + 1, alpha - beta); t := 1.0 / (length * (length + ABS(alpha)));
+      Grid.Scale(w, 0, 0.0, 0);
+      FOR i := k + 1 TO n - 1 DO Grid.AddScaled(w, 0, Grid.Get(v, 0, i), h, i, k) END;
+      FOR i := k + 1 TO n - 1 DO Grid.AddScaled(h, i, -(t * Grid.Get(v, 0, i)), w, 0, k) END;
+      FOR i := 0 TO n - 1 DO Grid.AddScaled(h, i, -(t * Grid.Dot(h, i, v, 0, k + 1, n)), v, 0, k + 1) END;
+      Grid.Scale(w, 0, 0.0, 0);
+      FOR i := k + 1 TO n - 1 DO Grid.AddScaled(w, 0, Grid.Get(v, 0, i), z, i, 0) END;
+      FOR i := k + 1 TO n - 1 DO Grid.AddScaled(z, i, -(t * Grid.Get(v, 0, i)), w, 0, 0) END;
+      FOR i := k + 2 TO n - 1 DO Grid.Put(h, i, k, 0.0) END
+    END
+  END
+END Hessenberg;
+
+PROCEDURE MixColumns(VAR h: Grid.Grid; j, count, last: INTEGER; a, b: Grid.Triple);
+VAR i: INTEGER;
+BEGIN FOR i := 0 TO last DO Grid.MixCells(h, i, j, count, a, b) END END MixColumns;
+
+(* Make h quasi-triangular: blocks of one or two rows on the diagonal, where a
+   block of two has a pair of complex eigenvalues. By the double-shift QR
+   method of Francis, as in EISPACK's hqr2. re and im get the eigenvalues. *)
+PROCEDURE Triangularize(VAR h, z, re, im: Grid.Grid): INTEGER;
+VAR i, k, l, m, n, last, tries, status: INTEGER; p, q, r, s, t, w, x, y, d, shift, norm, least, before: REAL; a, b: Grid.Triple; found: BOOLEAN;
+
+  PROCEDURE H(i, j: INTEGER): REAL;
+  RETURN Grid.Get(h, i, j)
+  END H;
+
+  PROCEDURE Add(from, to: INTEGER; x: REAL);
+  VAR i: INTEGER;
+  BEGIN FOR i := from TO to DO Grid.Put(h, i, i, Grid.Get(h, i, i) + x) END END Add;
+
+  PROCEDURE Value(k: INTEGER; x, y: REAL);
+  BEGIN Grid.Put(re, 0, k, x); Grid.Put(im, 0, k, y) END Value;
+
+BEGIN
+  n := h.lines; last := n - 1; tries := 0; shift := 0.0; status := Ok; norm := 0.0; least := 0.0;
+  FOR i := 0 TO n - 1 DO norm := norm + Grid.Total(h, i) END;
+  WHILE (last >= 0) & (status = Ok) DO
+    l := last; found := FALSE;                          (* the start of the last block that does not split *)
+    WHILE (l > 0) & ~found DO
+      (* In a block for the value 0 the diagonal is only rounding too. So after a while the whole matrix is the measure. *)
+      s := ABS(H(l - 1, l - 1)) + ABS(H(l, l)); IF tries > Patience THEN s := norm ELSIF s = 0.0 THEN s := norm / FLT(n) END;
+      IF (ABS(H(l, l - 1)) <= 2.0 * Unit * s) OR (ABS(H(l, l - 1)) < Tiny) THEN found := TRUE; Grid.Put(h, l, l - 1, 0.0) ELSE DEC(l) END
+    END;
+    IF l = last THEN
+      Add(last, last, shift); Value(last, H(last, last), 0.0); DEC(last); tries := 0
+    ELSIF l = last - 1 THEN
+      w := H(last, last - 1) * H(last - 1, last); p := 0.5 * (H(last - 1, last - 1) - H(last, last)); q := p * p + w; d := Math.Sqrt(ABS(q));
+      Add(last - 1, last, shift); x := H(last, last);
+      IF q >= 0.0 THEN                                  (* two real values: split the block *)
+        IF p >= 0.0 THEN d := p + d ELSE d := p - d END;
+        s := H(last, last - 1); t := Math.Sqrt(s * s + d * d);
+        p := s / t; q := d / t;                         (* the sine and cosine of a rotation *)
+        FOR i := last - 1 TO n - 1 DO
+          y := H(last - 1, i); Grid.Put(h, last - 1, i, q * y + p * H(last, i)); Grid.Put(h, last, i, q * H(last, i) - p * y)
+        END;
+        FOR i := 0 TO last DO
+          y := H(i, last - 1); Grid.Put(h, i, last - 1, q * y + p * H(i, last)); Grid.Put(h, i, last, q * H(i, last) - p * y)
+        END;
+        Grid.Rotate(z, last - 1, last, q, -p);
+        Grid.Put(h, last, last - 1, 0.0);
+        Value(last - 1, H(last - 1, last - 1), 0.0); Value(last, H(last, last), 0.0)
+      ELSE Value(last - 1, x + p, d); Value(last, x + p, -d)
+      END;
+      DEC(last, 2); tries := 0
+    ELSIF tries = MaxTries THEN status := NotSettled
+    ELSE
+      x := H(last, last); y := H(last - 1, last - 1); w := H(last, last - 1) * H(last - 1, last);
+      (* Two equal blocks for double values part slowly, by a factor of 4 in each step, and another shift would undo that.
+         So it is only for steps that stand still. *)
+      IF tries MOD 10 = 0 THEN
+        before := least; least := ABS(H(last, last - 1)); FOR i := l + 1 TO last - 1 DO IF ABS(H(i, i - 1)) < least THEN least := ABS(H(i, i - 1)) END END
+      END;
+      IF (tries MOD 10 = 0) & (tries > 0) & (least > 0.001 * before) THEN
+        shift := shift + x; Add(0, last, -x);
+        s := ABS(H(last, last - 1)) + ABS(H(last - 1, last - 2)); x := 0.75 * s; y := x; w := -0.4375 * s * s
+      END;
+      INC(tries);
+      m := last - 1; found := FALSE;                    (* two small subdiagonal elements in a row also split *)
+      REPEAT
+        DEC(m); d := H(m, m); r := x - d; s := y - d;
+        p := (r * s - w) / H(m + 1, m) + H(m, m + 1); q := H(m + 1, m + 1) - d - r - s; r := H(m + 2, m + 1);
+        s := ABS(p) + ABS(q) + ABS(r); p := p / s; q := q / s; r := r / s;
+        IF m = l THEN found := TRUE
+        ELSE found := ABS(H(m, m - 1)) * (ABS(q) + ABS(r)) < 2.0 * Unit * (ABS(p) * (ABS(H(m - 1, m - 1)) + ABS(d) + ABS(H(m + 1, m + 1))))  (* LIMITS.md#rounding-of-a-few-steps *)
+        END
+      UNTIL found;
+      FOR i := m + 2 TO last DO Grid.Put(h, i, i - 2, 0.0); IF i > m + 2 THEN Grid.Put(h, i, i - 3, 0.0) END END;
+      FOR k := m TO last - 1 DO                         (* one double step over rows l to last *)
+        i := 3; IF k = last - 1 THEN i := 2 END; x := 1.0;  (* LIMITS.md#counts-of-the-method *)
+        IF k # m THEN
+          p := H(k, k - 1); q := H(k + 1, k - 1); r := 0.0; IF i = 3 THEN r := H(k + 2, k - 1) END;
+          x := ABS(p) + ABS(q) + ABS(r); IF x # 0.0 THEN p := p / x; q := q / x; r := r / x END
+        END;
+        s := Math.Sqrt(p * p + q * q + r * r); IF p < 0.0 THEN s := -s END;
+        IF (x # 0.0) & (s # 0.0) THEN
+          IF k # m THEN Grid.Put(h, k, k - 1, -(s * x)); Grid.Put(h, k + 1, k - 1, 0.0); IF i = 3 THEN Grid.Put(h, k + 2, k - 1, 0.0) END
+          ELSIF l # m THEN Grid.Put(h, k, k - 1, -H(k, k - 1))
+          END;
+          p := p + s; b[0] := p / s; b[1] := q / s; b[2] := r / s; a[0] := 1.0; a[1] := q / p; a[2] := r / p;
+          Grid.MixLines(h, k, i, k, n, a, b);
+          MixColumns(h, k, i, Math.Min(last, k + 3), b, a);
+          Grid.MixLines(z, k, i, 0, n, b, a)
+        END
+      END
+    END
+  END
+RETURN status
+END Triangularize;
+
+(* The eigenvector for the value of row k of the triangular h, found from the
+   bottom up, in the lines xr and xi. For a block it is that of row k + 1. *)
+PROCEDURE Climb(h: Grid.Grid; k: INTEGER; x, y: REAL; VAR xr, xi: Grid.Grid; norm: REAL);
+VAR i, n: INTEGER; most: REAL; value, a, b, c, d, r, s, t, u: Z.Complex; block, turned: BOOLEAN;
+
+  (* Move a pivot off zero by the size of the rounding. *)
+  PROCEDURE Lift(VAR t: Z.Complex);
+  BEGIN IF ABS(t.re) + ABS(t.im) < Unit * norm THEN Z.Set(Unit * norm, 0.0, t) END END Lift;
+
+  PROCEDURE Trade(VAR a, b: Z.Complex);
+  VAR t: Z.Complex;
+  BEGIN t := a; a := b; b := t END Trade;
+
+  (* Is the larger of a and b larger than those of c and d? *)
+  PROCEDURE Larger(a, b, c, d: Z.Complex): BOOLEAN;
+  VAR x: REAL;
+  BEGIN x := Z.Abs(a); IF Z.Abs(b) > x THEN x := Z.Abs(b) END
+  RETURN (x > Z.Abs(c)) & (x > Z.Abs(d))
+  END Larger;
+
+  (* minus the sum of h(i, j) * x(j) for j >= from *)
+  PROCEDURE Side(i, from: INTEGER; VAR t: Z.Complex);
+  BEGIN Z.Set(-Grid.Dot(h, i, xr, 0, from, n), -Grid.Dot(h, i, xi, 0, from, n), t) END Side;
+
+  PROCEDURE Store(i: INTEGER; t: Z.Complex);
+  BEGIN Grid.Put(xr, 0, i, t.re); Grid.Put(xi, 0, i, t.im) END Store;
+
+BEGIN
+  n := h.lines; Z.Set(x, y, value); Grid.Scale(xr, 0, 0.0, 0); Grid.Scale(xi, 0, 0.0, 0);
+  IF y = 0.0 THEN Grid.Put(xr, 0, k, 1.0); i := k - 1
+  ELSE                                                  (* the block k, k + 1, by its larger corner *)
+    IF ABS(Grid.Get(h, k, k + 1)) >= ABS(Grid.Get(h, k + 1, k)) THEN
+      Grid.Put(xr, 0, k, Grid.Get(h, k, k + 1)); Grid.Put(xr, 0, k + 1, x - Grid.Get(h, k, k)); Grid.Put(xi, 0, k + 1, y)
+    ELSE Grid.Put(xr, 0, k, x - Grid.Get(h, k + 1, k + 1)); Grid.Put(xi, 0, k, y); Grid.Put(xr, 0, k + 1, Grid.Get(h, k + 1, k))
+    END;
+    i := k - 1
+  END;
+  WHILE i >= 0 DO
+    most := Grid.Largest(xr, 0, 0); IF Grid.Largest(xi, 0, 0) > most THEN most := Grid.Largest(xi, 0, 0) END;
+    IF most > 1.0E+100 THEN Grid.Scale(xr, 0, 1.0 / most, 0); Grid.Scale(xi, 0, 1.0 / most, 0) END;  (* LIMITS.md#staying-inside-the-reals *)
+    block := FALSE; IF i > 0 THEN block := Grid.Get(h, i, i - 1) # 0.0 END;
+    Side(i, i + 1, r);
+    IF ~block THEN Z.Set(Grid.Get(h, i, i) - value.re, -value.im, d); Lift(d); Z.Divide(r, d, t); Store(i, t); DEC(i)
+    ELSE                                                (* two equations: a t + b u = s, c t + d u = r *)
+      Side(i - 1, i + 1, s); Z.Set(Grid.Get(h, i - 1, i - 1) - value.re, -value.im, a); Z.Set(Grid.Get(h, i, i) - value.re, -value.im, d);
+      Z.Set(Grid.Get(h, i - 1, i), 0.0, b); Z.Set(Grid.Get(h, i, i - 1), 0.0, c);
+      (* By elimination from the largest of the four. That keeps the error of each
+         equation small whatever their sizes, which the rule of Cramer does not. *)
+      turned := Larger(b, d, a, c); IF turned THEN Trade(a, b); Trade(c, d) END;
+      IF Z.Abs(c) > Z.Abs(a) THEN Trade(a, c); Trade(b, d); Trade(s, r) END;
+      Lift(a); Z.Divide(c, a, c); Z.Multiply(c, b, t); Z.Subtract(d, t, d); Lift(d);
+      Z.Multiply(c, s, t); Z.Subtract(r, t, r); Z.Divide(r, d, u);
+      Z.Multiply(b, u, t); Z.Subtract(s, t, t); Z.Divide(t, a, t);
+      IF turned THEN Trade(t, u) END;
+      Store(i - 1, t); Store(i, u); DEC(i, 2)
+    END
+  END
+END Climb;
+
+(* Scale the lines k of re and im as one complex vector to length 1, and turn it
+   so that its first largest element is real and positive. *)
+PROCEDURE Turn(VAR re, im: Grid.Grid; k: INTEGER);
+VAR j, n: INTEGER; most, size, hi, lo: REAL; z, w, c: Z.Complex;
+BEGIN
+  most := Grid.Largest(re, k, 0); IF Grid.Largest(im, k, 0) > most THEN most := Grid.Largest(im, k, 0) END;
+  n := Lines.Exponent(most); Lines.ScaleLine(re, k, -n); Lines.ScaleLine(im, k, -n); most := 0.0; hi := 0.0; lo := 0.0;
+  FOR j := 0 TO re.size - 1 DO
+    Z.Set(Grid.Get(re, k, j), Grid.Get(im, k, j), z); size := Z.Abs(z); IF size > most * 1.0000001 THEN most := size; w := z END
+  END;
+  Grid.WideDot(re, k, re, k, hi, lo); Grid.WideDot(im, k, im, k, hi, lo);
+  Z.Conjugate(w, c); Z.Scale(1.0 / (most * Math.Sqrt(hi)), c, c);
+  FOR j := 0 TO re.size - 1 DO
+    Z.Set(Grid.Get(re, k, j), Grid.Get(im, k, j), z);
+    IF (z.re = w.re) & (z.im = w.im) THEN Z.Set(most / Math.Sqrt(hi), 0.0, z) ELSE Z.Multiply(z, c, z) END;
+    Grid.Put(re, k, j, z.re); Grid.Put(im, k, j, z.im + 0.0)      (* no -0 *)
+  END
+END Turn;
+
+PROCEDURE Before(re, im: Grid.Grid; x, y: REAL; k: INTEGER): BOOLEAN;
+RETURN (x < Grid.Get(re, 0, k)) OR (x = Grid.Get(re, 0, k)) & (y < Grid.Get(im, 0, k))
+END Before;
+
+(* A better vector for x + i y than lines k of re and im: the nearest one among those that the matrix less the
+   value takes to almost nothing. The singular vectors tell these, also for a defective matrix and a value that
+   occurs often, where solving equations has no answer. If there is none, the value itself is off, by a few
+   units. Then it moves so far that the smallest singular value s vanishes, that is by s / (u' v) with the
+   vectors u and v of s, and the next call sees more. A complex vector is taken as twice as many REALs. *)
+PROCEDURE Improve(a: Grid.Grid; VAR re, im: Grid.Grid; k: INTEGER; VAR x, y: REAL; largest: REAL): BOOLEAN;
+VAR g, u, s, v, best: Grid.Grid; i, j, n, m, status: INTEGER; t, f, p, q: REAL; found: BOOLEAN;
+BEGIN
+  Check.Repair;
+  n := a.lines; m := n; IF y # 0.0 THEN m := 2 * n END;
+  Grid.Open(g, m, m); DEFER Grid.Close(g); Grid.Open(best, 1, m); DEFER Grid.Close(best);
+  FOR i := 0 TO n - 1 DO                                (* line j of g is column j *)
+    FOR j := 0 TO n - 1 DO
+      t := Grid.Get(a, i, j); IF i = j THEN t := t - x END; Grid.Put(g, j, i, t); IF m > n THEN Grid.Put(g, n + j, n + i, t) END
+    END;
+    IF m > n THEN Grid.Put(g, n + i, i, y); Grid.Put(g, i, n + i, -y) END
+  END;
+  status := Decompose(g, u, s, v); DEFER Grid.Close(u); DEFER Grid.Close(s); DEFER Grid.Close(v);
+  IF status = Ok THEN
+    found := FALSE;
+    FOR i := 0 TO m - 1 DO
+      IF Grid.Get(s, 0, i) <= 4.0 * FLT(n) * Unit * largest THEN
+        f := 0.0; FOR j := 0 TO n - 1 DO f := f + Grid.Get(v, i, j) * Grid.Get(re, k, j); IF m > n THEN f := f + Grid.Get(v, i, n + j) * Grid.Get(im, k, j) END END;
+        IF ABS(f) > 0.001 THEN found := TRUE END; Grid.AddScaled(best, 0, f, v, i, 0)  (* LIMITS.md#improvements-of-an-eigenvector *)
+      END
+    END;
+    IF ~found THEN
+      Grid.Copy(best, 0, v, m - 1, 0);
+      p := Grid.Dot(u, m - 1, v, m - 1, 0, m); q := 0.0;        (* u' v = p + i q *)
+      IF m > n THEN FOR j := 0 TO n - 1 DO q := q + (Grid.Get(u, m - 1, j) * Grid.Get(v, m - 1, n + j) - Grid.Get(u, m - 1, n + j) * Grid.Get(v, m - 1, j)) END END;
+      t := p * p + q * q; f := Grid.Get(s, 0, m - 1);
+      IF f < 0.001 * largest * Math.Sqrt(t) THEN x := x + f * p / t; IF m > n THEN y := y - f * q / t END END  (* LIMITS.md#improvements-of-an-eigenvector *)
+    END;
+    FOR j := 0 TO n - 1 DO Grid.Put(re, k, j, Grid.Get(best, 0, j)); IF m > n THEN Grid.Put(im, k, j, Grid.Get(best, 0, n + j)) END END;
+    Turn(re, im, k)
+  END
+RETURN status = Ok
+END Improve;
+
+(* The eigenvalues of a square matrix, which may be complex, with vectors if
+   asked for. *)
+PROCEDURE Solve(a: M.Matrix; wanted: BOOLEAN; VAR values, realPart, imaginaryPart: M.Matrix): INTEGER;
+VAR h, own, z, re, im, xr, xi, vr, vi, list, order: Grid.Grid; i, j, k, n, shift, status: INTEGER; norm, largest, x, y: REAL; pair, good: BOOLEAN; one, t: M.Matrix;
+BEGIN
+  Mistake.NeedSquare("Spectrum.General", a); n := M.Rows(a);
+  status := Store.Check(a, 8);
+  IF status # Ok THEN (* that is the answer *)
+  ELSE
+    Store.Load(a, FALSE, h); DEFER Grid.Close(h); M.Identity(n, one); Store.Load(one, FALSE, z); DEFER Grid.Close(z);
+    Grid.Open(re, 1, n); DEFER Grid.Close(re); Grid.Open(im, 1, n); DEFER Grid.Close(im); Grid.Open(order, 1, n); DEFER Grid.Close(order);
+    shift := 0; IF M.Largest(a) > 0.0 THEN shift := Lines.Gentle(M.Largest(a), 200) END; ScaleAll(h, -shift);  (* LIMITS.md#staying-inside-the-reals *)
+    IF wanted THEN i := n ELSE i := 0 END; Grid.Open(own, i, i); DEFER Grid.Close(own); FOR i := 0 TO own.lines - 1 DO Grid.Copy(own, i, h, i, 0) END;
+    Grid.Open(vr, own.lines, own.lines); DEFER Grid.Close(vr); Grid.Open(vi, own.lines, own.lines); DEFER Grid.Close(vi);
+    largest := M.Largest(a); PACK(largest, -shift);
+    Hessenberg(h, z); status := Triangularize(h, z, re, im);
+    IF (status = Ok) & wanted THEN
+      Grid.Open(xr, 1, n); DEFER Grid.Close(xr); Grid.Open(xi, 1, n); DEFER Grid.Close(xi);
+      norm := 0.0; FOR i := 0 TO n - 1 DO x := Grid.Total(h, i); IF x > norm THEN norm := x END END; IF norm = 0.0 THEN norm := 1.0 END;
+      k := 0;
+      WHILE k < n DO                                    (* a pair starts with the positive one, and the other is its mirror image *)
+        x := Grid.Get(re, 0, k); y := Grid.Get(im, 0, k); pair := y # 0.0; Climb(h, k, x, y, xr, xi, norm);
+        FOR j := 0 TO n - 1 DO
+          Grid.AddScaled(vr, k, Grid.Get(xr, 0, j), z, j, 0); IF pair THEN Grid.AddScaled(vi, k, Grid.Get(xi, 0, j), z, j, 0) END
+        END;
+        Turn(vr, vi, k); good := Check.Holds(own, vr, vi, k, x, y, largest);
+        i := 0;
+        WHILE ~good & (i < 6) DO INC(i); good := Improve(own, vr, vi, k, x, y, largest) & Check.Holds(own, vr, vi, k, x, y, largest) END;  (* LIMITS.md#improvements-of-an-eigenvector *)
+        IF ~good OR pair & (y <= 0.0) THEN status := NotSettled END;
+        Grid.Put(re, 0, k, x); Grid.Put(im, 0, k, y);
+        IF pair THEN
+          INC(k); Grid.Put(re, 0, k, x); Grid.Put(im, 0, k, -y);
+          FOR j := 0 TO n - 1 DO Grid.Put(vr, k, j, Grid.Get(vr, k - 1, j)); Grid.Put(vi, k, j, 0.0 - Grid.Get(vi, k - 1, j)) END
+        END;
+        INC(k)
+      END
+    END;
+    IF status = Ok THEN
+      (* Put the values in order: by real part, then by imaginary part. *)
+      FOR i := 0 TO n - 1 DO
+        x := Grid.Get(re, 0, i); y := Grid.Get(im, 0, i); j := i;
+        WHILE (j > 0) & Before(re, im, x, y, FLOOR(Grid.Get(order, 0, Math.Max(j - 1, 0)))) DO Grid.Put(order, 0, j, Grid.Get(order, 0, j - 1)); DEC(j) END;
+        Grid.Put(order, 0, j, FLT(i))
+      END;
+      Grid.Open(list, n, 2); DEFER Grid.Close(list);
+      FOR i := 0 TO n - 1 DO
+        k := FLOOR(Grid.Get(order, 0, i)); Grid.Put(list, i, 0, Grid.Get(re, 0, k)); Grid.Put(list, i, 1, Grid.Get(im, 0, k))
+      END;
+      ScaleAll(list, shift); Store.Save(list, FALSE, t);
+      IF ~M.IsFinite(t) THEN status := TooLarge
+      ELSE
+        IF wanted THEN                                  (* z and own are free again *)
+          FOR i := 0 TO n - 1 DO k := FLOOR(Grid.Get(order, 0, i)); Grid.Copy(z, i, vr, k, 0); Grid.Copy(own, i, vi, k, 0) END;
+          Store.Save(z, TRUE, realPart); Store.Save(own, TRUE, imaginaryPart)
+        END;
+        values := t
+      END
+    END
+  END
+RETURN status
+END Solve;
+
+(** The eigenvalues of a square matrix: an n by 2 matrix with a real and an imaginary part in each row. They are in order of the real part, and
+    then of the imaginary part. Complex ones come in exact conjugate pairs. For a symmetric matrix `Symmetric` is better. An eigenvalue that
+    occurs k times in a matrix with too few vectors has only about the k-th part of the digits. On failure values stays as it was. *)
+PROCEDURE Values*(a: M.Matrix; VAR values: M.Matrix): INTEGER;
+VAR p, q: M.Matrix;
+RETURN Solve(a, FALSE, values, p, q)
+END Values;
+
+(** As `Values`, with an eigenvector of length 1 for each value: column k of re and im has the real and the imaginary parts of the vector for
+    row k of values. The first largest element of a vector is real and positive. A defective matrix has fewer independent vectors than values,
+    and then some columns are nearly equal.
+
+    Ok means that each vector was checked: every element of a * vector - value * vector is within 8 * n * 2^-53 of the largest element of a, for
+    n rows. The last digits of a value can differ from that of `Values`. On failure values, re and im stay as they were. *)
+PROCEDURE General*(a: M.Matrix; VAR values, re, im: M.Matrix): INTEGER;
+RETURN Solve(a, TRUE, values, re, im)
+END General;
+
+(* ---- The exponential ---- *)
+
+(* (r, rl) := (a, al) * (b, bl), pairs of about 32 digits. *)
+PROCEDURE WideProduct(a, al, b, bl: Grid.Grid; VAR r, rl: Grid.Grid);
+VAR i, k: INTEGER;
+BEGIN
+  FOR i := 0 TO r.lines - 1 DO
+    Grid.Scale(r, i, 0.0, 0); Grid.Scale(rl, i, 0.0, 0);
+    FOR k := 0 TO b.lines - 1 DO Grid.WideAdd(r, rl, i, Grid.Get(a, i, k), Grid.Get(al, i, k), b, bl, k, 0) END
+  END
+END WideProduct;
+
+(** The sum of a^k / k! over all k, found with about 32 digits, so that also elements much smaller than the terms of the sum are right to
+    about the last digit. The solution of y' = a * y from y(0) at the time t is the exponential of t * a, times y(0).
+
+    It takes as long as some hundred products of a with itself. TooLarge if an element passes the largest REAL, or if a column sum of magnitudes
+    in a passes 2^45, since then no digit would be left. On failure result stays as it was. *)
+PROCEDURE Exponential*(a: M.Matrix; VAR result: M.Matrix): INTEGER;  (* LIMITS.md#counts-of-the-method *)
+CONST Terms = 24; Part = 5;  (* LIMITS.md#terms-of-a-method *)
+VAR g, zero, p, pl, q, ql: Grid.Grid; power, low: ARRAY Part + 1 OF Grid.Grid; factor: ARRAY Terms + 1 OF ARRAY 2 OF REAL; i, j, k, m, n, s, e, status: INTEGER; norm, most, x, y, hi, lo: REAL; t: M.Matrix;
+BEGIN
+  Mistake.NeedSquare("Spectrum.Exponential", a); n := M.Rows(a);
+  status := Store.Check(a, 8);
+  norm := 0.0; IF status = Ok THEN norm := M.ColumnNorm(a) END;
+  IF status # Ok THEN (* that is the answer *)
+  ELSIF norm > 3.5184372088832E+13 THEN status := TooLarge      (* LIMITS.md#column-sum-of-an-exponent *)
+  ELSE
+    Store.Load(a, FALSE, g); DEFER Grid.Close(g); Grid.Open(zero, n, n); DEFER Grid.Close(zero);
+    Grid.Open(p, n, n); DEFER Grid.Close(p); Grid.Open(pl, n, n); DEFER Grid.Close(pl);
+    Grid.Open(q, n, n); DEFER Grid.Close(q); Grid.Open(ql, n, n); DEFER Grid.Close(ql);
+    s := 0; IF norm > 0.25 THEN s := Lines.Exponent(norm) + 3 END; ScaleAll(g, -s);         (* a column sum is now below 1/4. LIMITS.md#changes-of-formula *)
+    (* The sum of a^k / k! as a polynomial in a^5 whose factors are polynomials in a: 8 products and not 24
+       (Paterson and Stockmeyer). All of it with about 32 digits, also the numbers 1 / k!. *)
+    factor[0][0] := 1.0; factor[0][1] := 0.0;
+    FOR k := 1 TO Terms DO
+      x := factor[k - 1][0]; y := x / FLT(k); hi := x; lo := factor[k - 1][1]; Grid.AddProduct(-y, FLT(k), hi, lo); factor[k][0] := y; factor[k][1] := (hi + lo) / FLT(k)
+    END;
+    FOR k := 1 TO Part DO
+      Grid.Open(power[k], n, n); Grid.Open(low[k], n, n);
+      IF k = 1 THEN FOR i := 0 TO n - 1 DO Grid.Copy(power[1], i, g, i, 0) END ELSE WideProduct(g, zero, power[k - 1], low[k - 1], power[k], low[k]) END
+    END;
+    FOR m := Terms DIV Part TO 0 BY -1 DO               (* p := p * a^5 + the next five terms *)
+      IF m < Terms DIV Part THEN WideProduct(p, pl, power[Part], low[Part], q, ql); FOR i := 0 TO n - 1 DO Grid.Copy(p, i, q, i, 0); Grid.Copy(pl, i, ql, i, 0) END END;
+      FOR i := 0 TO n - 1 DO
+        FOR k := Part - 1 TO 1 BY -1 DO Grid.WideAdd(p, pl, i, factor[Part * m + k][0], factor[Part * m + k][1], power[k], low[k], i, 0) END;
+        hi := Grid.Get(p, i, i); lo := Grid.Get(pl, i, i); Grid.AddProduct(1.0, factor[Part * m][0], hi, lo); lo := lo + factor[Part * m][1]; Grid.Put(p, i, i, hi); Grid.Put(pl, i, i, lo)
+      END
+    END;
+    FOR k := 1 TO Part DO Grid.Close(power[k]); Grid.Close(low[k]) END;
+    e := 0;                                             (* the power is (p, pl) * 2^e *)
+    FOR k := 1 TO s DO
+      WideProduct(p, pl, p, pl, q, ql); most := 0.0;
+      FOR i := 0 TO n - 1 DO x := Grid.Largest(q, i, 0); IF x > most THEN most := x END END;
+      e := 2 * e; j := 0; IF most > 0.0 THEN j := Lines.Exponent(most) END; INC(e, j);
+      ScaleAll(q, -j); ScaleAll(ql, -j);
+      FOR i := 0 TO n - 1 DO Grid.Copy(p, i, q, i, 0); Grid.Copy(pl, i, ql, i, 0) END
+    END;
+    FOR i := 0 TO n - 1 DO
+      FOR j := 0 TO n - 1 DO x := Grid.Get(p, i, j) + Grid.Get(pl, i, j); PACK(x, e); Grid.Put(p, i, j, x) END
+    END;
+    Store.Save(p, FALSE, t); IF M.IsFinite(t) THEN result := t ELSE status := TooLarge END
+  END
+RETURN status
+END Exponential;
+
+END Numbers.Spectrum.

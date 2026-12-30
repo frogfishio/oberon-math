@@ -1,0 +1,141 @@
+MODULE Main;
+(* Eigenvalues of sparse symmetric matrices, against formulas and against the
+   solver for full matrices. *)
+IMPORT SYSTEM, Words := Numbers.Text, M := Numbers.Matrix, S := Numbers.Sparse, Spectrum := Numbers.Spectrum, Math, Text;
+
+CONST Infinity = SYSTEM.VAL(REAL, SYSTEM.VAL(UINT64, 7FF0000000000000H)); Pi = 3.141592653589793;
+
+VAR errorAt: INTEGER; seed: INTEGER;
+
+PROCEDURE Random(limit: INTEGER): INTEGER;
+BEGIN seed := (seed * 1103515245 + 12345) MOD 2147483648
+RETURN seed DIV 65536 MOD limit
+END Random;
+
+(* The plate with n by m points inside held edges, times unit *)
+PROCEDURE Plate(n, m: INTEGER; unit: REAL; VAR a: S.Matrix);
+VAR list: S.Triplets; i, j, p: INTEGER;
+BEGIN
+  S.Start(n * m, n * m, list);
+  FOR i := 0 TO n - 1 DO FOR j := 0 TO m - 1 DO
+    p := i * m + j; S.Add(list, p, p, 4.0 * unit); IF i > 0 THEN S.Add(list, p, p - m, -unit); S.Add(list, p - m, p, -unit) END; IF j > 0 THEN S.Add(list, p, p - 1, -unit); S.Add(list, p - 1, p, -unit) END
+  END END;
+  ASSERT(S.Finish(list, a) = S.Ok)
+END Plate;
+
+PROCEDURE Sort(VAR v: M.Matrix);
+VAR gap, i, j: INTEGER; x: REAL;
+BEGIN
+  gap := M.Rows(v) DIV 2;
+  WHILE gap > 0 DO
+    FOR i := gap TO M.Rows(v) - 1 DO x := M.Item(v, i); j := i; WHILE (j >= gap) & (M.Item(v, Math.Max(0, j - gap)) > x) DO M.SetItem(v, j, M.Item(v, j - gap)); DEC(j, gap) END; M.SetItem(v, j, x) END;
+    gap := gap DIV 2
+  END
+END Sort;
+
+(* Its eigenvalues, going up: 4 sin^2 (i pi / (2 n + 2)) + 4 sin^2 (j pi / (2 m + 2)) *)
+PROCEDURE Formula(n, m: INTEGER; VAR values: M.Matrix);
+VAR i, j: INTEGER; x, y: REAL;
+BEGIN
+  M.Zero(n * m, 1, values);
+  FOR i := 1 TO n DO FOR j := 1 TO m DO x := Math.Sin(FLT(i) * Pi / FLT(2 * n + 2)); y := Math.Sin(FLT(j) * Pi / FLT(2 * m + 2)); M.SetItem(values, (i - 1) * m + j - 1, 4.0 * x * x + 4.0 * y * y) END END; Sort(values)
+END Formula;
+
+(* What is promised for the vectors: length 1, perpendicular, and an eigenvalue
+   within the error, for which |a v - value v| is measured again here. *)
+PROCEDURE Vectors(a: S.Matrix; p: S.Pairs);
+VAR y, v, w: M.Matrix; i: INTEGER; x: REAL;
+BEGIN
+  S.Multiply(a, p.vectors, y);
+  FOR i := 0 TO M.Rows(p.values) - 1 DO M.Column(p.vectors, i, v); M.Column(y, i, w); M.AddScaled(w, -M.Item(p.values, i), v, w); x := M.Norm(w); ASSERT(x <= 1.01 * M.Item(p.errors, i) + 1.0E-15 * ABS(M.Item(p.values, i))) END;
+  M.Transpose(p.vectors, v); M.Multiply(v, p.vectors, w); M.Identity(M.Rows(p.values), v); M.Subtract(w, v, w); ASSERT(M.Largest(w) <= 1.0E-12)
+END Vectors;
+
+(* Value i must be the one that the formula gives, and not just any. *)
+PROCEDURE Match(p: S.Pairs; i: INTEGER; exact, unit, most: REAL);
+BEGIN ASSERT(ABS(M.Item(p.values, i) - exact) <= M.Item(p.errors, i) + 8.0E-15 * unit); ASSERT(M.Item(p.errors, i) <= most * unit) END Match;
+
+PROCEDURE Plates;
+VAR a: S.Matrix; f: M.Matrix; p: S.Pairs; i, count: INTEGER;
+BEGIN
+  Plate(14, 14, 1.0, a); Formula(14, 14, f);
+  FOR count := 1 TO 10 BY 3 DO                     (* most are double, and count often cuts a pair *)
+    ASSERT(S.Lowest(a, count, p) = S.Ok); ASSERT(p.reason = S.Counted); Vectors(a, p); FOR i := 0 TO count - 1 DO Match(p, i, M.Item(f, i), 1.0, 1.0E-8) END;
+    ASSERT(S.Highest(a, count, p) = S.Ok); Vectors(a, p); FOR i := 0 TO count - 1 DO Match(p, i, M.Item(f, 195 - i), 1.0, 1.0E-8) END
+  END;
+  ASSERT(S.Lowest(a, 4, p) = S.Ok); FOR i := 0 TO 3 DO ASSERT(M.Item(p.errors, i) <= 1.0E-13) END; (* no pair is cut here *)
+  ASSERT(S.Near(a, 4.0, 14, p) = S.Ok); Vectors(a, p); FOR i := 0 TO 13 DO Match(p, i, 4.0, 1.0, 1.0E-8) END; (* 14 times the same, and at is that very number *)
+  ASSERT(S.Near(a, 4.0, 5, p) = S.Ok); FOR i := 0 TO 4 DO Match(p, i, 4.0, 1.0, 1.0E-8) END
+END Plates;
+
+PROCEDURE Nearest;
+VAR a: S.Matrix; f, d: M.Matrix; p: S.Pairs; i, k: INTEGER; at: REAL;
+BEGIN
+  Plate(11, 17, 1.0, a); Formula(11, 17, f);
+  FOR k := 0 TO 7 BY 2 DO
+    at := FLT(k) * 1.17 - 0.1; M.Zero(187, 1, d); FOR i := 0 TO 186 DO M.SetItem(d, i, ABS(M.Item(f, i) - at)) END; Sort(d);
+    ASSERT(S.Near(a, at, 6, p) = S.Ok); Vectors(a, p); FOR i := 0 TO 5 DO ASSERT(ABS(ABS(M.Item(p.values, i) - at) - M.Item(d, i)) <= M.Item(p.errors, i) + 1.0E-14) END
+  END;
+  ASSERT(S.Near(a, 1.0E+200, 2, p) = S.Ok); Match(p, 0, M.Item(f, 186), 1.0, 1.0E-9); ASSERT(S.Near(a, -1.0E+200, 2, p) = S.Ok); Match(p, 1, M.Item(f, 1), 1.0, 1.0E-9);
+  (* units far from 1 *)
+  Plate(11, 17, 1.0E+300, a); ASSERT(S.Lowest(a, 3, p) = S.Ok); FOR i := 0 TO 2 DO Match(p, i, M.Item(f, i) * 1.0E+300, 1.0E+300, 1.0E-9) END;
+  Plate(11, 17, 1.0E-250, a); ASSERT(S.Highest(a, 3, p) = S.Ok); FOR i := 0 TO 2 DO Match(p, i, M.Item(f, 186 - i) * 1.0E-250, 1.0E-250, 1.0E-9) END
+END Nearest;
+
+(* Any symmetric pattern, against the solver for full matrices *)
+PROCEDURE Patterns;
+VAR list: S.Triplets; a: S.Matrix; f, v, all, d: M.Matrix; p: S.Pairs; turn, n, i, j, k, count, status, good, unsure: INTEGER; x, at, near: REAL;
+BEGIN
+  good := 0; unsure := 0;
+  FOR turn := 1 TO 25 DO
+    n := 1 + Random(40); S.Start(n, n, list); FOR k := 1 TO 2 * n DO i := Random(n); j := Random(n); x := FLT(Random(9) - 4); S.Add(list, i, j, x); IF i # j THEN S.Add(list, j, i, x) END END; ASSERT(S.Finish(list, a) = S.Ok);
+    ASSERT(S.ToDense(a, f) = S.Ok); ASSERT(Spectrum.Symmetric(f, v, all) = M.Ok); count := 1 + Random(Math.Min(n, 6)); at := FLT(Random(100)) * 0.1 - 5.03;
+    status := S.Lowest(a, count, p); ASSERT((status = S.Ok) OR (status = S.NotCounted)); IF status = S.Ok THEN INC(good); FOR i := 0 TO count - 1 DO Match(p, i, M.Item(v, i), 20.0, 1.0E-7) END ELSE INC(unsure) END;
+    status := S.Highest(a, count, p); ASSERT((status = S.Ok) OR (status = S.NotCounted)); IF status = S.Ok THEN INC(good); FOR i := 0 TO count - 1 DO Match(p, i, M.Item(v, n - 1 - i), 20.0, 1.0E-7) END ELSE INC(unsure) END;
+    status := S.Near(a, at, count, p); ASSERT((status = S.Ok) OR (status = S.NotCounted)); d := v; FOR i := 0 TO n - 1 DO M.SetItem(d, i, ABS(M.Item(v, i) - at)) END; Sort(d);
+    IF status = S.Ok THEN INC(good); FOR i := 0 TO count - 1 DO near := ABS(M.Item(p.values, i) - at); ASSERT(ABS(near - M.Item(d, i)) <= M.Item(p.errors, i) + 1.0E-13) END ELSE INC(unsure) END
+  END;
+  ASSERT(unsure <= good DIV 15)
+END Patterns;
+
+(* 0.5 is the closest to 0, and can be found but not counted: the numbers at which
+   the search counts are on the diagonal of blocks s 10; 10 s, whose factors do not
+   exist at s. Their eigenvalues s - 10 and s + 10 are far away. *)
+PROCEDURE Unclear;
+CONST Norm = 12.0; Blocks = 14; (* enough that the search does not take all eigenvalues at once *)
+VAR list: S.Triplets; a: S.Matrix; p: S.Pairs; k, status: INTEGER; s: ARRAY Blocks OF REAL;
+BEGIN
+  s[0] := 0.0; s[1] := 0.5 + 0.25 * 0.1 * Norm; s[2] := 0.5 + 0.6 * 0.1 * Norm; s[3] := 0.5 + 0.09 * 0.1 * Norm; s[4] := 0.5 + 0.4 * 0.1 * Norm; s[5] := 0.5 + 0.03 * 0.1 * Norm; FOR k := 6 TO Blocks - 1 DO s[k] := 0.0 END;
+  S.Start(2 * Blocks + 1, 2 * Blocks + 1, list); S.Add(list, 2 * Blocks, 2 * Blocks, 0.5);
+  FOR k := 0 TO Blocks - 1 DO S.Add(list, 2 * k, 2 * k, s[k]); S.Add(list, 2 * k + 1, 2 * k + 1, s[k]); S.Add(list, 2 * k, 2 * k + 1, 10.0); S.Add(list, 2 * k + 1, 2 * k, 10.0) END;
+  S.Add(list, 0, 1, Norm - 10.0); S.Add(list, 1, 0, Norm - 10.0); ASSERT(S.Finish(list, a) = S.Ok); status := S.Near(a, 0.0, 1, p);
+  ASSERT(status = S.NotCounted); ASSERT(p.reason = S.Unclear); Match(p, 0, 0.5, 1.0, 1.0E-12); Vectors(a, p); ASSERT(Text.Find(S.ReportPairs(p), "may have been missed") > 0);
+  ASSERT(p.steps <= 60)                         (* more steps would not make it clearer, so the search ends *)
+END Unclear;
+
+PROCEDURE Odd;
+VAR list: S.Triplets; a: S.Matrix; f: M.Matrix; p: S.Pairs; l: S.Limits; i, k, status: INTEGER; x, y: REAL;
+BEGIN
+  p.steps := 77; ASSERT(M.Parse("1 2; 3 4", f, errorAt) = M.Ok); ASSERT(S.FromDense(f, a) = S.Ok);
+  ASSERT(S.Lowest(a, 1, p) = S.NotSymmetric); ASSERT(S.Highest(a, 1, p) = S.NotSymmetric); ASSERT(S.Near(a, 0.0, 1, p) = S.NotSymmetric); ASSERT(p.steps = 77);
+  ASSERT(M.Parse("0 1; 1 0", f, errorAt) = M.Ok); ASSERT(S.FromDense(f, a) = S.Ok); ASSERT(S.Lowest(a, 2, p) = S.Ok); Match(p, 0, -1.0, 1.0, 1.0E-9); Match(p, 1, 1.0, 1.0, 1.0E-9);
+  ASSERT(S.Lowest(a, 3, p) = S.InvalidRange); ASSERT(S.Lowest(a, -1, p) = S.InvalidRange); ASSERT(S.Near(a, Infinity, 1, p) = S.NotFinite); ASSERT(M.Rows(p.values) = 2);
+  ASSERT(S.Lowest(a, 0, p) = S.Ok); ASSERT(M.Rows(p.values) = 0);
+  (* everything the same: 500 times 3 *)
+  S.Start(500, 500, list); FOR i := 0 TO 499 DO S.Add(list, i, i, 3.0) END; ASSERT(S.Finish(list, a) = S.Ok); ASSERT(S.Lowest(a, 3, p) = S.Ok); FOR i := 0 TO 2 DO Match(p, i, 3.0, 1.0, 1.0E-8) END; Vectors(a, p);
+  S.Start(50, 50, list); ASSERT(S.Finish(list, a) = S.Ok); ASSERT(S.Highest(a, 2, p) = S.Ok); Match(p, 0, 0.0, 1.0, 1.0E-9); (* no elements at all *)
+  (* two blocks that do not touch: a vector that starts in one never sees the other *)
+  S.Start(300, 300, list); FOR i := 0 TO 299 DO S.Add(list, i, i, 2.0); IF i MOD 150 > 0 THEN S.Add(list, i, i - 1, -1.0); S.Add(list, i - 1, i, -1.0) END END; ASSERT(S.Finish(list, a) = S.Ok); ASSERT(S.Lowest(a, 6, p) = S.Ok);
+  FOR i := 0 TO 5 DO Match(p, i, 4.0 * Math.Sin(FLT(i DIV 2 + 1) * Pi / 302.0) * Math.Sin(FLT(i DIV 2 + 1) * Pi / 302.0), 1.0, 1.0E-9) END;
+  S.Defaults(l); l.fill := 100; ASSERT(S.LowestWithin(a, 1, l, p) = S.Unfinished); ASSERT(M.Rows(p.values) = 6); S.Defaults(l); l.steps := 0; ASSERT(S.LowestWithin(a, 1, l, p) = S.Unfinished); ASSERT(M.Rows(p.values) = 6); l.steps := -1; ASSERT(S.LowestWithin(a, 1, l, p) = S.Unfinished); l.steps := 1000; l.fill := -1; ASSERT(S.LowestWithin(a, 1, l, p) = S.Unfinished); S.Defaults(l);
+  l.steps := 40; ASSERT(S.NearWithin(a, 2.0, 6, l, p) = S.Unfinished); ASSERT((p.reason = S.Limited) & (p.steps > 0) & (p.steps <= 40) & (M.Rows(p.values) = 6)); (* the best so far, and still an eigenvalue within each error *)
+  FOR i := 0 TO 5 DO x := Infinity; FOR k := 1 TO 150 DO y := 4.0 * Math.Sin(FLT(k) * Pi / 302.0) * Math.Sin(FLT(k) * Pi / 302.0); IF ABS(y - M.Item(p.values, i)) < x THEN x := ABS(y - M.Item(p.values, i)) END END; ASSERT(x <= M.Item(p.errors, i) + 1.0E-14) END;
+  ASSERT(S.Lowest(a, 6, p) = S.Ok);
+  ASSERT(Text.Find(S.ReportPairs(p), "none is missing") > 0); status := S.NotCounted; ASSERT(Text.Find(Words.Describe(status), "missed") > 0)
+END Odd;
+
+PROCEDURE main*(): INTEGER;
+BEGIN seed := 31415; Odd; Plates; Unclear; Nearest; Patterns
+RETURN 0
+END main;
+END Main.

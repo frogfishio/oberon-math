@@ -1,0 +1,63 @@
+(** The best approximation of a REAL by a fraction with a small denominator.
+
+     status := F.Find(N.Pi, 10, above, below)       (* 22 and 7 *) *)
+MODULE Numbers.NearestFraction;
+IMPORT SYSTEM, Math, N := Numbers, I := Numbers.Integers, R := Numbers.Internal.Remainders;
+
+PROCEDURE Word(x: INTEGER): UINT64;
+BEGIN RETURN SYSTEM.VAL(UINT64, x) END Word;
+
+(* a b < c d, for numbers that are not negative. *)
+PROCEDURE Below(a, b, c, d: INTEGER): BOOLEAN;
+VAR p, q: UINT64;
+BEGIN
+  p := SYSTEM.MULHI64(Word(a), Word(b)); q := SYSTEM.MULHI64(Word(c), Word(d))
+RETURN (p < q) OR (p = q) & (SYSTEM.MUL64(Word(a), Word(b)) < SYSTEM.MUL64(Word(c), Word(d)))
+END Below;
+
+(** above / below is nearest to x among all fractions with a denominator from 1 to largest.
+   It is in lowest terms, and above has the sign of x. Of two equally near ones it is the
+   one with the smaller denominator, and of two whole numbers the one nearer to 0. TooLarge
+   if above does not fit into an INTEGER, NotFinite for a NaN or an infinity, InvalidRange if
+   largest is below 1. *)
+PROCEDURE Find*(x: REAL; largest: INTEGER; VAR above, below: INTEGER): INTEGER;
+VAR status, whole, m, k, a, b, t, u, p0, q0, p1, q1, top: INTEGER; y: REAL; high, low, rest: UINT64; going: BOOLEAN;
+BEGIN
+  IF ~Math.IsFinite(x) THEN status := N.NotFinite ELSIF largest < 1 THEN status := N.InvalidRange
+  ELSIF x = -9223372036854775808.0 THEN above := -I.MaxInteger - 1; below := 1; status := N.Ok
+  ELSIF ABS(x) >= 9223372036854775808.0 THEN status := N.TooLarge  (* LIMITS.md#whole-numbers-in-64-bits *)
+  ELSE
+    (* |x| = whole + y, and p1 / q1 runs through the convergents of y = m / 2^k. *)
+    y := ABS(x); whole := FLOOR(y); y := y - FLT(whole); p0 := 1; q0 := 0; p1 := 0; q1 := 1;
+    IF y >= 5.0E-20 THEN      (* 2^-64. What is smaller is nearest to 0. LIMITS.md#parts-too-small-to-count *)
+      UNPK(y, k); PACK(y, 52); m := FLOOR(y); k := 52 - k;
+      high := Word(0); low := Word(0);
+      IF k >= 64 THEN high := Word(LSL(1, k - 64)) ELSE low := Word(LSL(1, k)) END;
+      R.Shorten(Word(0), high, Word(m), high, rest); R.Shorten(rest, low, Word(m), low, rest);
+      b := m; m := SYSTEM.VAL(INTEGER, rest); a := 0; going := (high = Word(0)) & (low <= Word(I.MaxInteger));
+      IF going THEN a := SYSTEM.VAL(INTEGER, low)
+      ELSIF (high = Word(0)) & (low < SYSTEM.ADD64(Word(largest), Word(largest))) THEN
+        p1 := 1; q1 := largest      (* 1 / y is from 2^63 to 2 largest *)
+      END;
+      WHILE going DO    (* the next term is a, with m / b left over *)
+        t := (largest - q0) DIV q1;
+        IF a <= t THEN
+          u := p0 + a * p1; p0 := p1; p1 := u; u := q0 + a * q1; q0 := q1; q1 := u;
+          IF m = 0 THEN going := FALSE ELSE a := b DIV m; u := b MOD m; b := m; m := u END
+        ELSE      (* p0 + t p1 over q0 + t q1 is nearer if (a + m / b - 2 t) q1 < q0.
+                       After the first term a b + m is below 2^53, and in the first q0 is 0. *)
+          going := FALSE; u := a - t - t;
+          IF (u < 0) OR (q0 > 0) & Below(u * b + m, q1, q0, b) THEN p1 := p0 + t * p1; q1 := q0 + t * q1 END
+        END
+      END
+    END;
+    status := N.TooLarge;
+    IF Math.Multiply(whole, q1, top) & Math.Add(top, p1, top) THEN
+      IF x < 0.0 THEN top := -top END;
+      above := top; below := q1; status := N.Ok
+    END
+  END
+RETURN status
+END Find;
+
+END Numbers.NearestFraction.

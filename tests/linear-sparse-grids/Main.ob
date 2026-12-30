@@ -1,0 +1,110 @@
+MODULE Main;
+(* Eigenvalues of small grids, where most eigenvalues are double and some have many
+   equals: every square with 2 to 12 points a side and every count up to 12, and
+   copies that do not touch. None of these may end as NotCounted. *)
+IMPORT Grid := Numbers.Internal.Grid, M := Numbers.Matrix, S := Numbers.Sparse, Math;
+
+CONST Pi = 3.141592653589793; Lowest = 0; Highest = 1; Near = 2;
+
+VAR v, d: ARRAY 900 OF REAL;            (* the eigenvalues, going up, and their distances *)
+  drop: REAL;                           (* the first copy has 4 - drop on its diagonal *)
+
+PROCEDURE Sort(VAR v: ARRAY OF REAL; n: INTEGER);
+VAR gap, i, j: INTEGER; x: REAL;
+BEGIN
+  gap := n DIV 2;
+  WHILE gap > 0 DO
+    FOR i := gap TO n - 1 DO x := v[i]; j := i; WHILE (j >= gap) & (v[Math.Max(j - gap, 0)] > x) DO v[j] := v[j - gap]; DEC(j, gap) END; v[j] := x END; gap := gap DIV 2
+  END
+END Sort;
+
+(* Copies of the grid with p by q points, and what the formula gives for them *)
+PROCEDURE Make(p, q, copies: INTEGER; VAR a: S.Matrix);
+VAR list: S.Triplets; i, j, k, c: INTEGER; x, y: REAL;
+BEGIN
+  k := 0; S.Start(p * q * copies, p * q * copies, list);
+  FOR c := 1 TO copies DO FOR i := 0 TO p - 1 DO FOR j := 0 TO q - 1 DO
+    S.Add(list, k, k, 4.0); IF c = 1 THEN S.Add(list, k, k, -drop) END; IF i > 0 THEN S.Add(list, k, k - q, -1.0); S.Add(list, k - q, k, -1.0) END; IF j > 0 THEN S.Add(list, k, k - 1, -1.0); S.Add(list, k - 1, k, -1.0) END;
+    x := Math.Sin(FLT(i + 1) * Pi / FLT(2 * p + 2)); y := Math.Sin(FLT(j + 1) * Pi / FLT(2 * q + 2)); v[k] := 4.0 * x * x + 4.0 * y * y; IF c = 1 THEN v[k] := v[k] - drop END; INC(k)
+  END END END;
+  Sort(v, k); ASSERT(S.Finish(list, a) = S.Ok)
+END Make;
+
+(* The first count of them, counted, each within its error, and no error above most *)
+PROCEDURE Try(a: S.Matrix; kind, count: INTEGER; at, most: REAL);
+VAR p: S.Pairs; n, i, status: INTEGER; x: REAL;
+BEGIN
+  n := S.Rows(a);
+  IF kind = Lowest THEN status := S.Lowest(a, count, p) ELSIF kind = Highest THEN status := S.Highest(a, count, p) ELSE status := S.Near(a, at, count, p); FOR i := 0 TO n - 1 DO d[i] := ABS(v[i] - at) END; Sort(d, n) END;
+  ASSERT(status = S.Ok);
+  FOR i := 0 TO count - 1 DO
+    x := M.Item(p.values, i); IF kind = Lowest THEN x := x - v[i] ELSIF kind = Highest THEN x := x - v[n - 1 - i] ELSE x := ABS(x - at) - d[i] END;
+    ASSERT(ABS(x) <= M.Item(p.errors, i) + 1.0E-14); ASSERT(ABS(x) <= 1.0E-13); ASSERT(M.Item(p.errors, i) <= most)
+  END
+END Try;
+
+(* Highest is Lowest of -a, and here one mirrors the other. *)
+PROCEDURE Squares;
+VAR a: S.Matrix; n, count: INTEGER;
+BEGIN
+  FOR n := 2 TO 12 DO
+    Make(n, n, 1, a); FOR count := 1 TO Math.Min(12, n * n) DO Try(a, Lowest, count, 0.0, 1.0E-11); IF n < 8 THEN Try(a, Highest, count, 0.0, 1.0E-11) END END
+  END
+END Squares;
+
+PROCEDURE Copies;
+VAR a: S.Matrix;
+BEGIN
+  Make(3, 3, 7, a); Try(a, Lowest, 20, 0.0, 1.0E-8); Try(a, Highest, 20, 0.0, 1.0E-8);
+  Try(a, Lowest, 22, 0.0, 1.0E-8);              (* the last of them has 20 equals that were not asked for *)
+  Try(a, Near, 5, 4.0, 1.0E-8);                 (* 21 are 4, and that is also the diagonal *)
+  Make(5, 5, 1, a); Try(a, Near, 7, 4.0, 1.0E-8);       (* as many above as below, at the same distance *)
+  Make(20, 20, 1, a); Try(a, Near, 9, 3.3, 1.0E-8)
+END Copies;
+
+(* The graph of the cube in 6 dimensions has the eigenvalues 6 - 2 k, as often as one can
+   take k of 6: 1, 6, 15, 20, 15, 6, 1. From 1 the values 0 and 2 are equally far, 35 in
+   all. When it is clear that a group is too large the search must not go on as before:
+   it once took over 600 steps here. *)
+PROCEDURE Cube;
+CONST Order = 64;
+VAR list: S.Triplets; a: S.Matrix; p: S.Pairs; i, k, b: INTEGER;
+BEGIN
+  S.Start(Order, Order, list);
+  FOR i := 0 TO Order - 1 DO b := 1; v[i] := 6.0; FOR k := 1 TO 6 DO IF ODD(i DIV b) THEN S.Add(list, i, i - b, 1.0); S.Add(list, i - b, i, 1.0); v[i] := v[i] - 2.0 END; b := 2 * b END END;
+  Sort(v, Order); ASSERT(S.Finish(list, a) = S.Ok);
+  Try(a, Lowest, 1, 0.0, 1.0E-11); Try(a, Lowest, 8, 0.0, 1.2E-10); Try(a, Highest, 9, 0.0, 1.2E-10); Try(a, Near, 5, 1.0, 1.2E-10);     (* 1e-11 of the largest, for a group cut off *)
+  ASSERT(S.Lowest(a, 8, p) = S.Ok); ASSERT(p.steps <= 200)
+END Cube;
+
+(* Any number of equals are counted, although only a few of them are looked for. 100
+   copies of the grid with 3 by 3 points have 300 times 4, which is the diagonal too. If
+   the first copy is lowered by 1, its lowest value stands alone before 99 equals. The
+   smallest limit with which anything is found suffices for the count too. *)
+PROCEDURE Many;
+VAR a: S.Matrix; p: S.Pairs; l: S.Limits; status, i: INTEGER;
+BEGIN
+  Make(3, 3, 100, a); Try(a, Near, 5, 4.0, 1.0E-9); drop := 1.0; Make(3, 3, 100, a); drop := 0.0; Try(a, Lowest, 5, 0.0, 1.0E-9);
+  Make(12, 12, 1, a); Try(a, Near, 5, 4.0, 1.0E-9);
+  S.Defaults(l); l.fill := 2; REPEAT l.fill := l.fill + l.fill DIV 4 + 1; status := S.NearWithin(a, 4.0, 5, l, p) UNTIL M.Rows(p.values) = 5;
+  ASSERT((status = S.Ok) & (p.reason = S.Counted)); FOR i := 0 TO 4 DO ASSERT(ABS(M.Item(p.values, i) - 4.0) <= M.Item(p.errors, i)) END
+END Many;
+
+(* The count beside equals leans on about 32 digits. (1 + 2^-60) (1 + 2^-70) - 1, at 5000
+   mixed places: with the 16 digits of a REAL nothing would be left. *)
+PROCEDURE Digits;
+CONST Count = 5000; Small = 8.673617379884035E-19; Smaller = 8.470329472543003E-22;
+VAR place, value, tail, w, low: Grid.Grid; i: INTEGER;
+BEGIN
+  Grid.Open(place, 1, Count); Grid.Open(value, 1, Count); Grid.Open(tail, 1, Count); Grid.Open(w, 1, Count); Grid.Open(low, 1, Count);
+  FOR i := 0 TO Count - 1 DO Grid.Put(place, 0, i, FLT((7 * i + 3) MOD Count)); Grid.Put(value, 0, i, 1.0); Grid.Put(tail, 0, i, Smaller); Grid.Put(w, 0, i, -1.0) END;
+  Grid.WideScatter(place, value, tail, 0, Count, 1.0, Small, w, low);
+  FOR i := 0 TO Count - 1 DO ASSERT(ABS((Grid.Get(w, 0, i) + Grid.Get(low, 0, i)) - (Small + Smaller)) <= 1.0E-33) END;
+  Grid.Close(place); Grid.Close(value); Grid.Close(tail); Grid.Close(w); Grid.Close(low)
+END Digits;
+
+PROCEDURE main*(): INTEGER;
+BEGIN drop := 0.0; Digits; Squares; Copies; Cube; Many
+RETURN 0
+END main;
+END Main.

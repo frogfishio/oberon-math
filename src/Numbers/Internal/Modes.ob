@@ -1,0 +1,270 @@
+MODULE Numbers.Internal.Modes;
+(* Some eigenvalues of a sparse symmetric matrix, for Numbers.Sparse. Not meant for
+   clients.
+
+   The search works with the inverse of a - centre, whose largest eigenvalues
+   belong to those of a next to centre (Lanczos, with all vectors kept
+   perpendicular, begun again from the best ones). Afterwards every eigenvalue is
+   measured with a itself, and Factors.Count tells whether one is missing. If the
+   last value asked for has equals, these are searched as well, because one can count
+   only at a number that keeps away from all eigenvalues. *)
+IMPORT Math, Grid := Numbers.Internal.Grid, M := Numbers.Matrix, T := Numbers.Internal.Table, Factors := Numbers.Internal.SparseFactors, Spectrum := Numbers.Spectrum, R := Numbers.Internal.Region, Store := Numbers.Internal.Store;
+
+CONST
+  Lowest* = 0; Highest* = 1; Near* = 2;
+  Ok = M.Ok; TooLarge = M.TooLarge; Singular = M.Singular; Unfinished = M.Unfinished; NotSettled = M.NotSettled; NotCounted = M.NotCounted;
+  Missing* = -1;                        (* as NotCounted, and the count says that there are others *)
+  Tries = 40;                           (* judgements of what was found. LIMITS.md#eigenvalues-of-a-sparse-matrix *)
+  Equals = 3;                           (* room for this many more, if the last value has equals. If there are more, they
+                                           are counted in another way, which takes longer. *)
+  Wider = -2;                           (* the last value has equals, which must be found too *)
+
+(* Find count eigenvalues of t, the smallest or with near those closest to at. The
+   elements of t are at most 2. limit limits the elements in factors, and allowed how often a
+   system is solved. The result is Ok, TooLarge, or with the best found Unfinished,
+   NotSettled, NotCounted, Missing or NoMemory. Unfinished with no steps found nothing. The three
+   grids are always opened. *)
+PROCEDURE Find*(t: T.Table; near: BOOLEAN; at: REAL; count, limit, allowed: INTEGER; VAR values, vectors, errors: Grid.Grid; VAR steps: INTEGER): INTEGER;
+VAR
+  n, m, i, j, k, want, most, fill, round, tries, seed, status: INTEGER; shifted: T.Table; order, basis, h, ritz, theta, rank, w, other: Grid.Grid; f: Factors.Pair;
+  low, high, norm, centre, loose, x, y, beta, together: REAL; settled, whole, done, good, dense, last, open: BOOLEAN;
+
+  PROCEDURE Random(): REAL;
+  BEGIN seed := (seed * 48271) MOD 2147483647
+  RETURN FLT(seed) / 1073741823.5 - 1.0
+  END Random;
+
+  (* Take the parts along the first lines of basis out of w, twice. With note they
+     are added to h, as those of line "line". *)
+  PROCEDURE Straighten(lines, line: INTEGER; note: BOOLEAN);
+  VAR i, turn: INTEGER; x: REAL;
+  BEGIN
+    FOR turn := 0 TO 1 DO FOR i := 0 TO lines - 1 DO x := Grid.Dot(w, 0, basis, i, 0, n); IF note THEN Grid.Put(h, i, line, Grid.Get(h, i, line) + x) END; Grid.AddScaled(w, 0, -x, basis, i, 0) END END
+  END Straighten;
+
+  (* A new direction as line "line" of basis. FALSE if there is none left. *)
+  PROCEDURE Fresh(line: INTEGER): BOOLEAN;
+  VAR i, tries: INTEGER; x: REAL; found: BOOLEAN;
+  BEGIN
+    found := FALSE; tries := 0;
+    WHILE ~found & (line < n) & (tries < 5) DO  (* LIMITS.md#eigenvalues-of-a-sparse-matrix *)
+      FOR i := 0 TO n - 1 DO T.SetAt(w, i, Random()) END; Straighten(line, 0, FALSE); x := Math.Sqrt(Grid.Dot(w, 0, w, 0, 0, n)); INC(tries);
+      IF x > 1.0E-6 THEN found := TRUE; Grid.Copy(basis, line, w, 0, 0); Grid.Scale(basis, line, 1.0 / x, 0) END  (* LIMITS.md#eigenvalues-of-a-sparse-matrix *)
+    END
+  RETURN found
+  END Fresh;
+
+  (* shifted := t - centre, with every element of the diagonal stored *)
+  PROCEDURE Move(centre: REAL);
+  VAR i, k: INTEGER; own: BOOLEAN;
+  BEGIN
+    shifted.count := 0;
+    FOR i := 0 TO n - 1 DO
+      own := FALSE; FOR k := T.First(t, i) TO T.First(t, i + 1) - 1 DO IF T.Place(t, k) = i THEN own := TRUE; T.Add(shifted, i, T.Value(t, k) - centre) ELSE T.Add(shifted, T.Place(t, k), T.Value(t, k)) END END;
+      IF ~own THEN T.Add(shifted, i, -centre) END; T.EndLine(shifted, i)
+    END
+  END Move;
+
+  PROCEDURE Distance(i: INTEGER): REAL;
+  RETURN ABS(T.At(values, i) - at)
+  END Distance;
+
+  (* Take the first want vectors and measure them with t itself. Each value has an
+     eigenvalue within its error. together bounds how far want eigenvalues, a
+     different one for each value, lie from the values (Kahan). *)
+  PROCEDURE Measure;
+  VAR i, j, line, best: INTEGER; hi, lo, size, x, y, sum, skew, least, most: REAL;
+  BEGIN
+    sum := 0.0; skew := 0.0; least := R.Infinity; most := -R.Infinity;
+    FOR i := 0 TO want - 1 DO
+      line := T.Int(rank, i); FOR j := 0 TO n - 1 DO Grid.Put(vectors, i, j, 0.0) END; FOR j := 0 TO k - 1 DO Grid.AddScaled(vectors, i, Grid.Get(ritz, line, j), basis, j, 0) END;
+      Grid.Scale(vectors, i, 1.0 / Math.Sqrt(Grid.Dot(vectors, i, vectors, i, 0, n)), 0); Grid.Copy(w, 0, vectors, i, 0); T.Times(t, w, other); hi := 0.0; lo := 0.0; Grid.WideDot(w, 0, other, 0, hi, lo); y := hi + lo;
+      x := 0.0; FOR j := 0 TO n - 1 DO T.Along(t, j, w, hi, lo, size); Grid.AddProduct(-y, T.At(w, j), hi, lo); hi := ABS(hi + lo) + loose * (size + ABS(y)); x := x + hi * hi END;
+      x := Math.Sqrt(x) * (1.0 + 1.0E-9); T.SetAt(values, i, y); T.SetAt(errors, i, x); sum := sum + x * x; IF y < least THEN least := y END; most := R.Larger(most, y)
+    END;
+    FOR i := 0 TO want - 1 DO FOR j := i TO want - 1 DO hi := 0.0; lo := 0.0; IF i = j THEN hi := -1.0 END; Grid.WideDot(vectors, i, vectors, j, hi, lo); x := hi + lo; skew := skew + x * x; IF i # j THEN skew := skew + x * x END END END;
+    skew := Math.Sqrt(skew); IF skew < 0.1 THEN together := (Math.Sqrt(sum) + skew * (most - least)) * (1.0 + 2.0 * skew + 1.0E-9) ELSE together := R.Infinity END;  (* LIMITS.md#eigenvalues-of-a-sparse-matrix *)
+    FOR i := 0 TO want - 2 DO  (* LIMITS.md#counts-of-the-method *)
+      best := i; FOR j := i + 1 TO want - 1 DO IF Distance(j) < Distance(best) THEN best := j END END;
+      IF best # i THEN x := T.At(values, i); T.SetAt(values, i, T.At(values, best)); T.SetAt(values, best, x); x := T.At(errors, i); T.SetAt(errors, i, T.At(errors, best)); T.SetAt(errors, best, x); Grid.Swap(vectors, i, best) END
+    END
+  END Measure;
+
+  (* number is at least how many eigenvalues are closer to at than radius - doubt, if
+     the result is Ok. Singular if that cannot be told. limit always suffices: the count
+     with wide takes what Find has asked for before it began. *)
+  PROCEDURE Inside(radius: REAL; wide: BOOLEAN; VAR number: INTEGER; VAR doubt: REAL): INTEGER;
+  VAR state, less: INTEGER; x: REAL;
+  BEGIN
+    number := 0; doubt := 0.0; state := Ok;
+    IF radius > 0.0 THEN
+      state := Factors.Count(t, order, at + radius, wide, limit, number, doubt);
+      IF near & (state = Ok) THEN state := Factors.Count(t, order, at - radius, wide, limit, less, x); IF state = Ok THEN DEC(number, less); doubt := R.Larger(doubt, x) END END;
+      doubt := doubt + 4.0E-16 * (ABS(at) + radius)
+    END
+  RETURN state
+  END Inside;
+
+  (* Is none missing? The first k values found have k different eigenvalues at most
+     "together" away from them. So if a slightly larger circle around at holds no
+     more than k, these are all of them. k is count, or a little more if the last
+     value asked for has equals: the circle must pass where no eigenvalue is near,
+     and Wider asks to find the equals first. If there are more of them than that, a
+     circle just inside must hold those before the group and no others. The errors
+     then grow by how far it stays away.
+
+     The circle passes close to the group, and a part of the matrix often has the
+     same eigenvalue. A pivot is then nearly 0, and factors made with REALs say
+     nothing. In a grid with 2 by 2 points already the diagonal is an eigenvalue.
+     The factors with about 32 digits do say it, and so any number of equals is
+     counted, but they take longer. So those with REALs are tried first. *)
+  PROCEDURE Check(): INTEGER;
+  VAR turn, number, first, all, i, j, state, seen: INTEGER; last, gap, radius, doubt, margin, apart: REAL; alone: BOOLEAN;
+
+    PROCEDURE Room(p: INTEGER): REAL;           (* from value p - 1 to the next one *)
+    VAR i: INTEGER; x, room: REAL;
+    BEGIN
+      room := R.Infinity;
+      IF p < want THEN room := Distance(p) - Distance(p - 1)
+      ELSE FOR i := want TO k - 1 DO x := T.At(theta, T.Int(rank, i)); IF x # 0.0 THEN x := ABS(centre + 1.0 / x - at) - Distance(p - 1); IF x < room THEN room := x END END END
+      END
+    RETURN room
+    END Room;
+
+  BEGIN
+    state := NotCounted; seen := Ok; margin := 1.0E-11 * norm + 4.0 * together; all := count; first := count;
+    IF together = R.Infinity THEN (* the vectors are not perpendicular *)
+    ELSIF want = n THEN state := Ok; all := n; first := n; radius := 0.0 (* each eigenvalue has its value *)
+    ELSE
+      WHILE (all < want) & (Room(all) <= 8.0 * margin) DO INC(all) END; gap := Room(all);  (* LIMITS.md#eigenvalues-of-a-sparse-matrix *)
+      IF gap > 8.0 * margin THEN  (* LIMITS.md#eigenvalues-of-a-sparse-matrix *)
+        IF gap > 0.1 * norm THEN gap := 0.1 * norm END; last := Distance(all - 1); turn := 0; first := all;
+        WHILE (state = NotCounted) & (turn < 3) DO      (* LIMITS.md#ways-to-count-eigenvalues *)
+          IF turn = 0 THEN radius := last + 0.25 * gap ELSIF turn = 1 THEN radius := last + 0.6 * gap ELSE radius := last + 0.4 * gap END; seen := Inside(radius, turn = 2, number, doubt);
+          IF (seen = Ok) & (doubt <= 0.2 * gap) THEN IF number > all THEN state := Missing ELSIF (number = all) & (radius - doubt > last + together) THEN state := Ok END END; INC(turn)
+        END;
+        IF state = NotCounted THEN open := FALSE; IF seen = M.NoMemory THEN state := seen END END
+      ELSIF want < most THEN state := Wider
+      ELSE
+        turn := 0; first := count - 1; WHILE (first > 0) & (Distance(first) - Distance(first - 1) <= 8.0 * margin) DO DEC(first) END; radius := Distance(first) - margin;  (* LIMITS.md#eigenvalues-of-a-sparse-matrix *)
+        (* STOPGAP: 1.0E-9 here and in Judge guards a sentence in the documentation, no need of a user.
+           An answer that is counted but less sharp could be given with its error. *)
+        WHILE (state = NotCounted) & (turn < 2) & (margin <= 1.0E-9 * norm) DO      (* LIMITS.md#ways-to-count-eigenvalues, LIMITS.md#error-of-a-group-of-eigenvalues *)
+          seen := Inside(radius, turn = 1, number, doubt);
+          IF (seen = Ok) & (doubt <= margin) THEN
+            IF number > first THEN state := Missing
+            ELSE
+              alone := number = first; IF alone & (first > 0) THEN alone := radius - doubt > Distance(first - 1) + together END;
+              IF alone THEN state := Ok; radius := radius - doubt END
+            END
+          END;
+          INC(turn)
+        END;
+        IF state = NotCounted THEN open := FALSE; IF seen = M.NoMemory THEN state := seen END END
+      END
+    END;
+    IF state = Ok THEN                          (* now each value has its own eigenvalue *)
+      FOR i := 0 TO count - 1 DO
+        alone := i < first; FOR j := 0 TO Math.Max(all, count) - 1 DO apart := ABS(T.At(values, i) - T.At(values, j)); IF (j # i) & (apart <= T.At(errors, i) + together) THEN alone := FALSE END END;
+        IF ~alone THEN T.SetAt(errors, i, R.Larger(T.At(errors, i), together)) END; IF i >= first THEN T.SetAt(errors, i, R.Larger(T.At(errors, i), Distance(i) - radius)) END
+      END
+    END
+  RETURN state
+  END Check;
+
+  (* theta and ritz := the eigenvalues and vectors of the upper left part of h, and
+     rank their order, the largest magnitude first *)
+  PROCEDURE Project;
+  VAR part, one, all: M.Matrix; g: Grid.Grid; i, j, best: INTEGER;
+  BEGIN
+    Grid.Open(g, k, k); FOR i := 0 TO k - 1 DO FOR j := i TO k - 1 DO Grid.Put(g, i, j, Grid.Get(h, i, j)); Grid.Put(g, j, i, Grid.Get(h, i, j)) END END; Store.Save(g, FALSE, part); Grid.Close(g);
+    Grid.Close(theta); Grid.Close(ritz); good := Spectrum.Symmetric(part, one, all) = Ok; IF ~good THEN M.Identity(k, all); one := part; M.Column(part, 0, one) END; Store.Load(one, TRUE, theta); Store.Load(all, TRUE, ritz);
+    FOR i := 0 TO k - 1 DO T.SetInt(rank, i, i) END;
+    FOR i := 0 TO k - 2 DO  (* LIMITS.md#counts-of-the-method *)
+      best := i; FOR j := i + 1 TO k - 1 DO IF ABS(T.At(theta, T.Int(rank, j))) > ABS(T.At(theta, T.Int(rank, best))) THEN best := j END END;
+      j := T.Int(rank, i); T.SetInt(rank, i, T.Int(rank, best)); T.SetInt(rank, best, j)
+    END
+  END Project;
+
+  (* How far vector i of the projection is from an eigenvector: small enough? *)
+  PROCEDURE Close(i: INTEGER): BOOLEAN;
+  VAR line: INTEGER;
+  BEGIN line := T.Int(rank, i)
+  RETURN ABS(beta * Grid.Get(ritz, line, k - 1)) <= 1.0E-14 * ABS(T.At(theta, line)) + 2.0E-15 * ABS(T.At(theta, T.Int(rank, 0)))
+  END Close;
+
+  (* basis := the best vectors of the projection, and then the direction that is
+     left. With fresh only those that are done stay, and then a new direction. *)
+  PROCEDURE Again(fresh: BOOLEAN);
+  VAR i, j, c, kept, line: INTEGER; x: REAL; column: Grid.Grid;
+  BEGIN
+    kept := 0; i := 0; T.List(column, k); DEFER Grid.Close(column);
+    WHILE (i < k - 1) & (kept < want + (m - want) DIV 2) DO IF ~fresh OR Close(i) THEN T.SetInt(rank, kept, T.Int(rank, i)); INC(kept) END; INC(i) END;  (* LIMITS.md#eigenvalues-of-a-sparse-matrix *)
+    FOR c := 0 TO n - 1 DO
+      FOR j := 0 TO k - 1 DO T.SetAt(column, j, Grid.Get(basis, j, c)) END; FOR i := 0 TO kept - 1 DO Grid.Put(basis, i, c, Grid.Dot(ritz, T.Int(rank, i), column, 0, 0, k)) END
+    END;
+    FOR i := 0 TO m - 1 DO FOR j := 0 TO m - 1 DO Grid.Put(h, i, j, 0.0) END END; FOR i := 0 TO kept - 1 DO Grid.Put(h, i, i, T.At(theta, T.Int(rank, i))) END;
+    IF ~fresh THEN Grid.Copy(basis, kept, basis, k, 0) ELSIF ~Fresh(kept) THEN whole := TRUE END; k := kept
+  END Again;
+
+  PROCEDURE Shorten(VAR g: Grid.Grid; lines, size: INTEGER);       (* keep only the upper left part *)
+  VAR new: Grid.Grid; i, j: INTEGER;
+  BEGIN Grid.Open(new, lines, size); FOR i := 0 TO lines - 1 DO FOR j := 0 TO size - 1 DO Grid.Put(new, i, j, Grid.Get(g, i, j)) END END; Grid.Close(g); g := new END Shorten;
+
+  (* Measure what was found, and count it if it is good enough. *)
+  PROCEDURE Judge(): INTEGER;
+  VAR i, state: INTEGER;
+  BEGIN
+    Measure; state := NotSettled; FOR i := 0 TO want - 1 DO IF ~(T.At(errors, i) <= 1.0E-9 * norm) THEN settled := FALSE END END; IF settled THEN state := Check() END      (* LIMITS.md#error-of-a-group-of-eigenvalues *)
+  RETURN state
+  END Judge;
+
+BEGIN
+  n := t.lines; open := TRUE; steps := 0; seed := 20250607; good := TRUE; want := count; most := Math.Min(n, count + Equals); m := Math.Min(n, 2 * count + 20 + Equals);
+  IF (m + 1) * n > T.MaxCells THEN m := T.MaxCells DIV n - 1; most := Math.Min(most, m - 2) END;
+  dense := m = n; IF dense THEN want := n; most := n END;
+  T.List(values, Math.Max(count, most)); T.List(errors, Math.Max(count, most)); T.List(other, 0); T.List(theta, 0); T.List(ritz, 0);
+  T.List(order, n); DEFER Grid.Close(order); IF ~dense THEN Factors.Order(t, t, TRUE, order, fill) END;
+  status := Ok; IF ~dense & ((2 * (fill + n) > limit) OR (m > allowed)) THEN status := Unfinished ELSIF most < count THEN status := TooLarge ELSIF ~Grid.Room((m + most + 16) * n) THEN status := M.NoMemory END;
+  IF status # Ok THEN T.List(vectors, 0)
+  ELSE
+    Grid.Open(vectors, most, n); Grid.Close(other); T.List(other, n); T.List(w, n); DEFER Grid.Close(w); T.List(rank, m); DEFER Grid.Close(rank); Grid.Open(basis, m + 1, n); DEFER Grid.Close(basis); Grid.Open(h, m, m); DEFER Grid.Close(h);
+    low := R.Infinity; high := -R.Infinity; k := 0;      (* all eigenvalues lie between these (Gershgorin) *)
+    FOR i := 0 TO n - 1 DO
+      x := 0.0; y := 0.0; k := Math.Max(k, T.First(t, i + 1) - T.First(t, i)); FOR j := T.First(t, i) TO T.First(t, i + 1) - 1 DO IF T.Place(t, j) = i THEN y := T.Value(t, j) ELSE x := x + ABS(T.Value(t, j)) END END;
+      IF y - x < low THEN low := y - x END; high := R.Larger(high, y + x)
+    END;
+    loose := 1.0E-31 * FLT(k + 4) * FLT(k + 4); norm := R.Larger(ABS(low), ABS(high)); IF norm = 0.0 THEN norm := 1.0 END; x := 1.0E-3 * (high - low) + 1.0E-6 * norm;
+    IF ~near OR (at < low - x) THEN at := low - x; centre := at ELSIF at > high + x THEN at := high + x; centre := at ELSE centre := at + 1.234E-5 * norm END;
+    IF dense THEN                               (* all eigenvalues at once, and then there is nothing to count *)
+      FOR i := 0 TO n - 1 DO Grid.Put(basis, i, i, 1.0); FOR j := T.First(t, i) TO T.First(t, i + 1) - 1 DO Grid.Put(h, i, T.Place(t, j), T.Value(t, j)) END END;
+      k := n; Project; settled := good; status := Judge()
+    ELSE
+      T.Open(shifted, n, n, t.count + n); DEFER T.Close(shifted); Move(centre); status := Factors.Split(shifted, order, limit, f); j := 0;
+      WHILE (status = Singular) & (j < 5) DO INC(j); centre := centre + 3.21E-6 * norm; Move(centre); status := Factors.Split(shifted, order, limit, f) END;  (* LIMITS.md#eigenvalues-of-a-sparse-matrix *)
+      IF status = Singular THEN status := NotSettled; FOR i := 0 TO count - 1 DO T.SetAt(errors, i, R.Infinity) END      (* nothing is known *)
+      ELSIF status = Ok THEN
+        whole := ~Fresh(0); k := 0; round := 0; tries := 0; done := FALSE; beta := 0.0;
+        WHILE ~done DO
+          WHILE (k < m) & ~whole DO
+            Grid.Copy(w, 0, basis, k, 0); Factors.Solve(f, FALSE, w); INC(steps); x := Math.Sqrt(Grid.Dot(w, 0, w, 0, 0, n)); FOR i := 0 TO k DO Grid.Put(h, i, k, 0.0) END; Straighten(k + 1, k, TRUE);
+            beta := Math.Sqrt(Grid.Dot(w, 0, w, 0, 0, n)); INC(k);
+            IF (beta > 1.0E-13 * x) & (k < n) THEN Grid.Copy(basis, k, w, 0, 0); Grid.Scale(basis, k, 1.0 / beta, 0) ELSE beta := 0.0; whole := ~Fresh(k) END
+          END;
+          Project; INC(round); settled := good; FOR i := 0 TO want - 1 DO IF settled THEN settled := Close(i) END END; IF good & (round MOD 10 = 0) THEN settled := TRUE END; status := NotSettled; last := steps + m > allowed;
+          IF settled OR whole OR last OR ~good THEN
+            status := Judge(); INC(tries); done := (status = Ok) OR (~open OR whole) & (status # Wider) & (status # Missing) OR whole & (status = Missing) OR last OR (tries = Tries) OR ~good;
+            IF last & ~whole & ((status = NotSettled) OR (status = Missing)) THEN status := Unfinished END
+          END;
+          IF ~done THEN IF ~whole THEN Again(settled & (status # Wider)) END; IF status = Wider THEN want := Math.Min(most, 2 * want - count + 2) END END
+        END;
+        IF status = Wider THEN status := NotCounted END; Factors.Close(f)
+      END
+    END;
+    Shorten(values, 1, count); Shorten(errors, 1, count); Shorten(vectors, count, n)
+  END;
+  Grid.Close(other); Grid.Close(theta); Grid.Close(ritz)
+RETURN status
+END Find;
+
+END Numbers.Internal.Modes.

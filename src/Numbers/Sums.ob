@@ -1,0 +1,101 @@
+(** Exact sums of REALs and of products. Nothing is rounded until a value is
+   read, so the order of the terms, cancellation and overflow on the way do not
+   matter. A Sum is a plain value: a new one is zero, and it may be assigned.
+
+   Rules for special terms are those of REAL addition: a NaN, or infinities of
+   both signs, give a NaN. One infinity gives that infinity. An exact sum of finite terms
+   that no REAL holds is an infinity too when it is read with Value. Total, Dot and Norm
+   answer TooLarge for it, as Numbers.Statistics does, and leave the result alone. *)
+MODULE Numbers.Sums;
+IMPORT Math, N := Numbers, W := Numbers.Internal.Wide, Exact := Numbers.Internal.ExactSum;
+
+TYPE
+  (** An exact sum. A new one is zero. It may be assigned, and holds no memory of the heap. *)
+  Sum* = RECORD s: Exact.Sum END;
+
+(** Make s zero again. *)
+PROCEDURE Reset*(VAR s: Sum);
+BEGIN Exact.Reset(s.s) END Reset;
+
+(** Add x exactly. No order of the terms changes the sum. *)
+PROCEDURE Add*(VAR s: Sum; x: REAL);
+BEGIN Exact.Add(s.s, x) END Add;
+
+(** Add x * y without rounding the product. *)
+PROCEDURE AddProduct*(VAR s: Sum; x, y: REAL);
+BEGIN Exact.AddProduct(s.s, x, y) END AddProduct;
+
+(** Add everything that t holds. t keeps its value and may be s itself. *)
+PROCEDURE Merge*(VAR s: Sum; t: Sum);
+BEGIN Exact.Merge(s.s, t.s) END Merge;
+
+(** The REAL nearest to the exact sum. *)
+PROCEDURE Value*(s: Sum): REAL;
+BEGIN RETURN Exact.Value(s.s) END Value;
+
+(** x * y + z rounded once. *)
+PROCEDURE MulAdd*(x, y, z: REAL): REAL;
+VAR s: Sum; r: REAL;
+BEGIN
+  IF (x = 0.0) OR (y = 0.0) OR ~Math.IsFinite(x) OR ~Math.IsFinite(y) OR ~Math.IsFinite(z) THEN
+    r := x * y; IF Math.IsFinite(x) & Math.IsFinite(y) & ~Math.IsFinite(z) THEN r := 0.0 END;
+    r := r + z
+  ELSE
+    AddProduct(s, x, y); Add(s, z); r := Value(s)
+  END
+RETURN r
+END MulAdd;
+
+(* ---- Whole arrays: the first count elements ---- *)
+
+PROCEDURE Fits(count, length: INTEGER): BOOLEAN;
+BEGIN RETURN (count >= 0) & (count <= length) END Fits;
+
+(* Hand over a result. special: a NaN or an infinity was among the terms *)
+PROCEDURE Give(x: REAL; special: BOOLEAN; VAR result: REAL): INTEGER;
+VAR status: INTEGER;
+BEGIN status := N.TooLarge; IF special OR Math.IsFinite(x) THEN result := x; status := N.Ok END RETURN status END Give;
+
+(** The REAL nearest to the exact sum. An empty sum is 0.0. TooLarge if no
+   REAL holds it. *)
+PROCEDURE Total*(values: ARRAY OF REAL; count: INTEGER; VAR total: REAL): INTEGER;
+VAR s: Sum; i, status: INTEGER;
+BEGIN
+  status := N.InvalidRange;
+  IF Fits(count, LEN(values)) THEN
+    FOR i := 0 TO count - 1 DO Add(s, values[i]) END;
+    status := Give(Value(s), Exact.HasSpecial(s.s), total)
+  END
+RETURN status
+END Total;
+
+(** The REAL nearest to the exact sum of a[i] * b[i]. TooLarge if no REAL holds it. *)
+PROCEDURE Dot*(a, b: ARRAY OF REAL; count: INTEGER; VAR total: REAL): INTEGER;
+VAR s: Sum; i, status: INTEGER;
+BEGIN
+  status := N.InvalidRange;
+  IF Fits(count, LEN(a)) & Fits(count, LEN(b)) THEN
+    FOR i := 0 TO count - 1 DO AddProduct(s, a[i], b[i]) END;
+    status := Give(Value(s), Exact.HasSpecial(s.s), total)
+  END
+RETURN status
+END Dot;
+
+(** The square root of the sum of squares, without overflow on the way. TooLarge if no REAL holds it. *)
+PROCEDURE Norm*(values: ARRAY OF REAL; count: INTEGER; VAR norm: REAL): INTEGER;
+VAR s: Exact.Sum; i, e, status: INTEGER; x: REAL; r: W.Real;
+BEGIN
+  status := N.InvalidRange;
+  IF Fits(count, LEN(values)) THEN
+    FOR i := 0 TO count - 1 DO Exact.AddProduct(s, values[i], values[i]) END;
+    x := Exact.Value(s);
+    IF ~Exact.HasSpecial(s) THEN
+      Exact.Extended(s, r, e); IF ODD(e) THEN W.Scale(r, 1); DEC(e) END;
+      W.Sqrt(r, r); x := W.Round(r, e DIV 2)
+    END;
+    status := Give(x, Exact.HasSpecial(s), norm)
+  END
+RETURN status
+END Norm;
+
+END Numbers.Sums.

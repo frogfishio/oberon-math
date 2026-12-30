@@ -1,0 +1,95 @@
+MODULE Numbers.Internal.Check;
+(* Private to this package; it may change in any version.
+
+   The checks that Numbers.Spectrum makes before it answers Ok. They are here so that the tests can
+   ask them about vectors that no matrix is known to give.
+
+   A row times a vector is summed in the ordinary way first. How far off that can be is known, and where it leaves
+   a doubt the sum is formed again with about 32 digits. The doubt grows faster than what is promised: each of n
+   products can be off by the rounding of all sums behind it, and their sizes together by the root of n. So it is
+   counted in full, and kept small by sums over parts of the row. *)
+IMPORT Math, Grid := Numbers.Internal.Grid;
+
+CONST
+  Unit = 1.1102230246251565E-16;        (* 2^-53 *)
+  Part = 32;                            (* products summed at a time *)
+
+VAR repairs*: INTEGER;                  (* how many vectors General had to make anew since the program began; only tests read it *)
+
+PROCEDURE Repair*;
+BEGIN INC(repairs) END Repair;
+
+(* What line i of a times line k of v is, in the ordinary way *)
+PROCEDURE Sum(a: Grid.Grid; i: INTEGER; v: Grid.Grid; k: INTEGER): REAL;
+VAR from: INTEGER; sum: REAL;
+BEGIN
+  sum := 0.0; from := 0;
+  WHILE from < a.size DO sum := sum + Grid.Dot(a, i, v, k, from, Math.Min(from + Part, a.size)); INC(from, Part) END
+RETURN sum
+END Sum;
+
+(* By how much Sum can be off, for elements up to 1 in a, and with it the two sums that take it into a rest.
+   A product is rounded once, with each of up to Part - 1 sums in its part, and with one for each part. *)
+PROCEDURE Doubt(v: Grid.Grid; k: INTEGER): REAL;
+RETURN 1.01 * Unit * FLT(Math.Min(v.size, Part) + v.size DIV Part + 4) * Grid.Total(v, k)
+END Doubt;
+
+(* Does a v = u s hold for the lines k of v and u and the number k of s: every element within limit? The lines of
+   a are its rows. *)
+PROCEDURE Fits*(a, v, u, s: Grid.Grid; limit: REAL): BOOLEAN;
+VAR doubt: Grid.Grid; i, k: INTEGER; hi, lo, most: REAL; good: BOOLEAN;
+BEGIN
+  Grid.Open(doubt, 1, v.lines); DEFER Grid.Close(doubt); FOR k := 0 TO v.lines - 1 DO Grid.Put(doubt, 0, k, Doubt(v, k)) END;
+  good := TRUE; i := 0;
+  WHILE good & (i < a.lines) DO
+    most := Grid.Largest(a, i, 0); k := 0;
+    WHILE good & (k < v.lines) DO
+      hi := 0.0; lo := 0.0; Grid.AddProduct(-Grid.Get(s, 0, k), Grid.Get(u, k, i), hi, lo);
+      IF ~(ABS(hi + (lo + Sum(a, i, v, k))) + most * Grid.Get(doubt, 0, k) <= limit) THEN Grid.WideDot(a, i, v, k, hi, lo); good := ABS(hi + lo) <= limit END;
+      INC(k)
+    END;
+    INC(i)
+  END
+RETURN good
+END Fits;
+
+(* Are the lines at right angles and of length 1, within limit, which is at least 8 * n * u for n numbers in a
+   line? Here the ordinary sum is enough where it stays within half of that: the sizes of the products of two
+   lines of length 1 add up to 1 at most, so that it is off by less than (n + 2) * u. *)
+PROCEDURE Straight*(v: Grid.Grid; limit: REAL): BOOLEAN;
+VAR i, k: INTEGER; hi, lo: REAL; good: BOOLEAN;
+BEGIN
+  good := TRUE; k := 0;
+  WHILE good & (k < v.lines) DO
+    i := 0;
+    WHILE good & (i <= k) DO
+      hi := -FLT(ORD(i = k)); lo := 0.0;
+      IF ~(ABS(hi + Grid.Dot(v, i, v, k, 0, v.size)) <= 0.5 * limit) THEN Grid.WideDot(v, i, v, k, hi, lo); good := ABS(hi + lo) <= limit END;
+      INC(i)
+    END;
+    INC(k)
+  END
+RETURN good
+END Straight;
+
+(* Does a v = (x + i y) v hold for line k of re and im, to what is promised: 8 n units of the largest element of a? *)
+PROCEDURE Holds*(a, re, im: Grid.Grid; k: INTEGER; x, y, largest: REAL): BOOLEAN;
+VAR i, n: INTEGER; limit, doubt: REAL; good: BOOLEAN;
+
+  (* Is |row i of a * u - x * u[i] - f * v[i]| within limit, for lines k of u and v? *)
+  PROCEDURE Small(u: Grid.Grid; f: REAL; v: Grid.Grid): BOOLEAN;
+  VAR hi, lo: REAL; small: BOOLEAN;
+  BEGIN
+    hi := 0.0; lo := 0.0; Grid.AddProduct(-x, Grid.Get(u, k, i), hi, lo); Grid.AddProduct(-f, Grid.Get(v, k, i), hi, lo);
+    small := ABS(hi + (lo + Sum(a, i, u, k))) + doubt <= limit;
+    IF ~small THEN Grid.WideDot(a, i, u, k, hi, lo); small := ABS(hi + lo) <= limit END
+  RETURN small
+  END Small;
+
+BEGIN
+  n := a.lines; limit := 8.0 * FLT(n) * Unit * largest; doubt := Doubt(re, k); IF Doubt(im, k) > doubt THEN doubt := Doubt(im, k) END; doubt := largest * doubt; good := TRUE; i := 0;
+  WHILE good & (i < n) DO good := Small(re, -y, im) & ((y = 0.0) OR Small(im, y, re)); INC(i) END
+RETURN good
+END Holds;
+
+END Numbers.Internal.Check.

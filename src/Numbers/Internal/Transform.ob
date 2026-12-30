@@ -1,0 +1,172 @@
+MODULE Numbers.Internal.Transform;
+(* The discrete Fourier transform with about 32 digits, for modules that build on it:
+   Numbers.FFT, and those that prepare a signal without rounding it. Not meant for
+   clients. They have Numbers.FFT.
+
+   A signal is a grid with 4 lines: the real part and its tail, and the imaginary part
+   and its tail. The tail is what the REAL before it lacks, at most half a unit in its
+   last place, as Numbers.Internal.Wide and Grid.AddProduct leave it.
+
+   Scale a signal so that its largest element is about 1. Nothing is checked for
+   overflow here, and tails below 1.0E-300 are lost. *)
+IMPORT Math, Grid := Numbers.Internal.Grid, W := Numbers.Internal.Wide, Mistake := Numbers.Internal.Mistake;
+
+CONST
+  MaxLength* = Grid.MaxCells DIV 8;    (* elements in a transform: Bluestein needs 4 lines of twice this length. LIMITS.md#parts-of-the-largest-table *)
+  Fine = 1024;  (* LIMITS.md#two-ways-to-the-same-result *)
+
+TYPE
+  Pair* = RECORD re*, im*: W.Real END;
+  Signal* = Grid.Grid;
+  Block = RECORD re, rl, im, il: Grid.Cell END;
+  (* exp(-2 pi i k / count) for any k, as a product of two entries *)
+  Roots = RECORD count: INTEGER; fine, coarse: Signal END;
+
+PROCEDURE Take*(g: Signal; k: INTEGER; VAR z: Pair);
+BEGIN W.Set(Grid.Get(g, 0, k), Grid.Get(g, 1, k), z.re); W.Set(Grid.Get(g, 2, k), Grid.Get(g, 3, k), z.im) END Take;
+
+PROCEDURE Give*(VAR g: Signal; k: INTEGER; z: Pair);
+BEGIN Grid.Put(g, 0, k, z.re.hi); Grid.Put(g, 1, k, z.re.lo); Grid.Put(g, 2, k, z.im.hi); Grid.Put(g, 3, k, z.im.lo) END Give;
+
+PROCEDURE Times*(a, b: Pair; VAR r: Pair);
+VAR p, q, s, t: W.Real;
+BEGIN
+  W.Multiply(a.re, b.re, p); W.Multiply(a.im, b.im, q); W.Multiply(a.re, b.im, s); W.Multiply(a.im, b.re, t);
+  W.Subtract(p, q, r.re); W.Add(s, t, r.im)
+END Times;
+
+PROCEDURE Conjugate*(VAR g: Signal);
+BEGIN Grid.Scale(g, 2, -1.0, 0); Grid.Scale(g, 3, -1.0, 0) END Conjugate;
+
+PROCEDURE OpenRoots(VAR r: Roots; count: INTEGER);
+
+  PROCEDURE Fill(VAR g: Signal; step: INTEGER);
+  VAR k: INTEGER; a: W.Real; z: Pair;
+  BEGIN
+    FOR k := 0 TO g.size - 1 DO W.Ratio(FLT(2 * k * step), FLT(count), a); W.SinCosPi(a, z.im, z.re); W.Negate(z.im, z.im); Give(g, k, z) END
+  END Fill;
+
+BEGIN
+  r.count := count; Grid.Open(r.fine, 4, Math.Min(Fine, count)); Grid.Open(r.coarse, 4, (count + Fine - 1) DIV Fine);
+  Fill(r.fine, 1); Fill(r.coarse, Fine)
+END OpenRoots;
+
+PROCEDURE CloseRoots(VAR r: Roots);
+BEGIN Grid.Close(r.fine); Grid.Close(r.coarse) END CloseRoots;
+
+PROCEDURE Root(r: Roots; k: INTEGER; VAR z: Pair);
+VAR t: Pair;
+BEGIN
+  k := k MOD r.count; Take(r.fine, k MOD Fine, z);
+  IF k >= Fine THEN Take(r.coarse, k DIV Fine, t); Times(z, t, z) END
+END Root;
+
+PROCEDURE Pull(g: Signal; from, count: INTEGER; VAR b: Block);
+BEGIN Grid.Read(g, 0, from, count, b.re, 0); Grid.Read(g, 1, from, count, b.rl, 0); Grid.Read(g, 2, from, count, b.im, 0); Grid.Read(g, 3, from, count, b.il, 0) END Pull;
+
+PROCEDURE Push(VAR g: Signal; from, count: INTEGER; b: Block);
+BEGIN Grid.Write(g, 0, from, count, b.re, 0); Grid.Write(g, 1, from, count, b.rl, 0); Grid.Write(g, 2, from, count, b.im, 0); Grid.Write(g, 3, from, count, b.il, 0) END Push;
+
+(* (x[i], y[k]) := (x[i] + w[j] * y[k], x[i] - w[j] * y[k]) for "count" cells in a row *)
+PROCEDURE Cross(VAR x, y: Block; w: Block; i, k, j, count: INTEGER);
+VAR a, b, u, v: Pair; at: INTEGER;
+BEGIN
+  FOR at := 0 TO count - 1 DO
+    a.re.hi := x.re[i]; a.re.lo := x.rl[i]; a.im.hi := x.im[i]; a.im.lo := x.il[i];
+    b.re.hi := y.re[k]; b.re.lo := y.rl[k]; b.im.hi := y.im[k]; b.im.lo := y.il[k];
+    u.re.hi := w.re[j]; u.re.lo := w.rl[j]; u.im.hi := w.im[j]; u.im.lo := w.il[j]; Times(b, u, b);
+    W.Add(a.re, b.re, u.re); W.Add(a.im, b.im, u.im); W.Subtract(a.re, b.re, v.re); W.Subtract(a.im, b.im, v.im);
+    x.re[i] := u.re.hi; x.rl[i] := u.re.lo; x.im[i] := u.im.hi; x.il[i] := u.im.lo;
+    y.re[k] := v.re.hi; y.rl[k] := v.re.lo; y.im[k] := v.im.hi; y.il[k] := v.im.lo;
+    INC(i); INC(k); INC(j)
+  END
+END Cross;
+
+(* Join transforms of length half to transforms of twice the length. *)
+PROCEDURE Stage(VAR g: Signal; table: Signal; half: INTEGER);
+VAR x, y, w: Block; i, j, k, n, step, size: INTEGER; z: Pair;
+
+  PROCEDURE Turns(from, count: INTEGER);
+  VAR k: INTEGER;
+  BEGIN
+    FOR k := 0 TO count - 1 DO Take(table, (from + k) * step, z); w.re[k] := z.re.hi; w.rl[k] := z.re.lo; w.im[k] := z.im.hi; w.il[k] := z.im.lo END
+  END Turns;
+
+BEGIN
+  n := g.size; step := n DIV (2 * half);
+  IF half < Grid.Cells THEN                             (* whole transforms fit into a block *)
+    size := Math.Min(n, Grid.Cells); Turns(0, half);
+    FOR i := 0 TO n - 1 BY Grid.Cells DO
+      Pull(g, i, size, x);
+      k := 0; WHILE k < size DO Cross(x, x, w, k, k + half, 0, half); INC(k, 2 * half) END;
+      Push(g, i, size, x)
+    END
+  ELSE
+    FOR j := 0 TO half - 1 BY Grid.Cells DO
+      Turns(j, Grid.Cells); i := j;
+      WHILE i < n DO
+        Pull(g, i, Grid.Cells, x); Pull(g, i + half, Grid.Cells, y); Cross(x, y, w, 0, 0, 0, Grid.Cells);
+        Push(g, i, Grid.Cells, x); Push(g, i + half, Grid.Cells, y); INC(i, 2 * half)
+      END
+    END
+  END
+END Stage;
+
+(* The transform of g, whose length is a power of two, in place. *)
+PROCEDURE Radix2(VAR g: Signal);
+VAR r: Roots; table: Signal; i, j, k, n, half: INTEGER; x, y, z: Pair;
+BEGIN
+  n := g.size;
+  IF n > 1 THEN
+    OpenRoots(r, n); DEFER CloseRoots(r); Grid.Open(table, 4, n DIV 2); DEFER Grid.Close(table);
+    FOR k := 0 TO n DIV 2 - 1 DO Root(r, k, z); Give(table, k, z) END;  (* LIMITS.md#counts-of-the-method *)
+    j := 0;                                             (* j has the bits of i the other way round *)
+    FOR i := 1 TO n - 1 DO
+      k := n DIV 2; WHILE j >= k DO DEC(j, k); k := k DIV 2 END; INC(j, k);
+      IF i < j THEN Take(g, i, x); Take(g, j, y); Give(g, i, y); Give(g, j, x) END
+    END;
+    half := 1; WHILE half < n DO Stage(g, table, half); half := 2 * half END
+  END
+END Radix2;
+
+(* Cyclic convolution of g and h, whose length is a power of two: g gets it. h is lost. *)
+PROCEDURE Circle*(VAR g, h: Signal);
+VAR k, i, n: INTEGER; f: REAL; x, y: Pair;
+BEGIN
+  n := g.size; Radix2(g); Radix2(h);
+  FOR k := 0 TO n - 1 DO Take(g, k, x); Take(h, k, y); Times(x, y, x); Give(g, k, x) END;
+  Conjugate(g); Radix2(g); Conjugate(g); f := 1.0 / FLT(n); FOR i := 0 TO 3 DO Grid.Scale(g, i, f, 0) END  (* LIMITS.md#counts-of-the-method *)
+END Circle;
+
+PROCEDURE PowerOfTwo*(least: INTEGER): INTEGER;
+VAR n: INTEGER;
+BEGIN n := 1; WHILE n < least DO n := 2 * n END
+RETURN n
+END PowerOfTwo;
+
+(* g[k] := the sum over j of g[j] * exp(-2 pi i j k / n), for a signal g of n elements,
+   0 <= n <= MaxLength, in place. The sign + comes from Conjugate before and after.
+   Any length will do: a power of two takes the radix 2 method, any other that of
+   Bluestein, by j k = (j^2 + k^2 - (k - j)^2) / 2. *)
+PROCEDURE Forward*(VAR g: Signal);
+VAR r: Roots; a, b: Signal; k, m, n, square: INTEGER; x, z: Pair;
+BEGIN
+  n := g.size;
+  IF (g.lines # 4) OR (n > MaxLength) THEN Mistake.Stop("Transform.Forward", "a signal is a grid of 4 lines with at most MaxLength elements") END;
+  IF n > 1 THEN
+    IF PowerOfTwo(n) = n THEN Radix2(g)
+    ELSE
+      m := PowerOfTwo(2 * n - 1); OpenRoots(r, 2 * n); DEFER CloseRoots(r);
+      Grid.Open(a, 4, m); DEFER Grid.Close(a); Grid.Open(b, 4, m); DEFER Grid.Close(b);
+      square := 0;                                      (* k * k MOD 2 n, which cannot overflow *)
+      FOR k := 0 TO n - 1 DO
+        Root(r, square, z); square := (square + 2 * k + 1) MOD (2 * n); Take(g, k, x); Times(x, z, x); Give(a, k, x);
+        W.Negate(z.im, z.im); Give(b, k, z); IF k > 0 THEN Give(b, m - k, z) END
+      END;
+      Circle(a, b); square := 0;
+      FOR k := 0 TO n - 1 DO Root(r, square, z); square := (square + 2 * k + 1) MOD (2 * n); Take(a, k, x); Times(x, z, x); Give(g, k, x) END
+    END
+  END
+END Forward;
+
+END Numbers.Internal.Transform.

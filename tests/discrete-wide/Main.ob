@@ -1,0 +1,161 @@
+MODULE Main;
+(* Graphs with more than 4096 vertices, and the layers of words that hold them. *)
+IMPORT BigNum, Bits := Numbers.BitSet, Clique := Numbers.Clique, Graph := Numbers.Graph, Graph6 := Numbers.Graph6, Layers := Numbers.Internal.Layers, List := Numbers.List, Symmetry := Numbers.Symmetry;
+
+CONST N = 3000;
+
+TYPE Plain = ARRAY N OF SET;
+
+VAR now, saved, zero: Plain; seed: INTEGER;
+
+PROCEDURE Below(n: INTEGER): INTEGER;
+BEGIN seed := (seed * 1103515245 + 12345) MOD 2147483648
+RETURN seed DIV 1024 MOD n
+END Below;
+
+(* ---- Layers, against a plain array ---- *)
+
+(* Word i of plain is word scale * i of s, and all others are {}. *)
+PROCEDURE Same(s: Layers.Layers; plain: Plain; scale: INTEGER);
+VAR i, number, from, last: INTEGER; word: SET; c: Layers.Cursor; f: Layers.Filler; g: Layers.Layers;
+BEGIN
+  FOR i := 0 TO N - 1 DO ASSERT(Layers.Get(s, scale * i) = plain[i]); IF scale > 1 THEN ASSERT(Layers.Get(s, scale * i + 1) = {}) END END;
+  from := Below(N); i := from; Layers.Start(s, scale * from, c); last := -1;
+  WHILE Layers.Next(s, c, number, word) DO
+    WHILE scale * i < number DO ASSERT(plain[i] = {}); INC(i) END;
+    ASSERT((scale * i = number) & (plain[i] = word)); last := number; INC(i)
+  END;
+  WHILE i < N DO ASSERT(plain[i] = {}); INC(i) END;
+  IF last >= 0 THEN ASSERT(Layers.Last(s) = last) ELSE ASSERT(Layers.Last(s) < scale * from) END;
+  FOR i := 0 TO N - 1 DO Layers.Fill(f, scale * i, plain[i]) END; Layers.Finish(f, g);
+  ASSERT(Layers.Equal(s, g)); ASSERT(Layers.Equal(g, s)); ASSERT(Layers.Last(g) = Layers.Last(s));
+  FOR i := 0 TO N - 1 DO ASSERT(Layers.Get(g, scale * i) = plain[i]) END
+END Same;
+
+PROCEDURE Changes(scale, first, range, steps: INTEGER);
+VAR i, k: INTEGER; s, copy, other: Layers.Layers; add, take: SET; swap: Plain;
+BEGIN
+  now := zero; saved := zero;
+  FOR k := 1 TO steps DO
+    i := first + Below(range); add := {Below(64)}; take := {};
+    IF Below(3) = 0 THEN take := now[i]; add := {} ELSIF Below(4) = 0 THEN take := -add; INCL(add, 0); EXCL(take, 0) END;
+    Layers.Change(s, scale * i, add, take); now[i] := now[i] - take + add;
+    IF k MOD (steps DIV 3) = 0 THEN
+      Same(s, now, scale); Same(copy, saved, scale);               (* a copy does not change with the other *)
+      other := s; s := copy; copy := other; swap := now; now := saved; saved := swap
+    ELSIF k MOD (steps DIV 5) = 0 THEN copy := s; saved := now
+    END
+  END;
+  Same(s, now, scale)
+END Changes;
+
+(* ---- Two forms of the same graph ---- *)
+
+(* Graphs up to 4096 vertices are kept in blocks, which discrete-graphs checks against a plain matrix.
+   The same edges with 1000 vertices more must give the same answers. *)
+PROCEDURE Compare(edges: INTEGER; directed: BOOLEAN);
+CONST A = 4000; B = 5000;
+VAR a, b, c, d: Graph.Graph; i, u, v: INTEGER; s, t, few: Bits.Set; p, q, turn, back: List.List; limits: Clique.Limits;
+BEGIN
+  IF directed THEN Graph.CreateDirected(A, a); Graph.CreateDirected(B, b) ELSE Graph.Create(A, a); Graph.Create(B, b) END;
+  FOR i := 1 TO edges DO
+    u := Below(A); v := Below(A); IF ODD(i) THEN u := u DIV 40; v := v DIV 40 END;
+    IF directed OR (u # v) THEN
+      IF i MOD 5 = 0 THEN Graph.RemoveEdge(a, u, v); Graph.RemoveEdge(b, u, v) ELSE Graph.AddEdge(a, u, v); Graph.AddEdge(b, u, v) END
+    END
+  END;
+  ASSERT(Graph.EdgeCount(a) = Graph.EdgeCount(b)); ASSERT(Graph.IsDirected(b) = directed);
+  FOR v := 0 TO A - 1 BY 7 DO
+    Graph.Neighbours(a, v, s); Graph.Neighbours(b, v, t); ASSERT(Bits.Equal(s, t)); ASSERT(Graph.Degree(b, v) = Bits.Count(s));
+    u := Below(A); ASSERT(Graph.HasEdge(b, v, u) = Graph.HasEdge(a, v, u)); ASSERT(~Graph.HasEdge(b, v, A + Below(B - A)))
+  END;
+  FOR v := 0 TO 20 DO Graph.Predecessors(a, v, s); Graph.Predecessors(b, v, t); ASSERT(Bits.Equal(s, t)) END;
+  Bits.IncludeRange(few, 0, A - 1); Graph.Induced(b, few, c); ASSERT(Graph.Equal(a, c)); ASSERT(~Graph.Equal(a, b));
+  FOR v := 0 TO B - 1 DO List.Add(turn, (v * 1777 + 5) MOD B) END;
+  FOR v := 0 TO B - 1 DO List.Add(back, (v - 5) * 4713 MOD B) END;             (* 1777 * 4713 leaves 1 *)
+  Graph.Relabel(b, turn, c); FOR i := 1 TO 200 DO u := Below(B); v := Below(B); ASSERT(Graph.HasEdge(c, List.Get(turn, u), List.Get(turn, v)) = Graph.HasEdge(b, u, v)) END;
+  Graph.Relabel(c, back, d); ASSERT(Graph.Equal(b, d)); ASSERT((edges = 0) OR ~Graph.Equal(b, c));
+  ASSERT(Graph.Components(b, q) = Graph.Components(a, p) + B - A); FOR v := 0 TO A - 1 BY 9 DO ASSERT(List.Get(p, v) = List.Get(q, v)) END;
+  Graph.Complement(b, c); IF ~directed THEN ASSERT(Graph.EdgeCount(c) + Graph.EdgeCount(b) = B * (B - 1) DIV 2) END;
+  FOR i := 1 TO 200 DO u := Below(B); v := Below(B); ASSERT((Graph.HasEdge(c, u, v) = Graph.HasEdge(b, u, v)) = (u = v)) END;
+  Graph.Complement(c, d); ASSERT(Graph.Equal(b, d));
+  ASSERT(Graph6.Parse(Graph6.Format(b), d, i) = Graph6.Ok); ASSERT(Graph.Equal(b, d));
+  IF ~directed THEN
+    ASSERT(Graph.Colour(b, q) = Graph.Colour(a, p)); ASSERT(Graph.IsColouring(b, q)); ASSERT(Graph.IsColouring(a, p));
+    FOR v := 0 TO A - 1 BY 9 DO ASSERT(List.Get(p, v) = List.Get(q, v)) END;
+    ASSERT(Clique.Maximum(a, s) = Clique.Ok); ASSERT(Clique.Maximum(b, t) = Clique.Ok); ASSERT(Bits.Count(s) = Bits.Count(t)); ASSERT(Graph.IsClique(b, t));
+    ASSERT(Clique.Count(a, 3, u) = Clique.Ok); ASSERT(Clique.Count(b, 3, v) = Clique.Ok); ASSERT(u = v);
+    Clique.Defaults(limits); limits.memory := 1000000; i := Bits.Count(t);
+    ASSERT(Clique.MaximumWithin(b, limits, t) = Clique.TooLarge); ASSERT(Bits.Count(t) = i);          (* nothing changes *)
+    IF edges > 0 THEN ASSERT(Clique.CountWithin(b, 3, limits, v) = Clique.TooLarge) ELSE ASSERT(Clique.CountWithin(b, 3, limits, v) = Clique.Ok) END; ASSERT(u = v)
+  END
+END Compare;
+
+(* ---- Many vertices ---- *)
+
+(* A cycle through all vertices, in a mixed order, so that no row is near the next. *)
+PROCEDURE Cycle(order, step: INTEGER);
+VAR g: Graph.Graph; v: INTEGER; parts, colours: List.List; s: Bits.Set; limits: Clique.Limits; all: Clique.Listing;
+BEGIN
+  Graph.Create(order, g); FOR v := 0 TO order - 1 DO Graph.AddEdge(g, v * step MOD order, (v + 1) * step MOD order) END;
+  ASSERT(Graph.EdgeCount(g) = order); FOR v := 0 TO order - 1 BY 41 DO ASSERT(Graph.Degree(g, v) = 2); ASSERT(Graph.HasEdge(g, v, (v + step) MOD order)) END;
+  ASSERT(Graph.Components(g, parts) = 1); ASSERT(Graph.Colour(g, colours) = 2 + ORD(ODD(order))); ASSERT(Graph.IsColouring(g, colours));
+  Graph.RemoveEdge(g, 0, step); Graph.RemoveEdge(g, step * 77 MOD order, step * 78 MOD order); ASSERT(Graph.Components(g, parts) = 2);
+  Clique.StartListing(g, 2, all); FOR v := 1 TO 50 DO ASSERT(Clique.Next(all, s)); ASSERT(Graph.IsClique(g, s)) END;
+  IF order < 10000 THEN Clique.Defaults(limits); ASSERT(Clique.MaximumWithin(g, limits, s) = Clique.Ok); ASSERT(Bits.Count(s) = 2) END
+END Cycle;
+
+(* A search keeps rows in memory. The default allows 1 GB, and for 3,000,000 vertices no block of memory is large enough. *)
+PROCEDURE Refused;
+VAR g: Graph.Graph; s, one: Bits.Set; map: List.List; limits: Clique.Limits; bounds: Symmetry.Limits; a: Symmetry.Analysis;
+BEGIN
+  Graph.Create(3000000, g); Graph.AddEdge(g, 5, 2999999); Bits.FromSet({5}, s);
+  ASSERT(Clique.Maximum(g, s) = Clique.TooLarge); ASSERT(Clique.MaximumIndependent(g, s) = Clique.TooLarge);
+  Clique.Defaults(limits); limits.memory := 9223372036854775807;
+  ASSERT(Clique.MaximumWithin(g, limits, s) = Clique.NoMemory); ASSERT(Bits.Format(s) = "{5}");
+  Bits.FromSet({1}, one); Graph.Circulant(100000, one, g);             (* one circle *)
+  ASSERT(Symmetry.Analyse(g, a) = Symmetry.TooLarge); ASSERT(Symmetry.Isomorphic(g, g, map) = Symmetry.TooLarge);
+  Graph.Circulant(3000000, one, g); Symmetry.Defaults(bounds); bounds.memory := 9223372036854775807; ASSERT(Symmetry.AnalyseWithin(g, map, bounds, a) = Symmetry.NoMemory)
+END Refused;
+
+(* Trees and small rings, as in a table of molecules, and the same under other names. With one edge in another place it is different. *)
+PROCEDURE Molecules(order, most: INTEGER);
+VAR g, h: Graph.Graph; map, places: List.List; n, size, v: INTEGER;
+BEGIN
+  Graph.Create(order, g); n := 0;
+  WHILE n < order DO
+    size := 1 + Below(most); IF n + size > order THEN size := order - n END;
+    FOR v := 1 TO size - 1 DO Graph.AddEdge(g, n + v, n + (v - 1) DIV 2) END; IF size > 3 THEN Graph.AddEdge(g, n, n + size - 1) END; INC(n, size)
+  END;
+  FOR v := 0 TO order - 1 DO List.Add(places, (v * 7919 + 13) MOD order) END; Graph.Relabel(g, places, h);
+  ASSERT(Symmetry.Isomorphic(g, h, map) = Symmetry.Ok); ASSERT(Symmetry.IsIsomorphism(g, h, map));
+  (* one more edge: in g between two vertices that had none, in h from one of them to another part *)
+  v := 0; WHILE Graph.Degree(g, v) # 0 DO INC(v) END; n := v + 1; WHILE Graph.Degree(g, n) # 0 DO INC(n) END; Graph.AddEdge(g, v, n);
+  v := 0; WHILE Graph.Degree(h, v) # 0 DO INC(v) END; n := 0; WHILE Graph.Degree(h, n) = 0 DO INC(n) END; Graph.AddEdge(h, v, n);
+  ASSERT(Symmetry.Isomorphic(g, h, map) = Symmetry.Different)
+END Molecules;
+
+(* Cycles of five vertices each. A search on the whole graph would take the cube of the number of vertices. *)
+PROCEDURE Rings(rings, steps, status: INTEGER);
+VAR g: Graph.Graph; v, k: INTEGER; a: Symmetry.Analysis; none: List.List; limits: Symmetry.Limits; want, factor: BigNum.Integer;
+BEGIN
+  Graph.Create(5 * rings, g); FOR v := 0 TO 5 * rings - 1 DO Graph.AddEdge(g, v, v DIV 5 * 5 + (v + 1) MOD 5) END;
+  Symmetry.Defaults(limits); limits.steps := steps; ASSERT(Symmetry.AnalyseWithin(g, none, limits, a) = status);
+  IF status = Symmetry.Ok THEN
+    BigNum.FromInteger(1, want); FOR k := 1 TO rings DO BigNum.FromInteger(10 * k, factor); BigNum.Multiply(want, factor, want) END;
+    ASSERT(Symmetry.GroupOrder(a) = BigNum.Format(want))
+  END
+END Rings;
+
+PROCEDURE main*(): INTEGER;
+VAR g: Graph.Graph;
+BEGIN
+  seed := 11; Changes(1, 0, 40, 300); Changes(1, 0, N, 20000); Changes(1000003, 0, N, 20000); Changes(1, 2400, 600, 12000); Changes(77, 0, 12, 500); Changes(33554431, 100, 700, 12000);
+  Compare(0, FALSE); Compare(9000, FALSE); Compare(9000, TRUE);
+  Cycle(4097, 1000); Cycle(300001, 77777);
+  Refused; Molecules(2815, 5); Molecules(20000, 9); Rings(30, 100000000, Symmetry.Ok); Rings(850, 1000000, Symmetry.Ok); Rings(850, 20000, Symmetry.Unfinished);
+  Graph.Create(Graph.MaxOrder, g); Graph.AddEdge(g, Graph.MaxOrder - 1, 0); Graph.AddEdge(g, 7, 1000000000); ASSERT(Graph.EdgeCount(g) = 2);
+  ASSERT(Graph.HasEdge(g, 0, Graph.MaxOrder - 1)); ASSERT(Graph.Degree(g, 1000000000) = 1)
+RETURN 0
+END main;
+END Main.

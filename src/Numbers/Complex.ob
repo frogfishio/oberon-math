@@ -1,0 +1,436 @@
+(** Complex numbers as a plain record of two REALs.
+
+   Results come last and may be the same variable as an operand. Nothing traps,
+   but for a wrong row in FromRow and ToRow.
+   The operations compute with about 32 digits and round once, so the real and
+   the imaginary part of a result are each right to the last place, also where
+   the ordinary formulas cancel, overflow or underflow on the way.
+
+   Branch cuts. Argument, Log, Sqrt and Power have their cut along the negative
+   real axis. A point on the cut is on its upper side if the imaginary part is
+   +0.0 and on its lower side if it is -0.0, so the sign of a zero counts, and
+   a function of the conjugate is the conjugate of the function.
+
+   Infinities and NaN are treated as in Annex G of the C standard: a number
+   with an infinite part is infinite even if the other part is a NaN. *)
+MODULE Numbers.Complex;
+IMPORT SYSTEM, Math, Text, N := Numbers, M := Numbers.Matrix, W := Numbers.Internal.Wide;
+
+CONST
+  Infinity = N.Infinity;
+  Far = 400;                    (* a term this many powers of two smaller does not count *)
+
+TYPE
+  (** The number re + i * im. A new variable is 0. *)
+  Complex* = RECORD re*, im*: REAL END;
+  Term = RECORD value: W.Real; n: INTEGER END;          (* value * 2^n *)
+
+(** z := re + i * im. *)
+PROCEDURE Set*(re, im: REAL; VAR z: Complex);
+BEGIN z.re := re; z.im := im END Set;
+
+(** Row "row" of a matrix with two columns, as FFT and Spectrum use for lists of complex numbers. A row that is not there stops the program. *)
+PROCEDURE FromRow*(a: M.Matrix; row: INTEGER; VAR z: Complex);
+BEGIN Set(M.Get(a, row, 0), M.Get(a, row, 1), z) END FromRow;
+
+(** Write z into row "row" of a matrix with two columns. A row that is not there stops the program. *)
+PROCEDURE ToRow*(VAR a: M.Matrix; row: INTEGER; z: Complex);
+BEGIN M.Set(a, row, 0, z.re); M.Set(a, row, 1, z.im) END ToRow;
+
+PROCEDURE IsNaN(x: REAL): BOOLEAN;
+RETURN x # x
+END IsNaN;
+
+PROCEDURE IsInfinite(x: REAL): BOOLEAN;
+RETURN ABS(x) = Infinity
+END IsInfinite;
+
+PROCEDURE Negative(x: REAL): BOOLEAN;
+RETURN SYSTEM.VAL(INTEGER, SYSTEM.VAL(UINT64, x)) < 0
+END Negative;
+
+(* |x| with the sign of y, also for a zero or a NaN *)
+PROCEDURE WithSign(x, y: REAL): REAL;
+BEGIN x := ABS(x); IF Negative(y) THEN x := -x END
+RETURN x
+END WithSign;
+
+(** TRUE if neither part is an infinity or a NaN. *)
+PROCEDURE IsFinite*(z: Complex): BOOLEAN;
+RETURN Math.IsFinite(z.re) & Math.IsFinite(z.im)
+END IsFinite;
+
+(** TRUE if both parts are equal. A NaN equals nothing. *)
+PROCEDURE Equal*(a, b: Complex): BOOLEAN;
+RETURN (a.re = b.re) & (a.im = b.im)
+END Equal;
+
+PROCEDURE Number(x: REAL): STRING;
+VAR text: STRING;
+BEGIN
+  IF Math.IsFinite(x) THEN text := Text.FromReal(x)
+  ELSIF x > 0.0 THEN text := "Infinity" ELSIF x < 0.0 THEN text := "-Infinity" ELSE text := "NaN"
+  END
+RETURN text
+END Number;
+
+(** As text with the shortest digits that tell the number apart, such as "3.0-4.0i". *)
+PROCEDURE Format*(z: Complex): STRING;
+VAR sign: STRING;
+BEGIN IF IsNaN(z.im) OR ~Negative(z.im) THEN sign := "+" END
+RETURN Number(z.re) + sign + Number(z.im) + "i"
+END Format;
+
+(** a + b, each part rounded once. *)
+PROCEDURE Add*(a, b: Complex; VAR r: Complex);
+BEGIN Set(a.re + b.re, a.im + b.im, r) END Add;
+
+(** a - b, each part rounded once. *)
+PROCEDURE Subtract*(a, b: Complex; VAR r: Complex);
+BEGIN Set(a.re - b.re, a.im - b.im, r) END Subtract;
+
+(** -a. *)
+PROCEDURE Negate*(a: Complex; VAR r: Complex);
+BEGIN Set(-a.re, -a.im, r) END Negate;
+
+(** The number with the other sign of the imaginary part. *)
+PROCEDURE Conjugate*(a: Complex; VAR r: Complex);
+BEGIN Set(a.re, -a.im, r) END Conjugate;
+
+(** factor * a, for a REAL factor. *)
+PROCEDURE Scale*(factor: REAL; a: Complex; VAR r: Complex);
+BEGIN Set(factor * a.re, factor * a.im, r) END Scale;
+
+(* ---- Terms ---- *)
+
+(* a * b for finite numbers, exactly *)
+PROCEDURE Product(a, b: REAL; VAR t: Term);
+VAR m, n: INTEGER;
+BEGIN
+  IF (a = 0.0) OR (b = 0.0) THEN W.Set(0.0, 0.0, t.value); t.n := 0
+  ELSE UNPK(a, m); UNPK(b, n); W.Product(a, b, t.value); t.n := m + n
+  END
+END Product;
+
+(* Write t with the power n, which is not less than its own. *)
+PROCEDURE Shift(VAR t: Term; n: INTEGER);
+BEGIN IF n - t.n > Far THEN W.Set(0.0, 0.0, t.value) ELSE W.Scale(t.value, t.n - n) END; t.n := n END Shift;
+
+PROCEDURE Sum(a, b: Term; VAR t: Term);
+VAR u, v: Term;
+BEGIN
+  u := a; v := b;
+  IF u.value.hi = 0.0 THEN t := v ELSIF v.value.hi = 0.0 THEN t := u
+  ELSE
+    IF u.n > v.n THEN Shift(v, u.n) ELSE Shift(u, v.n) END;
+    W.Add(u.value, v.value, t.value); t.n := u.n
+  END
+END Sum;
+
+PROCEDURE Quotient(a, b: Term): REAL;
+VAR q: W.Real;
+BEGIN W.Divide(a.value, b.value, q)
+RETURN W.Round(q, a.n - b.n)
+END Quotient;
+
+(* a * c + sign * b * d *)
+PROCEDURE Cross(a, c, sign, b, d: REAL; VAR t: Term);
+VAR u, v: Term;
+BEGIN Product(a, c, u); Product(sign * b, d, v); Sum(u, v, t) END Cross;
+
+(* A term as a REAL. Where it is zero the ordinary result has the right sign. *)
+PROCEDURE Signed(t: Term; ordinary: REAL): REAL;
+VAR x: REAL;
+BEGIN
+  IF t.value.hi # 0.0 THEN x := W.Round(t.value, t.n)
+  ELSIF ordinary = 0.0 THEN x := ordinary ELSE x := 0.0
+  END
+RETURN x
+END Signed;
+
+(* ---- Multiplication and division ---- *)
+
+(* An infinite part becomes 1 and another one 0, with their signs. *)
+PROCEDURE Direction(VAR z: Complex);
+BEGIN
+  z.re := WithSign(FLT(ORD(IsInfinite(z.re))), z.re); z.im := WithSign(FLT(ORD(IsInfinite(z.im))), z.im)
+END Direction;
+
+PROCEDURE ClearNaN(VAR z: Complex);
+BEGIN
+  IF IsNaN(z.re) THEN z.re := WithSign(0.0, z.re) END; IF IsNaN(z.im) THEN z.im := WithSign(0.0, z.im) END
+END ClearNaN;
+
+PROCEDURE Infinite(z: Complex): BOOLEAN;
+RETURN IsInfinite(z.re) OR IsInfinite(z.im)
+END Infinite;
+
+(** a * b. Each part is right to the last place, also where the two products in it cancel. *)
+PROCEDURE Multiply*(a, b: Complex; VAR r: Complex);
+VAR x, y: Complex; t: Term; re, im: REAL;
+BEGIN
+  x := a; y := b; re := x.re * y.re - x.im * y.im; im := x.re * y.im + x.im * y.re;
+  IF IsFinite(x) & IsFinite(y) THEN
+    Cross(x.re, y.re, -1.0, x.im, y.im, t); re := Signed(t, re);
+    Cross(x.re, y.im, 1.0, x.im, y.re, t); im := Signed(t, im)
+  ELSIF IsNaN(re) & IsNaN(im) & (Infinite(x) OR Infinite(y)) THEN
+    IF Infinite(x) THEN Direction(x); ClearNaN(y) END;
+    IF Infinite(y) THEN Direction(y); ClearNaN(x) END;
+    re := Infinity * (x.re * y.re - x.im * y.im); im := Infinity * (x.re * y.im + x.im * y.re)
+  END;
+  Set(re, im, r)
+END Multiply;
+
+(** a / b. Each part is right to the last place. A number divided by zero is infinite, unless it is a zero or a NaN. *)
+PROCEDURE Divide*(a, b: Complex; VAR r: Complex);
+VAR x, y: Complex; t, d: Term; re, im: REAL;
+BEGIN
+  x := a; y := b;
+  IF IsFinite(x) & IsFinite(y) & ((y.re # 0.0) OR (y.im # 0.0)) THEN
+    Cross(y.re, y.re, 1.0, y.im, y.im, d);
+    Cross(x.re, y.re, 1.0, x.im, y.im, t);
+    IF t.value.hi = 0.0 THEN re := Signed(t, x.re * y.re + x.im * y.im) ELSE re := Quotient(t, d) END;
+    Cross(x.im, y.re, -1.0, x.re, y.im, t);
+    IF t.value.hi = 0.0 THEN im := Signed(t, x.im * y.re - x.re * y.im) ELSE im := Quotient(t, d) END
+  ELSIF (y.re = 0.0) & (y.im = 0.0) & ~(IsNaN(x.re) & IsNaN(x.im)) THEN
+    re := WithSign(Infinity, y.re) * x.re; im := WithSign(Infinity, y.re) * x.im
+  ELSIF Infinite(x) & IsFinite(y) THEN
+    Direction(x); re := Infinity * (x.re * y.re + x.im * y.im); im := Infinity * (x.im * y.re - x.re * y.im)
+  ELSIF Infinite(y) & IsFinite(x) THEN
+    Direction(y); re := 0.0 * (x.re * y.re + x.im * y.im); im := 0.0 * (x.im * y.re - x.re * y.im)
+  ELSE re := Infinity - Infinity; im := re
+  END;
+  Set(re, im, r)
+END Divide;
+
+(* ---- Length and angle ---- *)
+
+(* The length of a finite number other than 0. *)
+PROCEDURE Length(z: Complex; VAR t: Term);
+BEGIN
+  Cross(z.re, z.re, 1.0, z.im, z.im, t); IF ODD(t.n) THEN Shift(t, t.n + 1) END;
+  W.Sqrt(t.value, t.value); t.n := t.n DIV 2
+END Length;
+
+(** The distance from 0. It overflows only if the result does. *)
+PROCEDURE Abs*(z: Complex): REAL;
+VAR t: Term; x: REAL;
+BEGIN
+  IF Infinite(z) THEN x := Infinity
+  ELSIF ~IsFinite(z) THEN x := z.re + z.im
+  ELSIF (z.re = 0.0) OR (z.im = 0.0) THEN x := ABS(z.re) + ABS(z.im)
+  ELSE Length(z, t); x := W.Round(t.value, t.n)
+  END
+RETURN x
+END Abs;
+
+(* Sine and cosine of any finite angle. *)
+PROCEDURE SinCos(a: W.Real; VAR s, c: W.Real);
+VAR u, v, p, q: W.Real;
+BEGIN
+  IF ABS(a.hi) <= 0.7 THEN W.SmallSinCos(a, s, c)
+  ELSE
+    W.SinCos(ABS(a.hi), s, c); IF a.hi < 0.0 THEN W.Negate(s, s) END;
+    IF a.lo # 0.0 THEN
+      W.Set(a.lo, 0.0, u); W.SmallSinCos(u, u, v);
+      W.Multiply(s, v, p); W.Multiply(c, u, q); W.Add(p, q, p);
+      W.Multiply(c, v, c); W.Multiply(s, u, q); W.Subtract(c, q, c); s := p
+    END
+  END
+END SinCos;
+
+(* x * s / length, with s below 1 *)
+PROCEDURE Share(x: REAL; s: W.Real; length: Term; VAR r: W.Real);
+VAR t: Term;
+BEGIN
+  Product(x, 1.0, t); W.Multiply(t.value, s, r); W.Divide(r, length.value, r); W.Scale(r, Math.Max(t.n - length.n, -1000))
+END Share;
+
+(* The angle of a finite number that is not on an axis, with about 32 digits. *)
+PROCEDURE Angle(z: Complex; VAR a: Term);
+VAR y: REAL; s, c, d, u: W.Real; t, x: Term; m: INTEGER;
+BEGIN
+  y := Math.Atan2(ABS(z.im), z.re);
+  IF y < 1.0E-10 THEN                   (* atan q = q - q^3 / 3, where q may be below every REAL *)
+    Product(z.im, 1.0, t); Product(z.re, 1.0, x); m := t.n - x.n; W.Divide(t.value, x.value, d);
+    IF m > -100 THEN  (* LIMITS.md#parts-too-small-to-count *)
+      u := d; W.Scale(u, m); W.Multiply(u, u, u); W.Multiply(u, d, u); W.DivideReal(u, -3.0, u); W.Add(d, u, d)
+    END;
+    a.value := d; a.n := m
+  ELSE                                  (* the sine of the error of y is a cross product *)
+    W.Set(y, 0.0, u); SinCos(u, s, c); Length(z, x); Share(ABS(z.im), c, x, u); Share(z.re, s, x, d);
+    W.Subtract(u, d, d); W.AddReal(d, y, a.value); a.n := 0;
+    IF Negative(z.im) THEN W.Negate(a.value, a.value) END
+  END
+END Angle;
+
+(** The angle from the positive real axis in radians, from -pi to pi. For a negative real part, an imaginary part of -0.0 gives -pi. *)
+PROCEDURE Argument*(z: Complex): REAL;
+VAR a: Term; x: REAL;
+BEGIN
+  IF ~IsFinite(z) OR (z.re = 0.0) OR (z.im = 0.0) THEN x := Math.Atan2(z.im, z.re)
+  ELSE Angle(z, a); x := W.Round(a.value, a.n)
+  END
+RETURN x
+END Argument;
+
+(* x * a, rounded once *)
+PROCEDURE Times(x: REAL; a: W.Real): REAL;
+VAR n: INTEGER; t: W.Real;
+BEGIN
+  IF (x = 0.0) OR ~Math.IsFinite(x) THEN x := x * a.hi
+  ELSE UNPK(x, n); W.MultiplyReal(a, x, t); x := W.Round(t, n)
+  END
+RETURN x
+END Times;
+
+(** The number with this length and this angle in radians. *)
+PROCEDURE FromPolar*(length, angle: REAL; VAR z: Complex);
+VAR a, s, c: W.Real;
+BEGIN
+  IF angle = 0.0 THEN Set(length, angle, z)
+  ELSIF ~Math.IsFinite(angle) THEN Set(angle - angle, angle - angle, z)
+  ELSE W.Set(angle, 0.0, a); SinCos(a, s, c); Set(Times(length, c), Times(length, s), z)
+  END
+END FromPolar;
+
+(* ---- Functions ---- *)
+
+(** The root whose real part is not negative. Its imaginary part has the sign of
+   that of z. *)
+PROCEDURE Sqrt*(z: Complex; VAR r: Complex);
+VAR length, x, t: Term; u, v: W.Real; re, im, big, small: REAL;
+BEGIN
+  IF IsInfinite(z.im) THEN re := Infinity; im := z.im
+  ELSIF IsInfinite(z.re) THEN
+    IF z.re > 0.0 THEN re := Infinity; im := z.im; IF ~IsNaN(im) THEN im := WithSign(0.0, im) END
+    ELSE re := 0.0 * ABS(z.im); im := WithSign(Infinity, z.im)
+    END
+  ELSIF ~IsFinite(z) THEN re := z.re + z.im; im := re
+  ELSIF z.im = 0.0 THEN
+    IF z.re < 0.0 THEN re := 0.0; im := WithSign(Math.Sqrt(-z.re), z.im)
+    ELSE re := Math.Sqrt(ABS(z.re)); im := z.im
+    END
+  ELSE                                  (* u = root of (|z| + |x|) / 2 and v = |y| / 2u *)
+    Length(z, length); Product(ABS(z.re), 1.0, x); Sum(length, x, t); DEC(t.n);
+    IF ODD(t.n) THEN Shift(t, t.n + 1) END;
+    W.Sqrt(t.value, u); t.n := t.n DIV 2; Product(ABS(z.im), 1.0, x); W.Divide(x.value, u, v);
+    big := W.Round(u, t.n); small := W.Round(v, x.n - t.n - 1);
+    IF z.re < 0.0 THEN re := small; im := WithSign(big, z.im) ELSE re := big; im := WithSign(small, z.im) END
+  END;
+  Set(re, im, r)
+END Sqrt;
+
+(* The number with the length exp(a) and the angle b, which must be a REAL. *)
+PROCEDURE Raise(a, b: Term; VAR r: Complex);
+VAR x, e, s, c: W.Real; n, k: INTEGER;
+BEGIN
+  x := a.value;
+  IF a.n > 900 THEN W.Set(WithSign(1.0E+100, x.hi), 0.0, x) ELSIF a.n < -200 THEN W.Set(0.0, 0.0, x) ELSE W.Scale(x, a.n) END;
+  W.Exp(x, e, n); x := b.value; k := 0;
+  IF b.n < -200 THEN s := x; k := b.n; W.Set(1.0, 0.0, c) ELSE W.Scale(x, b.n); SinCos(x, s, c) END;
+  W.Multiply(e, c, c); W.Multiply(e, s, s); Set(W.Round(c, n), W.Round(s, n + k), r)
+END Raise;
+
+(** e to the power z. *)
+PROCEDURE Exp*(z: Complex; VAR r: Complex);
+VAR a, b: Term; re, im: REAL;
+BEGIN
+  re := z.re; im := z.im;
+  IF IsFinite(z) THEN Product(re, 1.0, a); Product(im, 1.0, b); Raise(a, b, r); IF im = 0.0 THEN r.im := im END
+  ELSIF im = 0.0 THEN Set(Math.Exp(re), im, r)         (* of an infinity or a NaN *)
+  ELSIF re = -Infinity THEN
+    IF Math.IsFinite(im) THEN Set(0.0 * Math.Cos(im), 0.0 * Math.Sin(im), r) ELSE Set(0.0, 0.0, r) END
+  ELSIF (re = Infinity) & Math.IsFinite(im) THEN Set(Infinity * Math.Cos(im), Infinity * Math.Sin(im), r)
+  ELSIF re = Infinity THEN Set(Infinity, im - im, r)
+  ELSE im := (re - re) + (im - im); Set(im, im, r)
+  END
+END Exp;
+
+(* t := the logarithm of the length of a finite number other than 0. *)
+PROCEDURE LogLength(z: Complex; VAR t: Term);
+VAR x, y: REAL; p, q, s, e: W.Real; v: Term;
+BEGIN
+  x := ABS(z.re); y := ABS(z.im); IF x < y THEN x := y; y := ABS(z.re) END; t.n := -1;
+  IF (x = 1.0) & (y < 1.0E-20) THEN Product(y, y, t); DEC(t.n)          (* y^2 / 2 *)
+  ELSIF (x > 0.5) & (x < 1.1) & (y > 1.0E-100) THEN                     (* x^2 - 1 + y^2 without loss *)
+    W.Product(x, x, p); W.Product(y, y, q); W.Sum(p.hi, -1.0, s); W.Sum(p.lo, q.lo, e);
+    W.AddReal(s, q.hi, s); W.Add(s, e, s); W.Log1p(s, t.value)
+  ELSE Cross(x, x, 1.0, y, y, v); W.LogScaled(v.value, v.n, t.value)
+  END
+END LogLength;
+
+(** The logarithm with an imaginary part from -pi to pi. Of a zero it is
+   -infinity with the Argument of the zero. *)
+PROCEDURE Log*(z: Complex; VAR r: Complex);
+VAR t: Term; re: REAL;
+BEGIN
+  IF ~IsFinite(z) OR ((z.re = 0.0) & (z.im = 0.0)) THEN re := Math.Log(Abs(z))
+  ELSE LogLength(z, t); re := W.Round(t.value, t.n)
+  END;
+  Set(re, Argument(z), r)
+END Log;
+
+(* ---- Powers ---- *)
+
+PROCEDURE TimesTerm(a, b: Term; VAR t: Term);
+VAR k: INTEGER; x: REAL;
+BEGIN
+  W.Multiply(a.value, b.value, t.value); t.n := a.n + b.n; x := t.value.hi;
+  IF x = 0.0 THEN t.n := 0 ELSE UNPK(x, k); W.Scale(t.value, -k); INC(t.n, k) END
+END TimesTerm;
+
+(* p + qi := (a + bi) * (c + di) *)
+PROCEDURE TimesTerms(a, b, c, d: Term; VAR p, q: Term);
+VAR s, t, u: Term;
+BEGIN
+  TimesTerm(b, d, s); W.Negate(s.value, s.value); TimesTerm(a, c, t); Sum(t, s, u);
+  TimesTerm(a, d, s); TimesTerm(b, c, t); Sum(s, t, q); p := u
+END TimesTerms;
+
+(* z^n for n > 0 by squaring. *)
+PROCEDURE Repeat(z: Complex; n: INTEGER; VAR re, im: Term);
+VAR x, y: Term;
+BEGIN
+  Product(z.re, 1.0, x); Product(z.im, 1.0, y); Product(1.0, 1.0, re); Product(0.0, 1.0, im);
+  WHILE n > 0 DO
+    IF ODD(n) THEN TimesTerms(re, im, x, y, re, im) END;
+    n := n DIV 2; IF n > 0 THEN TimesTerms(x, y, x, y, x, y) END
+  END
+END Repeat;
+
+(** Exp(w * Log(z)), or repeated multiplication for a whole w up to 1024. z^0 is
+   1 for every z. A zero to a power with a positive real part is 0, with a
+   negative one infinite, and else a NaN. The product w * Log(z) carries about
+   30 digits, so the result is right to the last place while its imaginary part
+   is below about 2^40. *)
+PROCEDURE Power*(z, w: Complex; VAR r: Complex);
+VAR re, im, size, u: Term; n: INTEGER; x, y: REAL; q: Complex;
+BEGIN
+  IF (w.re = 0.0) & (w.im = 0.0) THEN Set(1.0, 0.0, r)
+  ELSIF ~IsFinite(z) OR ~IsFinite(w) THEN Log(z, q); Multiply(w, q, q); Exp(q, r)
+  ELSIF (z.re = 0.0) & (z.im = 0.0) THEN
+    IF w.re > 0.0 THEN Set(0.0, 0.0, r) ELSIF w.re < 0.0 THEN Set(Infinity, 0.0, r)
+    ELSE Set(Infinity - Infinity, Infinity - Infinity, r)
+    END
+  ELSIF (w.im = 0.0) & (ABS(w.re) <= 1024.0) & (w.re = FLT(FLOOR(w.re))) THEN  (* LIMITS.md#changes-of-formula *)
+    n := FLOOR(w.re); Repeat(z, ABS(n), re, im);
+    IF n < 0 THEN                                       (* (x - yi) / (x^2 + y^2) *)
+      TimesTerm(re, re, size); TimesTerm(im, im, u); Sum(size, u, size);
+      W.Negate(im.value, im.value); x := Quotient(re, size); y := Quotient(im, size)
+    ELSE x := W.Round(re.value, re.n); y := W.Round(im.value, im.n)
+    END;
+    Set(x + 0.0, y + 0.0, r)                             (* no -0.0 *)
+  ELSE
+    LogLength(z, re);
+    IF (z.im = 0.0) & (z.re > 0.0) THEN Product(0.0, 1.0, im)
+    ELSIF (z.im = 0.0) OR (z.re = 0.0) THEN
+      W.Set(W.PiHi, W.PiLo, im.value); im.n := 0; IF z.re = 0.0 THEN im.n := -1 END; IF Negative(z.im) THEN W.Negate(im.value, im.value) END
+    ELSE Angle(z, im)
+    END;
+    Product(w.re, 1.0, size); Product(w.im, 1.0, u); TimesTerms(re, im, size, u, re, im);
+    im.n := Math.Min(im.n, 1000); Raise(re, im, r)     (* an angle that large has no digits *)
+  END
+END Power;
+
+END Numbers.Complex.

@@ -1,0 +1,123 @@
+MODULE Numbers.Internal.Table;
+(* The working form of a sparse matrix, for Numbers.Internal.SparseFactors and Numbers.Sparse.
+   Not meant for clients.
+
+   A table has lines, which are the rows or the columns of the matrix. Line i
+   holds the elements First(t, i) .. First(t, i + 1) - 1, each with its place in
+   the line and its value. Whole numbers are kept in grids of REAL, which hold
+   them exactly. Every table and grid that was opened must be closed. *)
+IMPORT Math, N := Numbers, Grid := Numbers.Internal.Grid;
+
+CONST MaxCells* = Grid.MaxCells;
+
+TYPE Table* = RECORD lines*, size*, count*: INTEGER; start*, place*, value*: Grid.Grid END;
+
+(* A list of numbers is a grid with one line. *)
+PROCEDURE Int*(g: Grid.Grid; k: INTEGER): INTEGER;
+RETURN FLOOR(Grid.Get(g, 0, k))
+END Int;
+
+PROCEDURE SetInt*(VAR g: Grid.Grid; k, n: INTEGER);
+BEGIN Grid.Put(g, 0, k, FLT(n)) END SetInt;
+
+PROCEDURE At*(g: Grid.Grid; k: INTEGER): REAL;
+RETURN Grid.Get(g, 0, k)
+END At;
+
+PROCEDURE SetAt*(VAR g: Grid.Grid; k: INTEGER; x: REAL);
+BEGIN Grid.Put(g, 0, k, x) END SetAt;
+
+PROCEDURE List*(VAR g: Grid.Grid; size: INTEGER);
+BEGIN Grid.Open(g, 1, size) END List;
+
+PROCEDURE Fill*(VAR g: Grid.Grid; n: INTEGER);
+VAR k: INTEGER;
+BEGIN FOR k := 0 TO g.size - 1 DO SetInt(g, k, n) END END Fill;
+
+(* Room for "room" elements in lines of the size "size". No line has any yet. *)
+PROCEDURE Open*(VAR t: Table; lines, size, room: INTEGER);
+BEGIN t.lines := lines; t.size := size; t.count := 0; List(t.start, lines + 1); List(t.place, room); List(t.value, room) END Open;
+
+PROCEDURE Close*(VAR t: Table);
+BEGIN Grid.Close(t.start); Grid.Close(t.place); Grid.Close(t.value); t.lines := 0; t.size := 0; t.count := 0 END Close;
+
+(* Make room for "more" elements after the last. FALSE, and no memory is taken, if that
+   would be more than limit or than the memory holds. *)
+PROCEDURE Room*(VAR t: Table; more, limit: INTEGER): BOOLEAN;
+VAR need, size: INTEGER; fits: BOOLEAN;
+BEGIN
+  need := t.count + more; limit := Math.Min(limit, MaxCells); fits := need <= limit;
+  IF fits & (need > t.place.size) THEN
+    size := Math.Min(limit, Math.Max(need, 2 * t.place.size + 16)); fits := Grid.Room(2 * (size - t.place.size));
+    IF fits THEN Grid.Stretch(t.place, size); Grid.Stretch(t.value, size) END
+  END
+RETURN fits
+END Room;
+
+(* Why there was no room for as many more *)
+PROCEDURE Refusal*(t: Table; more, limit: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN status := N.NoMemory; IF t.count + more > Math.Min(limit, MaxCells) THEN status := N.TooLarge END
+RETURN status
+END Refusal;
+
+(* Give back the room behind the last element. *)
+PROCEDURE Trim*(VAR t: Table);
+BEGIN IF t.place.size > t.count THEN Grid.Stretch(t.place, t.count); Grid.Stretch(t.value, t.count) END END Trim;
+
+PROCEDURE First*(t: Table; line: INTEGER): INTEGER;
+RETURN Int(t.start, line)
+END First;
+
+PROCEDURE Place*(t: Table; k: INTEGER): INTEGER;
+RETURN Int(t.place, k)
+END Place;
+
+PROCEDURE Value*(t: Table; k: INTEGER): REAL;
+RETURN At(t.value, k)
+END Value;
+
+(* Append an element to the line that is being made. EndLine ends line i. *)
+PROCEDURE Add*(VAR t: Table; place: INTEGER; value: REAL);
+BEGIN SetInt(t.place, t.count, place); SetAt(t.value, t.count, value); INC(t.count) END Add;
+
+PROCEDURE EndLine*(VAR t: Table; line: INTEGER);
+BEGIN SetInt(t.start, line + 1, t.count) END EndLine;
+
+(* Rows become columns. The places in each line of the result go up. *)
+PROCEDURE Turn*(t: Table; VAR u: Table);
+VAR next: Grid.Grid; i, j, k, at, sum: INTEGER;
+BEGIN
+  Open(u, t.size, t.lines, t.count); u.count := t.count; List(next, t.size + 1); DEFER Grid.Close(next);
+  FOR k := 0 TO t.count - 1 DO j := Place(t, k); SetInt(next, j, Int(next, j) + 1) END;
+  sum := 0; FOR j := 0 TO t.size DO k := Int(next, j); SetInt(next, j, sum); SetInt(u.start, j, sum); sum := sum + k END;
+  FOR i := 0 TO t.lines - 1 DO
+    FOR k := First(t, i) TO First(t, i + 1) - 1 DO j := Place(t, k); at := Int(next, j); SetInt(next, j, at + 1); SetInt(u.place, at, i); SetAt(u.value, at, Value(t, k)) END
+  END
+END Turn;
+
+(* x * 2^n for any n. It gives an infinity or a 0 only if the result is out of
+   range. *)
+PROCEDURE Shift*(x: REAL; n: INTEGER): REAL;
+VAR f: REAL; step: INTEGER;
+BEGIN WHILE n # 0 DO step := Math.Max(-1000, Math.Min(1000, n)); f := 1.0; PACK(f, step); x := x * f; DEC(n, step) END
+RETURN x
+END Shift;
+
+(* (hi, lo) := the sum of value * x over line i, with about 32 digits, and size
+   the sum of the magnitudes. *)
+PROCEDURE Along*(t: Table; i: INTEGER; x: Grid.Grid; VAR hi, lo, size: REAL);
+VAR k: INTEGER; a, b: REAL;
+BEGIN
+  hi := 0.0; lo := 0.0; size := 0.0;
+  FOR k := First(t, i) TO First(t, i + 1) - 1 DO a := Value(t, k); b := At(x, Place(t, k)); Grid.AddProduct(a, b, hi, lo); size := size + ABS(a * b) END
+END Along;
+
+(* y := the table times x, in ordinary arithmetic, where the lines are rows *)
+PROCEDURE Times*(t: Table; x: Grid.Grid; VAR y: Grid.Grid);
+VAR i: INTEGER; sum: REAL;
+BEGIN
+  FOR i := 0 TO t.lines - 1 DO sum := 0.0; Grid.Gather(t.place, t.value, First(t, i), First(t, i + 1), 1.0, x, sum); SetAt(y, i, sum) END
+END Times;
+
+END Numbers.Internal.Table.

@@ -1,0 +1,286 @@
+MODULE Numbers.Internal.Modular;
+(* Internal to @oberon/math: polynomials in one variable whose coefficients are
+   remainders by a prime p below 2^31, and the budget that long computations
+   share. When something is out, stop is set, a result may be NIL or wrong, and
+   the caller must not use it. *)
+
+CONST
+  MaxDegree* = 2097151;                                  (* LIMITS.md#degree-by-a-prime *)
+  OutOfSteps* = 1; OutOfMemory* = 2; OutOfTerms* = 3;     (* stop, or 0 *)
+  Page = 128; Near = 128; Shelf = 1024; Shelves = (MaxDegree + 1) DIV (Page * Shelf);      (* blocks of Page numbers: Near in the record, then shelves of blocks. LIMITS.md#pages-of-a-table *)
+
+TYPE
+  Run* = RECORD
+    steps*: INTEGER;                (* that may still be made *)
+    terms*: INTEGER;                (* that may still be held *)
+    stop*: INTEGER;
+    p*, seed*: INTEGER
+  END;
+
+  Block = POINTER TO RECORD at: ARRAY Page OF INTEGER END;
+  Poly* = POINTER TO Data;
+  Data* = RECORD degree*: INTEGER; block: ARRAY Near OF Block; shelf: ARRAY Shelves OF POINTER TO RECORD block: ARRAY Shelf OF Block END; next*: Poly END;      (* the degree of 0 is -1 *)
+
+PROCEDURE Spend*(VAR r: Run; steps: INTEGER);
+BEGIN IF r.steps < steps THEN r.steps := 0; IF r.stop = 0 THEN r.stop := OutOfSteps END ELSE DEC(r.steps, steps) END
+END Spend;
+
+(* ---- Memory ---- *)
+
+PROCEDURE Release(a: Poly);
+VAR i, k: INTEGER;
+BEGIN
+  FOR i := 0 TO Near - 1 DO IF a.block[i] # NIL THEN FREE(a.block[i]) END END;
+  FOR k := 0 TO Shelves - 1 DO IF a.shelf[k] # NIL THEN FOR i := 0 TO Shelf - 1 DO IF a.shelf[k].block[i] # NIL THEN FREE(a.shelf[k].block[i]) END END; FREE(a.shelf[k]) END END; FREE(a)
+END Release;
+
+(* The polynomial 0 with room for this degree, or NIL. *)
+PROCEDURE New*(VAR r: Run; degree: INTEGER): Poly;
+VAR a: Poly; i: INTEGER; b: Block;
+BEGIN
+  a := NIL; ASSERT(degree <= MaxDegree);
+  IF r.stop = 0 THEN
+    NEW(a);
+    IF a = NIL THEN r.stop := OutOfMemory
+    ELSE
+      a.degree := -1; i := 0;
+      WHILE (r.stop = 0) & (i <= degree DIV Page) DO
+        IF (i >= Near) & (a.shelf[i DIV Shelf] = NIL) THEN NEW(a.shelf[i DIV Shelf]) END; NEW(b);
+        IF b = NIL THEN r.stop := OutOfMemory ELSIF i < Near THEN a.block[i] := b ELSIF a.shelf[i DIV Shelf] = NIL THEN FREE(b); r.stop := OutOfMemory ELSE a.shelf[i DIV Shelf].block[i MOD Shelf] := b END; INC(i)
+      END;
+      IF r.stop # 0 THEN Release(a); a := NIL END
+    END
+  END
+RETURN a
+END New;
+
+(* Give back a and those that follow it. *)
+PROCEDURE Free*(VAR a: Poly);
+VAR next: Poly;
+BEGIN WHILE a # NIL DO next := a.next; Release(a); a := next END
+END Free;
+
+PROCEDURE Get*(a: Poly; i: INTEGER): INTEGER;
+VAR value: INTEGER;
+BEGIN IF i < Page * Near THEN value := a.block[i DIV Page].at[i MOD Page] ELSE value := a.shelf[i DIV (Page * Shelf)].block[i DIV Page MOD Shelf].at[i MOD Page] END
+RETURN value
+END Get;
+
+PROCEDURE Put(a: Poly; i, value: INTEGER);
+BEGIN IF i < Page * Near THEN a.block[i DIV Page].at[i MOD Page] := value ELSE a.shelf[i DIV (Page * Shelf)].block[i DIV Page MOD Shelf].at[i MOD Page] := value END
+END Put;
+
+PROCEDURE Trim(a: Poly; degree: INTEGER);
+BEGIN WHILE (degree >= 0) & (Get(a, degree) = 0) DO DEC(degree) END; a.degree := degree
+END Trim;
+
+(* For filling a new polynomial, in any order. *)
+PROCEDURE Set*(a: Poly; i, value: INTEGER);
+BEGIN
+  Put(a, i, value); IF (value # 0) & (i > a.degree) THEN a.degree := i ELSIF (value = 0) & (i = a.degree) THEN Trim(a, i) END
+END Set;
+
+PROCEDURE Copy*(VAR r: Run; a: Poly; room: INTEGER): Poly;
+VAR new: Poly; i: INTEGER;
+BEGIN
+  new := NIL;
+  IF r.stop = 0 THEN IF room < a.degree THEN room := a.degree END; new := New(r, room) END;
+  IF new # NIL THEN FOR i := 0 TO a.degree DO Put(new, i, Get(a, i)) END; new.degree := a.degree END
+RETURN new
+END Copy;
+
+(* ---- Numbers ---- *)
+
+PROCEDURE PowerOf*(base, exponent, p: INTEGER): INTEGER;
+VAR result: INTEGER;
+BEGIN
+  result := 1; base := base MOD p;
+  WHILE exponent > 0 DO IF ODD(exponent) THEN result := result * base MOD p END; base := base * base MOD p; exponent := exponent DIV 2 END
+RETURN result
+END PowerOf;
+
+PROCEDURE Inverse*(a, p: INTEGER): INTEGER;
+RETURN PowerOf(a, p - 2, p)
+END Inverse;
+
+(* The least prime above n, for n from 1 to 2^31 - 2. *)
+PROCEDURE NextPrime*(n: INTEGER): INTEGER;
+VAR d: INTEGER; prime: BOOLEAN;
+BEGIN
+  REPEAT INC(n); prime := (n = 2) OR ODD(n); d := 3; WHILE prime & (d * d <= n) DO prime := n MOD d # 0; INC(d, 2) END UNTIL prime
+RETURN n
+END NextPrime;
+
+(* ---- Arithmetic ---- *)
+
+(* a := a + factor * b. A must have room for the degree of b. *)
+PROCEDURE AddTo*(VAR r: Run; a, b: Poly; factor: INTEGER);
+VAR i, top: INTEGER;
+BEGIN
+  IF r.stop = 0 THEN
+    Spend(r, b.degree + 1); FOR i := 0 TO b.degree DO Put(a, i, (Get(a, i) + factor * Get(b, i)) MOD r.p) END;
+    top := a.degree; IF b.degree > top THEN top := b.degree END; Trim(a, top)
+  END
+END AddTo;
+
+PROCEDURE Scale*(VAR r: Run; a: Poly; factor: INTEGER);
+VAR i: INTEGER;
+BEGIN IF r.stop = 0 THEN FOR i := 0 TO a.degree DO Put(a, i, Get(a, i) * factor MOD r.p) END; Trim(a, a.degree) END
+END Scale;
+
+PROCEDURE MakeMonic*(VAR r: Run; a: Poly);
+BEGIN IF r.stop = 0 THEN IF a.degree >= 0 THEN Scale(r, a, Inverse(Get(a, a.degree), r.p)) END END
+END MakeMonic;
+
+PROCEDURE Multiply*(VAR r: Run; a, b: Poly): Poly;
+VAR new: Poly; i, j, x: INTEGER;
+BEGIN
+  new := NIL;
+  IF r.stop = 0 THEN
+    IF (a.degree < 0) OR (b.degree < 0) THEN new := New(r, 0) ELSE new := New(r, a.degree + b.degree); Spend(r, (a.degree + 1) * (b.degree + 1) DIV 8 + 1) END
+  END;
+  IF (new # NIL) & (r.stop = 0) THEN
+    FOR i := 0 TO a.degree DO x := Get(a, i); IF x # 0 THEN FOR j := 0 TO b.degree DO Put(new, i + j, (Get(new, i + j) + x * Get(b, j)) MOD r.p) END END END;
+    IF (a.degree >= 0) & (b.degree >= 0) THEN new.degree := a.degree + b.degree END
+  END
+RETURN new
+END Multiply;
+
+(* a := a MOD b. Quotient gets a DIV b unless it is NIL. B must not be 0. *)
+PROCEDURE Reduce*(VAR r: Run; a, b, quotient: Poly);
+VAR i, k, x, inverse: INTEGER;
+BEGIN
+  IF r.stop = 0 THEN
+    IF a.degree >= b.degree THEN Spend(r, (a.degree - b.degree + 1) * (b.degree + 1) DIV 8 + 1) END; inverse := Inverse(Get(b, b.degree), r.p);
+    WHILE a.degree >= b.degree DO
+      k := a.degree - b.degree; x := Get(a, a.degree) * inverse MOD r.p; IF quotient # NIL THEN Set(quotient, k, x) END;
+      FOR i := 0 TO b.degree DO Put(a, i + k, (Get(a, i + k) - x * Get(b, i)) MOD r.p) END;
+      IF a.degree = 0 THEN a.degree := -1 ELSE Trim(a, a.degree - 1) END
+    END
+  END
+END Reduce;
+
+(* The greatest common divisor with first coefficient 1, or 0. *)
+PROCEDURE GCD*(VAR r: Run; a, b: Poly): Poly;
+VAR u, v, w: Poly;
+BEGIN
+  u := Copy(r, a, 0); v := Copy(r, b, 0);
+  WHILE (r.stop = 0) & (v # NIL) & (v.degree >= 0) DO Reduce(r, u, v, NIL); w := u; u := v; v := w END;
+  Free(v); MakeMonic(r, u)
+RETURN u
+END GCD;
+
+(* S and t with s a + t b = 1, for a and b without a common divisor. Degree s <
+   degree b and degree t < degree a. *)
+PROCEDURE Bezout*(VAR r: Run; a, b: Poly; VAR s, t: Poly);
+VAR u, v, q, x, y, w, product: Poly; factor: INTEGER;
+BEGIN
+  u := Copy(r, a, 0); v := Copy(r, b, 0); x := New(r, 0); y := New(r, 0); IF r.stop = 0 THEN Set(x, 0, 1) END;       (* u = x a + ... b *)
+  WHILE (r.stop = 0) & (v.degree >= 0) DO
+    IF u.degree >= v.degree THEN q := New(r, u.degree - v.degree) ELSE q := New(r, 0) END;
+    Reduce(r, u, v, q); product := Multiply(r, q, y); w := NIL;
+    IF r.stop = 0 THEN w := Copy(r, x, product.degree); AddTo(r, w, product, r.p - 1) END;
+    Free(x); x := y; y := w; Free(q); Free(product); w := u; u := v; v := w
+  END;
+  s := NIL; t := NIL;
+  IF r.stop = 0 THEN
+    ASSERT(u.degree = 0); factor := Inverse(Get(u, 0), r.p); Scale(r, x, factor); s := x; x := NIL;
+    product := Multiply(r, s, a);                      (* t = (1 - s a) / b *)
+    IF r.stop = 0 THEN
+      Scale(r, product, r.p - 1); IF product.degree < 0 THEN Set(product, 0, 1) ELSE Set(product, 0, (Get(product, 0) + 1) MOD r.p) END;
+      IF product.degree >= b.degree THEN t := New(r, product.degree - b.degree) ELSE t := New(r, 0) END;
+      IF r.stop = 0 THEN Reduce(r, product, b, t); ASSERT((r.stop # 0) OR (product.degree < 0)) END
+    END;
+    Free(product)
+  END;
+  Free(u); Free(v); Free(x); Free(y)
+END Bezout;
+
+PROCEDURE Derivative*(VAR r: Run; a: Poly): Poly;
+VAR new: Poly; i: INTEGER;
+BEGIN
+  new := NIL;
+  IF r.stop = 0 THEN IF a.degree > 0 THEN new := New(r, a.degree - 1) ELSE new := New(r, 0) END END;
+  IF new # NIL THEN FOR i := 1 TO a.degree DO Set(new, i - 1, i MOD r.p * Get(a, i) MOD r.p) END END
+RETURN new
+END Derivative;
+
+(* base to the power of exponent, reduced by m. *)
+PROCEDURE PowerMod(VAR r: Run; base: Poly; exponent: INTEGER; m: Poly): Poly;
+VAR result, square, next: Poly;
+BEGIN
+  result := New(r, 0); square := Copy(r, base, 0); IF r.stop = 0 THEN Set(result, 0, 1); Reduce(r, result, m, NIL); Reduce(r, square, m, NIL) END;
+  WHILE (r.stop = 0) & (exponent > 0) DO
+    IF ODD(exponent) THEN next := Multiply(r, result, square); Free(result); result := next; IF r.stop = 0 THEN Reduce(r, result, m, NIL) END END;
+    exponent := exponent DIV 2;
+    IF exponent > 0 THEN next := Multiply(r, square, square); Free(square); square := next; IF r.stop = 0 THEN Reduce(r, square, m, NIL) END END
+  END;
+  Free(square)
+RETURN result
+END PowerMod;
+
+(* ---- Factors ---- *)
+
+PROCEDURE Quotient*(VAR r: Run; a, b: Poly): Poly;
+VAR rest, q: Poly;
+BEGIN
+  q := NIL; rest := Copy(r, a, 0); IF r.stop = 0 THEN IF a.degree >= b.degree THEN q := New(r, a.degree - b.degree) ELSE q := New(r, 0) END END;
+  IF r.stop = 0 THEN Reduce(r, rest, b, q) END; Free(rest)
+RETURN q
+END Quotient;
+
+(* Split a, a product of different irreducible factors that all have this
+   degree, and put them before list. Cantor and Zassenhaus, for an odd p: about
+   half of all polynomials to the power of (p^degree - 1) / 2 are 1 by each
+   factor. The power is made of the norm h h^p h^(p^2) ... first. A is used up. *)
+PROCEDURE SplitEqual(VAR r: Run; a: Poly; degree: INTEGER; VAR list: Poly);
+VAR h, norm, next, g, other: Poly; i: INTEGER; done: BOOLEAN;
+BEGIN
+  IF (r.stop = 0) & (a # NIL) & (a.degree > degree) THEN
+    done := FALSE;
+    WHILE ~done & (r.stop = 0) DO
+      h := New(r, a.degree - 1);
+      IF h # NIL THEN FOR i := 0 TO a.degree - 1 DO r.seed := (r.seed * 48271 + 11) MOD 2147483647; Set(h, i, r.seed MOD r.p) END END;
+      norm := NIL; IF r.stop = 0 THEN norm := Copy(r, h, 0) END;
+      FOR i := 2 TO degree DO
+        IF r.stop = 0 THEN next := PowerMod(r, h, r.p, a); Free(h); h := next END;
+        IF r.stop = 0 THEN next := Multiply(r, norm, h); Free(norm); norm := next; IF r.stop = 0 THEN Reduce(r, norm, a, NIL) END END
+      END;
+      Free(h); g := NIL;
+      IF r.stop = 0 THEN h := PowerMod(r, norm, (r.p - 1) DIV 2, a); IF r.stop = 0 THEN IF h.degree < 0 THEN Set(h, 0, r.p - 1) ELSE Set(h, 0, (Get(h, 0) - 1) MOD r.p) END; g := GCD(r, a, h) END END;
+      Free(h); Free(norm);
+      IF r.stop = 0 THEN
+        done := (g.degree > 0) & (g.degree < a.degree);
+        IF done THEN other := Quotient(r, a, g); SplitEqual(r, g, degree, list); g := NIL; SplitEqual(r, other, degree, list) END
+      END;
+      Free(g)
+    END;
+    Free(a)
+  ELSIF a # NIL THEN a.next := list; list := a
+  END
+END SplitEqual;
+
+(* The irreducible factors, with first coefficient 1, of a, which has none
+   twice. P must be odd. *)
+PROCEDURE Factor*(VAR r: Run; a: Poly): Poly;
+VAR rest, power, g, next, list: Poly; degree: INTEGER;
+BEGIN
+  list := NIL; rest := Copy(r, a, 0); MakeMonic(r, rest); power := New(r, 1); IF r.stop = 0 THEN Set(power, 1, 1) END; degree := 0;
+  WHILE (r.stop = 0) & (rest.degree > 0) DO
+    INC(degree);
+    IF 2 * degree > rest.degree THEN rest.next := list; list := rest; rest := New(r, 0)       (* what is left is irreducible *)
+    ELSE
+      next := PowerMod(r, power, r.p, rest); Free(power); power := next; g := NIL;            (* x^(p^degree) *)
+      IF r.stop = 0 THEN
+        next := Copy(r, power, 1); IF r.stop = 0 THEN IF next.degree < 1 THEN Set(next, 1, r.p - 1) ELSE Set(next, 1, (Get(next, 1) - 1) MOD r.p) END; g := GCD(r, rest, next) END; Free(next)
+      END;
+      IF r.stop = 0 THEN
+        IF g.degree > 0 THEN next := Quotient(r, rest, g); Free(rest); rest := next; SplitEqual(r, g, degree, list); g := NIL; IF r.stop = 0 THEN Reduce(r, power, rest, NIL) END END
+      END;
+      Free(g)
+    END
+  END;
+  Free(rest); Free(power)
+RETURN list
+END Factor;
+END Numbers.Internal.Modular.

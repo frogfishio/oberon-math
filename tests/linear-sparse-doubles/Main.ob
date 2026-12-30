@@ -1,0 +1,35 @@
+MODULE Main;
+(* Eigenvalues that are written down, one of them twice: only the count can tell
+   whether the second one was found. *)
+IMPORT M := Numbers.Matrix, S := Numbers.Sparse, Math;
+
+VAR seed: INTEGER;
+
+PROCEDURE Random(limit: INTEGER): INTEGER;
+BEGIN seed := (seed * 1103515245 + 12345) MOD 2147483648
+RETURN seed DIV 65536 MOD limit
+END Random;
+
+(* Value i must be the one that the formula gives, and not just any. *)
+PROCEDURE Match(p: S.Pairs; i: INTEGER; exact, unit, most: REAL);
+BEGIN ASSERT(ABS(M.Item(p.values, i) - exact) <= M.Item(p.errors, i) + 8.0E-15 * unit); ASSERT(M.Item(p.errors, i) <= most * unit) END Match;
+
+(* Eigenvalues that are written down, one of them twice. The search alone, without
+   the count, misses the second one in about 1 of 25 of these. *)
+PROCEDURE Doubled;
+VAR list: S.Triplets; a: S.Matrix; p: S.Pairs; turn, n, i, k, status, unsure: INTEGER; v: ARRAY 100 OF REAL;
+BEGIN
+  unsure := 0;
+  FOR turn := 1 TO 120 DO
+    n := 40 + Random(60); k := 1 + Random(4); v[0] := 1.0; FOR i := 1 TO n - 1 DO v[i] := v[i - 1]; IF i # k THEN v[i] := v[i] + Math.Exp(FLT(Random(100)) * 0.01 * FLT(turn MOD 9 - 4)) END END;
+    S.Start(n, n, list); FOR i := 0 TO n - 1 DO S.Add(list, i, i, v[i]) END; ASSERT(S.Finish(list, a) = S.Ok);
+    status := S.Lowest(a, k + 1, p); IF status = S.Ok THEN FOR i := 0 TO k DO Match(p, i, v[i], v[n - 1], 1.0E-8) END ELSE ASSERT(status = S.NotCounted); INC(unsure) END
+  END;
+  ASSERT(unsure <= 3)
+END Doubled;
+
+PROCEDURE main*(): INTEGER;
+BEGIN seed := 31415; Doubled
+RETURN 0
+END main;
+END Main.

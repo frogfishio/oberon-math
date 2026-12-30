@@ -1,0 +1,56 @@
+MODULE Numbers.Internal.Remainders;
+(* Private to this package; it may change in any version. Arithmetic modulo a whole number on 64 bits,
+   for Numbers.Integers, Residues and NearestFraction. *)
+IMPORT SYSTEM;
+
+TYPE
+  (* Montgomery's form of numbers modulo an odd n: x stands for x 2^64 MOD n. *)
+  Field* = RECORD n*, minus, one*, square*: UINT64 END;
+
+PROCEDURE Word(x: INTEGER): UINT64;
+BEGIN RETURN SYSTEM.VAL(UINT64, x) END Word;
+
+PROCEDURE Whole(x: UINT64): INTEGER;
+BEGIN RETURN SYSTEM.VAL(INTEGER, x) END Whole;
+
+(* (high 2^64 + low) DIV n and MOD n, for high < n < 2^63. *)
+PROCEDURE Shorten*(high, low, n: UINT64; VAR quotient, rest: UINT64);
+VAR i: INTEGER; q, r: UINT64;
+BEGIN
+  r := high; q := Word(0);
+  FOR i := 1 TO 64 DO  (* LIMITS.md#whole-numbers-in-64-bits *)
+    r := SYSTEM.ADD64(SYSTEM.ADD64(r, r), Word(ORD(Whole(low) < 0))); low := SYSTEM.ADD64(low, low); q := SYSTEM.ADD64(q, q);
+    IF r >= n THEN r := SYSTEM.SUB64(r, n); q := SYSTEM.ADD64(q, Word(1)) END
+  END;
+  quotient := q; rest := r
+END Shorten;
+
+PROCEDURE SetUp*(n: INTEGER; VAR f: Field);  (* LIMITS.md#whole-numbers-in-64-bits *)
+VAR i, r: INTEGER;
+BEGIN
+  f.n := Word(n); f.minus := f.n;      (* the inverse of n to 3 bits, and twice as many each time *)
+  FOR i := 1 TO 5 DO f.minus := SYSTEM.MUL64(f.minus, SYSTEM.SUB64(Word(2), SYSTEM.MUL64(f.n, f.minus))) END;
+  f.minus := SYSTEM.SUB64(Word(0), f.minus);
+  r := 1 MOD n; FOR i := 1 TO 64 DO IF r >= n - r THEN r := r - (n - r) ELSE r := r + r END END; f.one := Word(r);
+  FOR i := 1 TO 64 DO IF r >= n - r THEN r := r - (n - r) ELSE r := r + r END END; f.square := Word(r)
+END SetUp;
+
+PROCEDURE Times*(a, b: UINT64; f: Field): UINT64;
+VAR low, r: UINT64;
+BEGIN
+  low := SYSTEM.MUL64(a, b);
+  r := SYSTEM.ADD64(SYSTEM.MULHI64(a, b), SYSTEM.MULHI64(SYSTEM.MUL64(low, f.minus), f.n));
+  IF low # Word(0) THEN r := SYSTEM.ADD64(r, Word(1)) END;
+  IF r >= f.n THEN r := SYSTEM.SUB64(r, f.n) END
+RETURN r
+END Times;
+
+PROCEDURE Raise*(b: UINT64; exponent: INTEGER; f: Field): UINT64;
+VAR r: UINT64;
+BEGIN
+  r := f.one;
+  WHILE exponent > 0 DO IF ODD(exponent) THEN r := Times(r, b, f) END; b := Times(b, b, f); exponent := exponent DIV 2 END
+RETURN r
+END Raise;
+
+END Numbers.Internal.Remainders.

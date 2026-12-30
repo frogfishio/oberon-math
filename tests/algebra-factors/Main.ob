@@ -1,0 +1,251 @@
+(* Factors against products that were made of factors known to be irreducible,
+   against a search for divisors through every possible value (Kronecker), and
+   against known families. The random steps are seeded. *)
+MODULE Main;
+IMPORT Algebra := Numbers.Algebra, Single := Numbers.Internal.Single, Splitting := Numbers.Internal.Splitting, Terms := Numbers.Internal.Terms, Factors := Numbers.Factors, Rational := Numbers.Rational, Random, Text;
+
+CONST Top = 8;
+
+TYPE Whole = ARRAY Top + 1 OF INTEGER;                 (* coefficients of x^0, x^1 ... *)
+
+VAR seed: Random.State;
+
+PROCEDURE Below(bound: INTEGER): INTEGER;
+VAR value: INTEGER;
+BEGIN ASSERT(Random.Below(seed, bound, value))
+RETURN value
+END Below;
+
+PROCEDURE Read(text: STRING; VAR p: Algebra.Polynomial);
+VAR at: INTEGER;
+BEGIN ASSERT(Algebra.Parse(text, p, at) = Algebra.Ok)
+END Read;
+
+(* What holds for every answer. *)
+PROCEDURE Sound(p: Algebra.Polynomial; f: Factors.Factors);
+VAR i, j, power: INTEGER; q, base, other, g: Algebra.Polynomial;
+BEGIN
+  ASSERT(Factors.Product(f, q) = Factors.Ok); ASSERT(Algebra.Equal(p, q)); Read(Factors.Format(f), q); ASSERT(Algebra.Equal(p, q));
+  FOR i := 0 TO Factors.Count(f) - 1 DO
+    Factors.Get(f, i, base, power); ASSERT(power > 0); ASSERT(Algebra.TotalDegree(base) > 0);
+    FOR j := 0 TO i - 1 DO Factors.Get(f, j, other, power); ASSERT(Algebra.GCD(base, other, g) = Algebra.Ok); ASSERT(Algebra.TotalDegree(g) = 0) END
+  END
+END Sound;
+
+PROCEDURE Is(text, want: STRING);
+VAR p: Algebra.Polynomial; f: Factors.Factors;
+BEGIN Read(text, p); ASSERT(Factors.Factor(p, f) = Factors.Ok); Sound(p, f); ASSERT(Factors.Format(f) = want)
+END Is;
+
+(* ---- One variable, by trying ---- *)
+
+PROCEDURE Value(p: Whole; x: INTEGER): INTEGER;
+VAR i, value: INTEGER;
+BEGIN value := 0; FOR i := Top TO 0 BY -1 DO value := value * x + p[i] END
+RETURN value
+END Value;
+
+(* Q divides p, where q has degree 1 or 2: division with fractions avoided by
+   multiples of the first coefficient. *)
+PROCEDURE Divides(q, p: Whole; degree: INTEGER): BOOLEAN;
+VAR a: Whole; i, j, first, zero: INTEGER;
+BEGIN
+  a := p;
+  FOR i := Top TO degree BY -1 DO
+    first := a[i]; IF first # 0 THEN FOR j := 0 TO Top DO a[j] := a[j] * q[degree] END; FOR j := 0 TO degree DO a[i - degree + j] := a[i - degree + j] - first * q[j] END END
+  END;
+  zero := 0; FOR i := 0 TO Top DO IF a[i] # 0 THEN INC(zero) END END
+RETURN zero = 0
+END Divides;
+
+(* There is no divisor of degree 1, or 2 for degrees from 4: one would have values at 0, 1 and -1
+   that divide those of p. *)
+PROCEDURE NoSmallDivisor(p: Whole; degree: INTEGER): BOOLEAN;
+VAR u, v, w, a, b, c: INTEGER; q: Whole; found: BOOLEAN;
+BEGIN
+  a := Value(p, 0); b := Value(p, 1); c := Value(p, -1); found := (a = 0) OR (b = 0) OR (c = 0);
+  FOR u := 1 TO ABS(a) DO
+    IF ~found & (a MOD u = 0) THEN
+      FOR v := -ABS(b) TO ABS(b) DO
+        IF (v # 0) & ~found THEN IF b MOD v = 0 THEN
+          q[0] := u; q[1] := v - u; q[2] := 0; IF (q[1] # 0) & Divides(q, p, 1) THEN found := TRUE END;
+          FOR w := -ABS(c) TO ABS(c) DO
+            IF (w # 0) & ~found & (degree > 3) THEN IF (c MOD w = 0) & ~ODD(v + w) THEN q[1] := (v - w) DIV 2; q[2] := (v + w) DIV 2 - u; IF (q[2] # 0) & Divides(q, p, 2) THEN found := TRUE END END END
+          END
+        END END
+      END
+    END
+  END
+RETURN ~found
+END NoSmallDivisor;
+
+PROCEDURE ToWhole(p: Algebra.Polynomial; VAR w: Whole);
+VAR i: INTEGER; c: Algebra.Polynomial; at: INTEGER;
+BEGIN FOR i := 0 TO Top DO ASSERT(Algebra.Coefficient(p, "x", i, c) = Algebra.Ok); ASSERT(Text.ParseInt(Algebra.Format(c), w[i], at) = 0) END
+END ToWhole;
+
+PROCEDURE Small;
+VAR i, j, k, degree, power, checked, total: INTEGER; text: STRING; p, base: Algebra.Polynomial; f: Factors.Factors; w: Whole;
+BEGIN
+  checked := 0;
+  FOR i := 1 TO 250 DO
+    text := Text.FromInt(1 + Below(3)); total := 0;
+    WHILE total < 3 + Below(3) DO
+      degree := 1 + Below(3); text := text + " (0"; FOR k := 0 TO degree - 1 DO text := text + " + " + Text.FromInt(Below(9) - 4) + "x^" + Text.FromInt(k) END; text := text + " + " + Text.FromInt(1 + Below(3)) + " x^" + Text.FromInt(degree) + ")"; INC(total, degree)
+    END;
+    Read(text, p); ASSERT(Factors.Factor(p, f) = Factors.Ok); Sound(p, f);  (* of small ones *)
+    FOR j := 0 TO Factors.Count(f) - 1 DO
+      Factors.Get(f, j, base, power); degree := Algebra.Degree(base, "x");
+      IF (degree > 1) & (degree <= 5) THEN ToWhole(base, w); ASSERT(NoSmallDivisor(w, degree)); INC(checked) END                (* up to degree 5 that is all *)
+    END
+  END;
+  ASSERT(checked > 60)
+END Small;
+
+(* ---- Several variables, from factors that are known ---- *)
+
+(* v + a polynomial in the others, or prime times v + something that the prime
+   does not divide: of degree 1 in v and without a common divisor, so irreducible. *)
+PROCEDURE Irreducible(VAR p: Algebra.Polynomial);
+VAR names, text, own: STRING; v, i, k: INTEGER; one: STRING;
+BEGIN
+  names := "xyz"; v := Below(3); ASSERT(Text.Substr(names, v, 1, own)); k := Below(3); text := own + " + 1"; IF k = 1 THEN text := "7 " + own + " + 1" ELSIF k = 2 THEN ASSERT(Text.Substr(names, (v + 1) MOD 3, 1, one)); text := one + " " + own + " + 1" END;
+  FOR k := 1 TO 1 + Below(2) DO
+    text := text + " + " + Text.FromInt((Below(7) - 3) * 7);
+    FOR i := 0 TO 2 DO IF i # v THEN ASSERT(Text.Substr(names, i, 1, one)); text := text + " " + one + "^" + Text.FromInt(Below(3)) END END
+  END;
+  text := text + " + 7 x y z (0)"; Read(text, p)
+END Irreducible;
+
+PROCEDURE Known;
+VAR i, j, k, power, count, times: INTEGER; p, q, base, g: Algebra.Polynomial; made: Algebra.List; f: Factors.Factors; good: BOOLEAN; sum: INTEGER;
+BEGIN
+  FOR i := 1 TO 60 DO
+    Read("1", p); Algebra.Clear(made); count := 2 + Below(2);
+    FOR j := 1 TO count DO
+      Irreducible(q); times := 1 + Below(2) * Below(2);
+      IF Algebra.TotalDegree(q) > 0 THEN Algebra.AddTo(made, q); ASSERT(Algebra.Power(q, times, q) = Algebra.Ok); ASSERT(Algebra.Multiply(p, q, p) = Algebra.Ok) END
+    END;
+    ASSERT(Factors.Factor(p, f) = Factors.Ok); Sound(p, f);  (* in several variables *)
+    FOR j := 0 TO Algebra.Count(made) - 1 DO                                                                         (* each is there, whole *)
+      Algebra.Get(made, j, q); good := FALSE;
+      FOR k := 0 TO Factors.Count(f) - 1 DO Factors.Get(f, k, base, power); ASSERT(Algebra.GCD(q, base, g) = Algebra.Ok); IF Algebra.Equal(g, base) THEN ASSERT(Algebra.TotalDegree(q) = Algebra.TotalDegree(base)); good := TRUE END END;
+      ASSERT(good)
+    END;
+    sum := Factors.Count(f); ASSERT(sum <= Algebra.Count(made))
+  END
+END Known;
+
+(* ---- Known families ---- *)
+
+(* x^n - 1 has one factor for each divisor d of n, of degree phi(d). *)
+PROCEDURE Roots;
+VAR n, d, i, k, count, phi, power, u, v, w: INTEGER; p, base: Algebra.Polynomial; f: Factors.Factors; left: ARRAY 200 OF INTEGER;
+BEGIN
+  FOR n := 1 TO 72 DO
+    Read("x^" + Text.FromInt(n) + " - 1", p); ASSERT(Factors.Factor(p, f) = Factors.Ok); Sound(p, f); count := 0; FOR i := 0 TO 199 DO left[i] := 0 END;
+    FOR d := 1 TO n DO
+      IF n MOD d = 0 THEN INC(count); phi := 0; FOR k := 1 TO d DO u := k; v := d; WHILE v # 0 DO w := u MOD v; u := v; v := w END; IF u = 1 THEN INC(phi) END END; INC(left[phi]) END
+    END;
+    ASSERT(Factors.Count(f) = count); FOR i := 0 TO count - 1 DO Factors.Get(f, i, base, power); ASSERT(power = 1); DEC(left[Algebra.Degree(base, "x")]) END; FOR i := 0 TO 199 DO ASSERT(left[i] = 0) END
+  END
+END Roots;
+
+PROCEDURE Families;
+BEGIN
+  Is("x^4 + 4", "(x^2 - 2 x + 2) (x^2 + 2 x + 2)"); Is("x^4 + 1", "(x^4 + 1)"); Is("0", "0"); Is("-7/3", "-7/3"); Is("-x", "-x"); Is("x^3/2", "1/2 x^3");
+  Is("x^8 - 40 x^6 + 352 x^4 - 960 x^2 + 576", "(x^8 - 40 x^6 + 352 x^4 - 960 x^2 + 576)");                    (* Swinnerton-Dyer: the sums of the roots of 2, 3 and 5, split by every prime *)
+  Is("x^16 - 136 x^14 + 6476 x^12 - 141912 x^10 + 1513334 x^8 - 7453176 x^6 + 13950764 x^4 - 5596840 x^2 + 46225",
+     "(x^16 - 136 x^14 + 6476 x^12 - 141912 x^10 + 1513334 x^8 - 7453176 x^6 + 13950764 x^4 - 5596840 x^2 + 46225)");       (* and of 7 *)
+  Is("x^3 + y^3 + z^3 - 3 x y z", "(x + y + z) (x^2 - x y - x z + y^2 - y z + z^2)"); Is("x^4 + 4 y^4", "(x^2 - 2 x y + 2 y^2) (x^2 + 2 x y + 2 y^2)");
+  Is("a^2 + b^2", "(a^2 + b^2)"); Is("(a^2 + b^2)(c^2 + d^2) - (a c + b d)^2", "(a d - b c)^2"); Is("x^4 y - y", "y (x - 1) (x + 1) (x^2 + 1)");
+  Is("(b - a)(c - a)(c - b)(d - a)(d - b)(d - c)", "(c - d) (b - d) (b - c) (a - d) (a - c) (a - b)")                           (* Vandermonde *)
+END Families;
+
+(* ---- Long ones, in one variable ---- *)
+
+(* first x^degree + ... + 7 x + 7 u, where 7 divides all between but not first or u:
+   irreducible (Eisenstein), and no number divides it. *)
+PROCEDURE Eisenstein(degree, first, size: INTEGER; VAR p: Algebra.Polynomial);
+VAR text: STRING; i: INTEGER;
+BEGIN
+  text := Text.FromInt(first * 7 + 1 + Below(6)) + " x^" + Text.FromInt(degree); FOR i := degree - 1 TO 2 BY -1 DO text := text + " + " + Text.FromInt((Below(2 * size + 1) - size) * 7) + " x^" + Text.FromInt(i) END;
+  Read(text + " + 7 x + " + Text.FromInt((Below(size) * 7 + 1 + Below(6)) * 7), p)
+END Eisenstein;
+
+(* The limit stands for time: 5,000,000 steps are about a quarter of a second, and no product here needs 4,000,000. *)
+PROCEDURE Long;
+VAR i, j, k, power, total, degree, first, size, found: INTEGER; p, q, base: Algebra.Polynomial; made: Algebra.List; f: Factors.Factors; limits: Algebra.Limits;
+BEGIN
+  Algebra.Defaults(limits); limits.steps := 5000000;
+  FOR i := 0 TO 23 DO
+    Algebra.Clear(made); Read("1", p); total := 0; first := 1; size := 5000; IF i MOD 4 = 1 THEN size := 1000000000000 ELSIF i MOD 4 = 2 THEN first := 1000 END;
+    WHILE total < 96 DO
+      degree := 2 + Below(3 + 8 * (i MOD 6)); Eisenstein(degree, first, size, q); INC(total, degree); Algebra.AddTo(made, q); ASSERT(Algebra.Multiply(p, q, p) = Algebra.Ok); IF i MOD 4 = 3 THEN ASSERT(Algebra.Multiply(p, q, p) = Algebra.Ok); INC(total, degree) END
+    END;
+    ASSERT(Factors.FactorWithin(p, limits, f) = Factors.Ok); ASSERT(Factors.Product(f, q) = Factors.Ok); ASSERT(Algebra.Equal(p, q)); ASSERT(Factors.Count(f) = Algebra.Count(made));
+    FOR j := 0 TO Algebra.Count(made) - 1 DO           (* all of them, and nothing else *)
+      Algebra.Get(made, j, q); found := 0; FOR k := 0 TO Factors.Count(f) - 1 DO Factors.Get(f, k, base, power); IF Algebra.Equal(base, q) THEN INC(found); ASSERT(power = 1 + ORD(i MOD 4 = 3)) END END; ASSERT(found = 1)
+    END
+  END;
+  Read("1", p); FOR i := 1 TO 60 DO Read("x - " + Text.FromInt(i * i), q); ASSERT(Algebra.Multiply(p, q, p) = Algebra.Ok) END;
+  ASSERT(Factors.FactorWithin(p, limits, f) = Factors.Ok); Sound(p, f); ASSERT(Factors.Count(f) = 60);
+  Read("x^72 - 1", p); ASSERT(Factors.FactorWithin(p, limits, f) = Factors.Ok); ASSERT(Factors.Count(f) = 12)
+END Long;
+
+PROCEDURE Squares;
+VAR p, base, d, g: Algebra.Polynomial; f: Factors.Factors; i, j, power, last: INTEGER; limits: Algebra.Limits; before: STRING;
+BEGIN
+  FOR i := 1 TO 60 DO
+    Read("5/3", p); FOR j := 1 TO 3 DO Irreducible(d); IF ~Algebra.IsZero(d) THEN ASSERT(Algebra.Power(d, j, d) = Algebra.Ok); ASSERT(Algebra.Multiply(p, d, p) = Algebra.Ok) END END;
+    ASSERT(Factors.SquareFree(p, f) = Factors.Ok); Sound(p, f); last := 0;
+    FOR j := 0 TO Factors.Count(f) - 1 DO
+      Factors.Get(f, j, base, power); ASSERT(power > last); last := power;
+      Read("0", g); FOR power := 0 TO Algebra.Variables(base) - 1 DO ASSERT(Algebra.Derivative(base, Algebra.VariableName(base, power), d) = Algebra.Ok); ASSERT(Algebra.GCD(g, d, g) = Algebra.Ok) END;
+      ASSERT(Algebra.GCD(g, base, g) = Algebra.Ok); ASSERT(Algebra.TotalDegree(g) = 0)                                      (* a square would divide all of them *)
+    END
+  END;
+  Read("(x^2 - 2)(x^2 - 3)(x^2 - 5 y)(x + y)^2", p); ASSERT(Factors.Factor(p, f) = Factors.Ok); before := Factors.Format(f); Algebra.Defaults(limits); limits.steps := 5000; Read("x^60 - y^60", p);
+  ASSERT(Factors.FactorWithin(p, limits, f) = Factors.Unfinished); limits.steps := 10; ASSERT(Factors.SquareFreeWithin(p, limits, f) = Factors.Unfinished); ASSERT(Factors.Format(f) = before)
+END Squares;
+
+(* The two ways to factor in one variable share only the arithmetic: Single, which clients get, and the slow one
+   for very large polynomials, here with small ones. *)
+PROCEDURE BothWays;
+VAR r: Terms.Run; f, g, t: Terms.Term; fast, slow: Splitting.Parts; i, j, k, same, made: INTEGER; equal: BOOLEAN;
+BEGIN
+  Terms.Start(1, Terms.Lexicographic, r); made := 0;
+  FOR i := 1 TO 200 DO
+    f := Terms.FromInteger(r, 1);
+    FOR j := 0 TO 1 + Below(4) DO
+      g := NIL; made := 1 + Below(4); FOR k := 0 TO made DO t := Terms.FromInteger(r, Below(41) - 20 + 50 * ORD(k = made)); IF t # NIL THEN t.power[0] := k END; Terms.Join(r, g, t) END; Terms.MultiplyBy(r, f, g); Terms.Free(r, g)
+    END;
+    Terms.MakePrimitive(r, f);
+    IF Single.HasNoSquare(r, f) THEN
+      INC(same); g := Terms.Copy(r, f); ASSERT(Single.Factor(r, g, 200, fast)); Splitting.BySteps(r, f, slow); ASSERT(r.stop = 0); ASSERT(fast.count = slow.count);          (* 200 bits are more than any divisor has *)
+      FOR j := 0 TO fast.count - 1 DO
+        equal := FALSE; FOR k := 0 TO slow.count - 1 DO t := Terms.Copy(r, Single.Get(slow, k)); Terms.AddTimes(r, t, Single.Get(fast, j), -1); equal := equal OR (t = NIL); Terms.Free(r, t) END; ASSERT(equal)
+      END;
+      Splitting.Clear(r, fast); Splitting.Clear(r, slow)
+    ELSE Terms.Free(r, f)
+    END
+  END;
+  ASSERT(same > 150)
+END BothWays;
+
+(* A limit can fall between two copies in the lifting of several variables. There 434 limits,
+   one after another, once read a list that was not there. Where they are moves with the prices of steps,
+   so all limits are tried. *)
+PROCEDURE EveryLimit;
+VAR p: Algebra.Polynomial; f: Factors.Factors; limits: Algebra.Limits; status: INTEGER;
+BEGIN
+  Read("(x^2 - 2 y)(x + y + 1)", p); Algebra.Defaults(limits); limits.steps := 0;
+  REPEAT INC(limits.steps); status := Factors.FactorWithin(p, limits, f); ASSERT((status = Factors.Ok) OR (status = Factors.Unfinished)) UNTIL status = Factors.Ok;
+  ASSERT(limits.steps > 1000); Sound(p, f); ASSERT(Factors.Count(f) = 2)
+END EveryLimit;
+
+PROCEDURE main(): INTEGER;
+BEGIN Random.Seed(seed, 7); Small; Known; Roots; Families; Long; Squares; BothWays; EveryLimit
+RETURN 0
+END main;
+END Main.

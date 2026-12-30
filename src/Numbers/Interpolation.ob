@@ -1,0 +1,375 @@
+(** Curves through given points: straight pieces, a smooth spline, or a curve that
+   rises and falls only where the points do.
+
+   A Curve is a plain value. It holds the points and, from each of them to the
+   next, a polynomial in the distance from the left one. The coefficients are
+   computed with about 32 digits.
+
+   A curve says what it is at the points. Between them it is a guess. Doubt
+   compares it with the curve through every other point.
+
+   Where `oberon doc` shows MaxPoints = Grid.MaxCells DIV 8, Grid is a private module
+   of this package. Use the name on the left. *)
+MODULE Numbers.Interpolation;
+IMPORT Math, N := Numbers, M := Numbers.Matrix, Grid := Numbers.Internal.Grid, W := Numbers.Internal.Wide, Search := Numbers.Internal.Search, Store := Numbers.Internal.Store, Mistake := Numbers.Internal.Mistake;
+
+CONST
+  (** The result is there, with the accuracy that the call promises. *)
+  Ok* = M.Ok;
+  (** The xs do not increase. *)
+  InvalidRange* = M.InvalidRange;
+  (** More than MaxPoints points. *)
+  TooLarge* = M.TooLarge;
+  (** Less than two points. *)
+  TooFew* = M.TooFew;
+  (** A point is not finite, or the curve would need a number that no REAL holds. *)
+  NotFinite* = M.NotFinite;
+  (** The system refuses the memory that the work would take. Nothing was changed. On macOS this cannot always be told before. *)
+  NoMemory* = M.NoMemory;
+  (** The most points a curve can have: 4294967296. *)
+  MaxPoints* = Grid.MaxCells DIV 8;  (* LIMITS.md#parts-of-the-largest-table *)
+  (* STOPGAP: Build takes 8 lines at once, and a grid holds no more. It goes when that goes. *)
+
+  Infinity = N.Infinity;
+  Straight = 0; Smooth = 1; Tame = 2;
+
+TYPE
+  Part = RECORD x, c: M.Matrix END;             (* the points, and a line of 4 coefficients for each *)
+  (** A curve through points, made by `Linear`, `Spline` or `Monotone`. A plain value that holds its points. A new variable has none, and `At` answers a
+      NaN for it. *)
+  Curve* = RECORD kind: INTEGER; fine, coarse: Part END;
+  (* What it takes to compute a piece of a curve. next: the value at the point on its right *)
+  Place = RECORD i: INTEGER; left, next: REAL; c: ARRAY 4 OF REAL; last: BOOLEAN END;  (* LIMITS.md#counts-of-the-method *)
+
+PROCEDURE Get(g: Grid.Grid; line, j: INTEGER; VAR r: W.Real);
+BEGIN W.Set(Grid.Get(g, 2 * line, j), Grid.Get(g, 2 * line + 1, j), r) END Get;
+
+PROCEDURE Put(VAR g: Grid.Grid; line, j: INTEGER; r: W.Real);
+BEGIN Grid.Put(g, 2 * line, j, r.hi); Grid.Put(g, 2 * line + 1, j, r.lo) END Put;
+
+(* The pieces for n >= 2 increasing points in lines 0 and 1 of p. *)
+PROCEDURE Build(p: Grid.Grid; n, kind: INTEGER; VAR part: Part): INTEGER;  (* LIMITS.md#counts-of-the-method *)
+CONST H = 0; D = 1; S = 2; U = 3;               (* lengths, steepness, slopes, and what elimination leaves *)
+VAR g, out, x: Grid.Grid; i, j, status: INTEGER; h, d, s, t, u, v, w: W.Real; last: BOOLEAN;
+
+  (* The weight of the piece before point i among its two: the length of the
+     other one through the length of both *)
+  PROCEDURE Weight(i: INTEGER; VAR w: W.Real);
+  VAR a, b: W.Real;
+  BEGIN Get(g, H, i - 1, a); Get(g, H, i, b); W.Add(a, b, a); W.Divide(b, a, w) END Weight;
+
+  (* The slope at an end so that the first two pieces are one polynomial. r is
+     the part of the near piece in both, a and b are their steepness. *)
+  PROCEDURE EndSlope(near, far: INTEGER; VAR r, rhs: W.Real);
+  VAR a, b, t: W.Real;
+  BEGIN
+    Get(g, H, near, r); Get(g, H, far, a); W.Add(r, a, a); W.Divide(r, a, r);
+    Get(g, D, near, a); Get(g, D, far, b); W.Multiply(b, r, b); W.Multiply(b, r, b);
+    W.AddReal(r, 2.0, t); W.Multiply(a, t, a); W.Set(1.0, 0.0, t); W.Subtract(t, r, t); W.Multiply(a, t, a); W.Add(a, b, rhs); r := t
+  END EndSlope;
+
+  PROCEDURE SmoothSlopes;
+  VAR i: INTEGER; w, u, v, s, t, d, pivot: W.Real;
+  BEGIN
+    IF n = 2 THEN Get(g, D, 0, d); Put(g, S, 0, d); Put(g, S, 1, d)
+    ELSIF n = 3 THEN                            (* one parabola: the slope in the middle is the mean by weights *)
+      Weight(1, w); Get(g, D, 0, d); Get(g, D, 1, v); W.Multiply(d, w, s); W.Set(1.0, 0.0, t); W.Subtract(t, w, t); W.Multiply(v, t, t); W.Add(s, t, s);
+      Put(g, S, 1, s); W.Add(d, d, d); W.Subtract(d, s, d); Put(g, S, 0, d); W.Add(v, v, v); W.Subtract(v, s, v); Put(g, S, 2, v)
+    ELSE
+      (* t s0 + s1 = v, then w s[i-1] + 2 s[i] + (1 - w) s[i+1] = 3 (w d[i-1] + (1 - w) d[i]) *)
+      EndSlope(0, 1, t, v); W.Set(1.0, 0.0, u); W.Divide(u, t, u); W.Divide(v, t, v); Put(g, U, 0, u); Put(g, S, 0, v);
+      FOR i := 1 TO n - 2 DO
+        Weight(i, w); W.Set(1.0, 0.0, t); W.Subtract(t, w, t);
+        Get(g, D, i - 1, v); W.Multiply(v, w, v); Get(g, D, i, d); W.Multiply(d, t, d); W.Add(v, d, v); W.MultiplyReal(v, 3.0, v);
+        Get(g, U, i - 1, u); W.Multiply(u, w, u); W.Negate(u, u); W.AddReal(u, 2.0, pivot);
+        Get(g, S, i - 1, s); W.Multiply(s, w, s); W.Subtract(v, s, v); W.Divide(v, pivot, v); W.Divide(t, pivot, u); Put(g, U, i, u); Put(g, S, i, v)
+      END;
+      EndSlope(n - 2, n - 3, t, v);             (* s[n-2] + t s[n-1] = v *)
+      Get(g, U, n - 2, u); Get(g, S, n - 2, s); W.Subtract(v, s, v); W.Subtract(t, u, t); W.Divide(v, t, s); Put(g, S, n - 1, s);
+      FOR i := n - 2 TO 0 BY -1 DO Get(g, U, i, u); W.Multiply(u, s, u); Get(g, S, i, v); W.Subtract(v, u, s); Put(g, S, i, s) END
+    END
+  END SmoothSlopes;
+
+  (* At an end, the slope of the parabola through three points, held between 0
+     and three times the steepness of the piece *)
+  PROCEDURE TameEnd(near, far, at: INTEGER);
+  VAR a, b, s, r, t: W.Real;
+  BEGIN
+    Get(g, H, near, r); Get(g, H, far, t); W.Add(r, t, t); W.Divide(r, t, r); Get(g, D, near, a); Get(g, D, far, b);
+    W.Subtract(a, b, t); W.Multiply(t, r, t); W.Add(a, t, s);
+    IF ~((a.hi > 0.0) & (s.hi > 0.0) OR (a.hi < 0.0) & (s.hi < 0.0)) THEN W.Set(0.0, 0.0, s)
+    ELSIF ABS(s.hi) > 3.0 * ABS(a.hi) THEN W.MultiplyReal(a, 3.0, s)
+    END;
+    Put(g, S, at, s)
+  END TameEnd;
+
+  (* Inside, 0 where the points turn, else a mean of the two steepnesses that
+     lies near the smaller one. Then no slope is more than three times the
+     steepness beside it, and each piece rises or falls all the way. *)
+  PROCEDURE TameSlopes;
+  VAR i: INTEGER; w, a, b, t, s: W.Real;
+  BEGIN
+    IF n = 2 THEN Get(g, D, 0, a); Put(g, S, 0, a); Put(g, S, 1, a)
+    ELSE
+      TameEnd(0, 1, 0); TameEnd(n - 2, n - 3, n - 1);
+      FOR i := 1 TO n - 2 DO
+        Get(g, D, i - 1, a); Get(g, D, i, b); W.Set(0.0, 0.0, s);
+        IF (a.hi > 0.0) & (b.hi > 0.0) OR (a.hi < 0.0) & (b.hi < 0.0) THEN
+          Weight(i, w); W.AddReal(w, 1.0, w); W.DivideReal(w, 3.0, w); W.Set(1.0, 0.0, t); W.Subtract(t, w, t);
+          (* a b / (w b + (1 - w) a), without a product that is too large or small *)
+          IF ABS(a.hi) <= ABS(b.hi) THEN W.Divide(a, b, s); W.Multiply(s, t, s); W.Add(s, w, s); W.Divide(a, s, s)
+          ELSE W.Divide(b, a, s); W.Multiply(s, w, s); W.Add(s, t, s); W.Divide(b, s, s)
+          END
+        END;
+        Put(g, S, i, s)
+      END
+    END
+  END TameSlopes;
+
+BEGIN
+  status := Ok; Grid.Open(g, 8, n); Grid.Open(out, n, 4); Grid.Open(x, n, 1);
+  FOR i := 0 TO n - 2 DO
+    W.Sum(Grid.Get(p, 0, i + 1), -Grid.Get(p, 0, i), h); W.Sum(Grid.Get(p, 1, i + 1), -Grid.Get(p, 1, i), d);
+    IF Math.IsFinite(h.hi) & Math.IsFinite(d.hi) THEN W.Divide(d, h, d) ELSE status := NotFinite END;
+    IF ~Math.IsFinite(d.hi) THEN status := NotFinite; W.Set(0.0, 0.0, d) END; Put(g, H, i, h); Put(g, D, i, d)
+  END;
+  IF status = Ok THEN
+    IF kind = Smooth THEN SmoothSlopes ELSIF kind = Tame THEN TameSlopes END;
+    FOR i := 0 TO n - 1 DO
+      Grid.Put(x, i, 0, Grid.Get(p, 0, i)); Grid.Put(out, i, 0, Grid.Get(p, 1, i)); last := i = n - 1; j := i; IF last THEN DEC(j) END; Get(g, D, j, d);
+      IF kind = Straight THEN Grid.Put(out, i, 1, d.hi)
+      ELSE
+        Get(g, S, i, s); Grid.Put(out, i, 1, s.hi);
+        IF ~last THEN
+          Get(g, H, i, h); Get(g, S, i + 1, t); W.Add(s, t, u); W.Add(d, d, v); W.Subtract(u, v, u); W.Divide(u, h, u);      (* (s + t - 2 d) / h *)
+          W.Subtract(d, s, w); W.Divide(w, h, w); W.Subtract(w, u, w); W.Divide(u, h, u); Grid.Put(out, i, 2, w.hi); Grid.Put(out, i, 3, u.hi)
+        END
+      END;
+      FOR j := 0 TO 3 DO IF ~Math.IsFinite(Grid.Get(out, i, j)) THEN status := NotFinite END END
+    END
+  END;
+  IF status = Ok THEN Store.Save(x, FALSE, part.x); Store.Save(out, FALSE, part.c) END;
+  Grid.Close(g); Grid.Close(out); Grid.Close(x)
+RETURN status
+END Build;
+
+PROCEDURE Make(call: STRING; xs, ys: M.Matrix; kind: INTEGER; VAR curve: Curve): INTEGER;
+VAR p, q: Grid.Grid; k: Curve; n, i, m, status: INTEGER; x, y: REAL;
+BEGIN
+  n := M.Rows(xs); IF (M.Columns(xs) # 1) & (n > 0) OR (M.Columns(ys) # 1) & (M.Rows(ys) > 0) OR (M.Rows(ys) # n) THEN Mistake.Mismatch(call, xs, ys) END;
+  status := Ok; k.kind := kind;
+  IF n < 2 THEN status := TooFew ELSIF n > MaxPoints THEN status := TooLarge ELSIF ~Grid.Room(32 * n) THEN status := NoMemory  (* LIMITS.md#fewest-values *)
+  ELSE
+    Store.Load(xs, TRUE, p); Store.Load(ys, TRUE, q); Grid.Close(q); Grid.Open(q, 2, n);
+    FOR i := 0 TO n - 1 DO
+      x := Grid.Get(p, 0, i); y := M.Item(ys, i); Grid.Put(q, 0, i, x); Grid.Put(q, 1, i, y);
+      IF ~Math.IsFinite(x) OR ~Math.IsFinite(y) THEN status := NotFinite END
+    END;
+    FOR i := 1 TO n - 1 DO IF (status = Ok) & (Grid.Get(q, 0, i) <= Grid.Get(q, 0, i - 1)) THEN status := InvalidRange END END;
+    IF status = Ok THEN status := Build(q, n, kind, k.fine) END;
+    IF (status = Ok) & (n > 2) THEN  (* LIMITS.md#fewest-values *)
+      (* every other point, and the last *)
+      m := 0; FOR i := 0 TO n - 1 DO IF ~ODD(i) OR (i = n - 1) THEN Grid.Put(q, 0, m, Grid.Get(q, 0, i)); Grid.Put(q, 1, m, Grid.Get(q, 1, i)); INC(m) END END;
+      status := Build(q, m, kind, k.coarse)
+    END;
+    Grid.Close(p); Grid.Close(q)
+  END;
+  IF status = Ok THEN curve := k END
+RETURN status
+END Make;
+
+(** Straight lines from point to point. Ok says that the curve goes through the points, not that it is right between them: `Doubt` estimates that. The points are two vectors of one length, and xs increases.
+
+    TooFew with less than 2 points, TooLarge with more than MaxPoints, InvalidRange if xs does not increase, NotFinite if a number is not
+    finite or a coefficient would not be. Then curve stays as it was. Vectors of different lengths stop the program. *)
+PROCEDURE Linear*(xs, ys: M.Matrix; VAR curve: Curve): INTEGER;
+RETURN Make("Interpolation.Linear", xs, ys, Straight, curve)
+END Linear;
+
+(** Cubic pieces with two continuous derivatives, for points from a smooth function. What it did between the points nobody knows, and `Doubt` estimates it. Near a step it swings past the points: then take
+    `Monotone`. The first two pieces are one polynomial, and so are the last two, so a cubic is given back as it was. The points and the
+    statuses are as in `Linear`. *)
+PROCEDURE Spline*(xs, ys: M.Matrix; VAR curve: Curve): INTEGER;
+RETURN Make("Interpolation.Spline", xs, ys, Smooth, curve)
+END Spline;
+
+(** Cubic pieces with one continuous derivative that never leave the range of the two points beside them. For points with steps, or that may
+    not turn negative. The points and the statuses are as in `Linear`. *)
+PROCEDURE Monotone*(xs, ys: M.Matrix; VAR curve: Curve): INTEGER;
+RETURN Make("Interpolation.Monotone", xs, ys, Tame, curve)
+END Monotone;
+
+PROCEDURE Inside(p: Part; x: REAL): BOOLEAN;
+VAR n: INTEGER; yes: BOOLEAN;
+BEGIN n := M.Rows(p.x); yes := FALSE; IF n > 0 THEN yes := (x >= M.Item(p.x, 0)) & (x <= M.Item(p.x, n - 1)) END
+RETURN yes
+END Inside;
+
+(* The coefficients of piece i, and the point it begins at *)
+PROCEDURE Fetch(p: Part; i: INTEGER; VAR q: Place);
+VAR j: INTEGER;
+BEGIN
+  q.i := i; q.left := M.Item(p.x, i); FOR j := 0 TO 3 DO q.c[j] := M.Get(p.c, i, j) END;  (* LIMITS.md#counts-of-the-method *)
+  q.last := i = M.Rows(p.x) - 1; q.next := q.c[0]; IF ~q.last THEN q.next := M.Get(p.c, i + 1, 0) END
+END Fetch;
+
+(* The piece that x lies in: the one of the last point that is <= x. FALSE outside the range. *)
+PROCEDURE Locate(p: Part; x: REAL; VAR q: Place): BOOLEAN;
+VAR s: Search.Search; n: INTEGER; first, last: REAL; yes: BOOLEAN;
+BEGIN
+  n := M.Rows(p.x); yes := FALSE;
+  IF n > 0 THEN
+    first := M.Item(p.x, 0); last := M.Item(p.x, n - 1); yes := (x >= first) & (x <= last);
+    IF yes THEN
+      Search.Start(s, n, x, first, last); WHILE Search.Asks(s) DO Search.Tell(s, M.Item(p.x, s.ask)) END;
+      Fetch(p, s.low, q)
+    END
+  END
+RETURN yes
+END Locate;
+
+(* The polynomial of a piece at x, or its derivative. *)
+PROCEDURE Piece(q: Place; x: REAL; slope: BOOLEAN; VAR sum: W.Real);
+VAR t: W.Real; j: INTEGER;
+BEGIN
+  W.Sum(x, -q.left, t); W.Set(0.0, 0.0, sum);
+  FOR j := 3 TO 0 BY -1 DO
+    IF ~slope THEN W.Multiply(sum, t, sum); W.AddReal(sum, q.c[j], sum)
+    ELSIF j > 0 THEN W.Multiply(sum, t, sum); W.AddReal(sum, FLT(j) * q.c[j], sum)
+    END
+  END
+END Piece;
+
+(* The integral of a piece from its left end to x *)
+PROCEDURE Area(q: Place; x: REAL; VAR sum: W.Real);
+VAR t, c: W.Real; j: INTEGER;
+BEGIN
+  W.Sum(x, -q.left, t); W.Set(0.0, 0.0, sum);
+  FOR j := 3 TO 0 BY -1 DO W.Ratio(q.c[j], FLT(j + 1), c); W.Add(sum, c, sum); W.Multiply(sum, t, sum) END
+END Area;
+
+(* The curve at x, which lies in this piece *)
+PROCEDURE Compute(q: Place; kind: INTEGER; x: REAL): REAL;
+VAR s: W.Real; y, a, b: REAL;
+BEGIN
+  Piece(q, x, FALSE, s); y := s.hi;
+  IF (kind # Smooth) & ~q.last THEN                     (* the last digit may not leave the range either *)
+    a := q.c[0]; b := q.next; IF a > b THEN y := -y; a := -a; b := -b END;
+    IF y < a THEN y := a ELSIF y > b THEN y := b END; IF q.c[0] > q.next THEN y := -y END
+  END
+RETURN y
+END Compute;
+
+PROCEDURE Value(p: Part; kind: INTEGER; x: REAL): REAL;
+VAR q: Place; y: REAL;
+BEGIN y := Infinity - Infinity; IF Locate(p, x, q) THEN y := Compute(q, kind, x) END
+RETURN y
+END Value;
+
+(** The curve at x. A NaN outside the range of the points: a curve says nothing
+   there. At a point it is exactly the value given. *)
+PROCEDURE At*(curve: Curve; x: REAL): REAL;
+RETURN Value(curve.fine, curve.kind, x)
+END At;
+
+(** The curve at every element of xs, a vector in any order, as At gives it: a NaN
+   outside the range. For many points this is a little quicker than calling At, above all
+   if they go up or down. xs and ys may be the same variable. NotFinite if xs holds a
+   NaN or an infinity. With any status but Ok, ys stays as it was. A matrix that is
+   not one column stops the program. *)
+PROCEDURE AtAll*(curve: Curve; xs: M.Matrix; VAR ys: M.Matrix): INTEGER;
+VAR g, points, pieces: Grid.Grid; s: Search.Search; q: Place; n, count, need, k, status: INTEGER; x, y, none: REAL; few: BOOLEAN;
+
+  PROCEDURE Point(i: INTEGER): REAL;
+  RETURN Grid.Get(points, 0, i)
+  END Point;
+
+  PROCEDURE Take(i: INTEGER);
+  VAR j: INTEGER;
+  BEGIN
+    q.i := i; q.left := Point(i); FOR j := 0 TO 3 DO q.c[j] := Grid.Get(pieces, i, j) END;  (* LIMITS.md#counts-of-the-method *)
+    q.last := i = n - 1; q.next := q.c[0]; IF ~q.last THEN q.next := Grid.Get(pieces, i + 1, 0) END
+  END Take;
+
+  (* The piece of x, which lies within the range. The one of the number before is
+     tried first, and then the two beside it. *)
+  PROCEDURE Follow(x: REAL);
+  VAR i: INTEGER; near: BOOLEAN;
+  BEGIN
+    i := q.i;
+    IF (x < Point(i)) & (i > 0) THEN DEC(i) ELSIF (i < n - 1) & (x >= Point(Math.Min(i + 1, n - 1))) THEN INC(i) END;
+    near := x >= Point(i); IF near & (i < n - 1) THEN near := x < Point(i + 1) END;
+    IF ~near THEN
+      Search.Start(s, n, x, Point(0), Point(n - 1)); WHILE Search.Asks(s) DO Search.Tell(s, Point(s.ask)) END; i := s.low
+    END;
+    IF i # q.i THEN Take(i) END
+  END Follow;
+
+BEGIN
+  count := M.Rows(xs); n := M.Rows(curve.fine.x); status := Ok; none := Infinity - Infinity;
+  IF (count > 0) & (M.Columns(xs) # 1) THEN Mistake.Stop("Interpolation.AtAll", "xs is a " + M.Shape(xs) + " matrix and not a vector") END;
+  few := 8 * count <= n; need := count; IF ~few THEN need := count + 5 * n END;     (* for a few, unpacking the curve takes longer. LIMITS.md#two-ways-to-the-same-result *)
+  IF ~Grid.Room(need) THEN status := NoMemory
+  ELSIF ~M.IsFinite(xs) THEN status := NotFinite
+  ELSE
+    Store.Load(xs, TRUE, g); DEFER Grid.Close(g);
+    IF few OR (n = 0) THEN FOR k := 0 TO count - 1 DO Grid.Put(g, 0, k, Value(curve.fine, curve.kind, Grid.Get(g, 0, k))) END
+    ELSE
+      Store.Load(curve.fine.x, TRUE, points); DEFER Grid.Close(points); Store.Load(curve.fine.c, FALSE, pieces); DEFER Grid.Close(pieces);
+      Take(0);
+      FOR k := 0 TO count - 1 DO
+        x := Grid.Get(g, 0, k); y := none; IF (x >= Point(0)) & (x <= Point(n - 1)) THEN Follow(x); y := Compute(q, curve.kind, x) END;
+        Grid.Put(g, 0, k, y)
+      END
+    END;
+    Store.Save(g, TRUE, ys)
+  END
+RETURN status
+END AtAll;
+
+(** The slope at x, or a NaN outside the range. At a point where Linear bends,
+   that of the piece on the right. *)
+PROCEDURE Slope*(curve: Curve; x: REAL): REAL;
+VAR q: Place; s: W.Real; y: REAL;
+BEGIN y := Infinity - Infinity; IF Locate(curve.fine, x, q) THEN Piece(q, x, TRUE, s); y := s.hi END
+RETURN y
+END Slope;
+
+(** The integral of the curve from a to b, or a NaN if one lies outside the range. *)
+PROCEDURE Integral*(curve: Curve; a, b: REAL): REAL;
+VAR q, end: Place; sum, part: W.Real; i: INTEGER; y: REAL; swap: BOOLEAN;
+BEGIN
+  y := Infinity - Infinity;
+  IF Inside(curve.fine, a) & Inside(curve.fine, b) THEN
+    swap := a > b; IF swap THEN y := a; a := b; b := y END;
+    ASSERT(Locate(curve.fine, a, q) & Locate(curve.fine, b, end)); Area(q, a, sum); W.Negate(sum, sum);
+    FOR i := q.i TO end.i - 1 DO Fetch(curve.fine, i, q); Area(q, M.Item(curve.fine.x, i + 1), part); W.Add(sum, part, sum) END;
+    Area(end, b, part); W.Add(sum, part, sum); y := sum.hi; IF swap THEN y := -y END
+  END
+RETURN y
+END Integral;
+
+(** How far off the curve may be at x, judged by the curve of the same kind
+   through every other point: the largest difference of the two at x and at the
+   nearest points that were left out. It is an estimate and not a proof. What
+   the points do not show, it cannot know. With too few points for a wave it is
+   often too low, by up to 33 times in the tests, so take many points for each
+   wave. Infinite with 2 points, and a NaN
+   outside the range. *)
+PROCEDURE Doubt*(curve: Curve; x: REAL): REAL;
+VAR q: Place; y, d: REAL; k, n: INTEGER;
+BEGIN
+  y := Infinity - Infinity; n := M.Rows(curve.fine.x);
+  IF Inside(curve.fine, x) THEN
+    IF n = 2 THEN y := Infinity
+    ELSE
+      IF Locate(curve.fine, x, q) THEN y := ABS(Compute(q, curve.kind, x) - Value(curve.coarse, curve.kind, x)) END;
+      FOR k := q.i - 2 TO q.i + 3 DO
+        IF (k > 0) & (k < n) THEN d := ABS(M.Get(curve.fine.c, k, 0) - Value(curve.coarse, curve.kind, M.Item(curve.fine.x, k))); IF d > y THEN y := d END END
+      END
+    END
+  END
+RETURN y
+END Doubt;
+
+END Numbers.Interpolation.

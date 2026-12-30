@@ -1,0 +1,80 @@
+MODULE Main;
+(* Nothing but the memory bounds a matrix: at every size where the pieces of a
+   matrix or the tree of a grid change, every element is where it was put, new
+   ones are 0, and a copy is not touched. *)
+IMPORT Grid := Numbers.Internal.Grid, M := Numbers.Matrix, FFT := Numbers.FFT, I := Numbers.Interpolation, S := Numbers.Sparse, IO, C := IO.Console, Store := Numbers.Internal.Store;
+
+(* A different whole number for each place, never 0 *)
+VAR errorAt: INTEGER;
+
+PROCEDURE Mark(k: INTEGER): REAL;
+RETURN FLT(k + 1)
+END Mark;
+
+(* A vector whose length is just below, at, or above a change of the pieces *)
+PROCEDURE Vector(n: INTEGER);
+VAR a, b, c: M.Matrix; k, i: INTEGER; place: ARRAY 9 OF INTEGER;
+BEGIN
+  M.Zero(n, 1, a); ASSERT(M.Rows(a) = n);
+  place[0] := 0; place[1] := n - 1; place[2] := n DIV 2; place[3] := n DIV 64; place[4] := n DIV 64 - 1; place[5] := n DIV 3; place[6] := n - 2; place[7] := 1; place[8] := n DIV 5;
+  FOR i := 0 TO 8 DO M.SetItem(a, place[i], Mark(place[i])) END;
+  b := a; M.SetItem(b, n - 1, -1.0); M.SetItem(b, n DIV 2 + 1, -2.0);
+  FOR i := 0 TO 8 DO ASSERT(M.Item(a, place[i]) = Mark(place[i])) END; ASSERT((M.Item(b, n - 1) = -1.0) & (M.Item(a, n DIV 2 + 1) = 0.0));
+  M.Transpose(a, c); ASSERT((M.Rows(c) = 1) & (M.Columns(c) = n));
+  k := 0; FOR i := 0 TO 8 DO ASSERT(M.Item(c, place[i]) = Mark(place[i])) END;
+  FOR i := 0 TO n - 1 BY 997 DO IF M.Item(c, i) # 0.0 THEN INC(k) END END; ASSERT((k > 0) & (k < 10))
+END Vector;
+
+(* More pages than hang on the grid itself *)
+PROCEDURE Tall(lines, size: INTEGER);
+VAR g: Grid.Grid; i, j: INTEGER;
+BEGIN
+  Grid.Open(g, 3, size); FOR j := 0 TO size - 1 DO FOR i := 0 TO 2 DO Grid.Put(g, i, j, Mark(i * size + j)) END END;
+  Grid.More(g, lines); ASSERT(g.lines = lines);
+  FOR i := 0 TO lines - 1 DO
+    FOR j := 0 TO size - 1 BY 511 DO IF i < 3 THEN ASSERT(Grid.Get(g, i, j) = Mark(i * size + j)) ELSE ASSERT(Grid.Get(g, i, j) = 0.0); Grid.Put(g, i, j, Mark(i * size + j)) END END
+  END;
+  FOR i := 0 TO lines - 1 DO FOR j := 0 TO size - 1 BY 511 DO ASSERT(Grid.Get(g, i, j) = Mark(i * size + j)) END END;
+  Grid.Close(g); ASSERT(g.lines = 0)
+END Tall;
+
+(* One line that grows, shrinks and grows again *)
+PROCEDURE Long(size: INTEGER);
+VAR g: Grid.Grid; j, n: INTEGER;
+BEGIN
+  Grid.Open(g, 1, 0); n := 1;
+  WHILE n < size DO
+    Grid.Stretch(g, n); ASSERT((g.size = n) & (Grid.Get(g, 0, n - 1) = 0.0)); Grid.Put(g, 0, n - 1, Mark(n - 1)); n := 3 * n
+  END;
+  j := 1; WHILE j < n DO ASSERT(Grid.Get(g, 0, j - 1) = Mark(j - 1)); j := 3 * j END;
+  FOR j := 0 TO g.size - 1 BY 101 DO Grid.Put(g, 0, j, 7.0) END;
+  Grid.Stretch(g, 1000); Grid.Stretch(g, 3000);         (* cell 1010 was 7, on the page that stays *)
+  FOR j := 1000 TO 2999 DO ASSERT(Grid.Get(g, 0, j) = 0.0) END; ASSERT(Grid.Get(g, 0, 909) = 7.0);
+  Grid.Stretch(g, 0); Grid.Stretch(g, 1); ASSERT(Grid.Get(g, 0, 0) = 0.0); Grid.Close(g)
+END Long;
+
+(* Signals and curves with more points than there was once room for *)
+PROCEDURE Clients(n: INTEGER);
+VAR a, b, c: M.Matrix; list: S.Triplets; s: S.Matrix; curve: I.Curve; k: INTEGER; g: Grid.Grid;
+BEGIN
+  Grid.Open(g, 1, n); FOR k := 0 TO n - 1 DO Grid.Put(g, 0, k, FLT(k)) END; Store.Save(g, TRUE, a); Grid.Close(g);
+  ASSERT(M.Parse("1; -1", b, errorAt) = M.Ok); ASSERT(FFT.Convolve(a, b, c) = FFT.Ok);           (* differences *)
+  ASSERT((M.Rows(c) = n + 1) & (M.Item(c, 0) = 0.0) & (M.Item(c, n) = FLT(1 - n))); FOR k := 1 TO n - 1 BY 991 DO ASSERT(M.Item(c, k) = 1.0) END;
+  ASSERT(I.Linear(a, a, curve) = I.Ok); ASSERT(I.At(curve, FLT(n) - 1.5) = FLT(n) - 1.5);
+  (* A matrix that no memory holds is refused at once *)
+  S.Start(1000000, 1000000, list); S.Add(list, 999999, 999998, 3.0); ASSERT(S.Finish(list, s) = S.Ok); ASSERT(S.Get(s, 999999, 999998) = 3.0);
+  ASSERT(S.ToDense(s, b) = S.TooLarge); ASSERT(M.Rows(b) = 2)
+END Clients;
+
+PROCEDURE main(): INTEGER;
+VAR unit, d: INTEGER;
+BEGIN
+  unit := 16;
+  WHILE unit <= 131072 DO
+    FOR d := -1 TO 1 DO Vector(64 * unit + d) END; IF unit = 8192 THEN unit := 131072 ELSE unit := 8 * unit END
+  END;
+  Tall(8300, 2048); Tall(16400, 1000); Long(20000000); Clients(1100000);
+  ASSERT(C.PrintLine("room for all of them") = IO.Ok)
+RETURN 0
+END main;
+END Main.

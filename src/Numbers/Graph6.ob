@@ -1,0 +1,172 @@
+(** The graph6 and digraph6 formats of nauty: one graph as one line of printable
+    ASCII. Reading is strict. Only the exact text that Format gives is taken,
+    with an optional header, so equal graphs have equal texts. *)
+MODULE Numbers.Graph6;
+IMPORT Edges := Numbers.Internal.Edges, Common := Numbers, Sentences := Numbers.Text, Numbers.Graph, Numbers.Internal.Arrays, Text;
+
+CONST
+  (** The call did what it says. With any other status its results are unchanged, unless their description says more. *)
+  Ok* = Common.Ok;
+  (** A character that cannot be there. *)
+  Syntax* = Common.Syntax;
+  (** More than Graph.MaxOrder vertices. *)
+  TooLarge* = Common.TooLarge;
+  (** The text ends too early. *)
+  Truncated* = Common.Truncated;
+  (** The computer has not enough memory for this. *)
+  NoMemory* = Common.NoMemory;
+
+TYPE Task = RECORD (Arrays.Task) g: Graph.Graph; data: BYTES; order, at, count, bad: INTEGER; directed: BOOLEAN; text: STRING END;
+
+(** What a status of this module means, in a sentence for a person. *)
+PROCEDURE Describe*(status: INTEGER): STRING;
+VAR text: STRING;
+BEGIN
+  IF status = Ok THEN text := "The text is a graph."
+  ELSIF status = Syntax THEN text := "The text is not graph6 or digraph6."
+  ELSIF status = TooLarge THEN text := "The graph has too many vertices."
+  ELSIF status = Truncated THEN text := "The text ends too early."
+  ELSE text := Sentences.Describe(status)
+  END
+RETURN text
+END Describe;
+
+(* The bits of data from task.at on into task.g. Bad is the first character that cannot be there, or -1. *)
+PROCEDURE ReadRows(VAR words: ARRAY OF SET; VAR numbers: ARRAY OF INTEGER; VAR raw: ARRAY OF BYTE; VAR task: Arrays.Task);
+
+  PROCEDURE Do(VAR t: Task);
+  VAR width, at, left, u, v, last: INTEGER; bits: SET;
+  BEGIN
+    raw := t.data; width := (t.order + 63) DIV 64; at := t.at; left := 0; bits := {}; t.bad := -1;
+    FOR u := t.at + t.count - 1 TO t.at BY -1 DO IF (raw[u] < 63) OR (raw[u] > 126) THEN t.bad := u END END;
+    IF t.bad < 0 THEN
+      FOR v := 0 TO t.order - 1 DO
+        IF t.directed THEN last := t.order - 1 ELSE last := v - 1 END;
+        FOR u := 0 TO last DO
+          IF left = 0 THEN bits := BITS(raw[at] - 63); INC(at); left := 6 END; DEC(left);
+          IF left IN bits THEN INCL(words[v * width + u DIV 64], u MOD 64); IF ~t.directed THEN INCL(words[u * width + v DIV 64], v MOD 64) END END
+        END
+      END;
+      IF bits * BITS(LSL(1, left) - 1) # {} THEN t.bad := at - 1        (* the bits left over are zero *)
+      ELSE Edges.Store(t.order, t.directed, 0, words, t.g)
+      END
+    END
+  END Do;
+
+BEGIN Do(task(Task))
+END ReadRows;
+
+(** Read one graph, without a line break.
+    Text that starts with & is digraph6
+      and gives a directed graph. On failure errorAt is the character at fault,
+      and g is unchanged. On success it is -1. *)
+PROCEDURE Parse*(text: STRING; VAR g: Graph.Graph; VAR errorAt: INTEGER): INTEGER;  (* LIMITS.md#form-of-graph6 *)
+VAR data: BYTES; at, status, order, i: INTEGER; directed: BOOLEAN; task: Task;
+
+  PROCEDURE Fail(why: INTEGER);
+  BEGIN IF status = Ok THEN status := why; errorAt := at END
+  END Fail;
+
+  (* The next six bits, or 0 after a failure. *)
+  PROCEDURE Six(): INTEGER;
+  VAR value: INTEGER;
+  BEGIN
+    value := 0;
+    IF status = Ok THEN
+      IF at >= LEN(data) THEN Fail(Truncated)
+      ELSIF (data[at] < 63) OR (data[at] > 126) THEN Fail(Syntax)
+      ELSE value := data[at] - 63; INC(at)
+      END
+    END
+  RETURN value
+  END Six;
+
+  PROCEDURE Skip(header: STRING): BOOLEAN;
+  VAR found: BOOLEAN; i: INTEGER;
+  BEGIN
+    i := 0; WHILE (i < LEN(header)) & (i < LEN(data)) & (data[i] = ORD(header[i])) DO INC(i) END;
+    found := i = LEN(header); IF found THEN at := i END
+  RETURN found
+  END Skip;
+
+BEGIN
+  data := Text.Encode(text); at := 0; status := Ok; errorAt := -1; directed := FALSE;
+  IF Skip(">>digraph6<<") THEN
+    IF (at < LEN(data)) & (data[at] # ORD("&")) THEN Fail(Syntax) ELSIF at = LEN(data) THEN Fail(Truncated) END
+  ELSIF Skip(">>graph6<<") THEN
+    IF (at < LEN(data)) & (data[at] = ORD("&")) THEN Fail(Syntax) END
+  END;
+  IF (status = Ok) & (at < LEN(data)) & (data[at] = ORD("&")) THEN directed := TRUE; INC(at) END;
+  order := Six();
+  IF order = 63 THEN                                          (* ~ and three or, after ~~, six more *)
+    order := Six();
+    IF order = 63 THEN
+      order := 0; FOR i := 1 TO 6 DO order := 64 * order + Six() END;
+      IF order < 258048 THEN Fail(Syntax) END                 (* a shorter form exists *)
+    ELSE
+      FOR i := 1 TO 2 DO order := 64 * order + Six() END;
+      IF order < 63 THEN Fail(Syntax) END
+    END
+  END;
+  IF order > Graph.MaxOrder THEN Fail(TooLarge) END;
+  IF status = Ok THEN
+    IF directed THEN i := order * order ELSE i := order * (order - 1) DIV 2 END;
+    i := (i + 5) DIV 6;                                       (* the characters that must follow *)
+    IF LEN(data) - at < i THEN at := LEN(data); Fail(Truncated)
+    ELSIF LEN(data) - at > i THEN INC(at, i); Fail(Syntax)
+    END
+  END;
+  IF status = Ok THEN
+    task.data := data; task.order := order; task.at := at; task.count := i; task.directed := directed;
+    IF ~Arrays.Give(order * ((order + 63) DIV 64), 0, LEN(data), ReadRows, task) THEN Fail(NoMemory)
+    ELSIF task.bad >= 0 THEN at := task.bad; Fail(Syntax)
+    ELSE g := task.g
+    END
+  END
+RETURN status
+END Parse;
+
+PROCEDURE WriteRows(VAR words: ARRAY OF SET; VAR numbers: ARRAY OF INTEGER; VAR raw: ARRAY OF BYTE; VAR task: Arrays.Task);  (* LIMITS.md#form-of-graph6 *)
+
+  PROCEDURE Do(VAR t: Task);
+  VAR order, width, u, v, last, bits, count, used: INTEGER; block: ARRAY 65 OF CHAR;  (* LIMITS.md#blocks-of-text-and-bytes *)
+
+    PROCEDURE Put(value: INTEGER);
+    BEGIN
+      block[used] := CHR(63 + value); INC(used);
+      IF used = 64 THEN block[64] := 0X; t.text := t.text + STR(block); used := 0 END
+    END Put;
+
+    PROCEDURE PutBit(set: BOOLEAN);
+    BEGIN
+      bits := 2 * bits + ORD(set); INC(count);
+      IF count = 6 THEN Put(bits); bits := 0; count := 0 END
+    END PutBit;
+
+  BEGIN
+    order := t.order; width := (order + 63) DIV 64; Edges.Load(t.g, 0, words, raw);
+    IF order >= 258048 THEN Put(63); Put(63); Put(0); Put(ASR(order, 24)); Put(ASR(order, 18) MOD 64); Put(ASR(order, 12) MOD 64); Put(order DIV 64 MOD 64)
+    ELSIF order >= 63 THEN Put(63); Put(order DIV 4096); Put(order DIV 64 MOD 64)  (* LIMITS.md#form-of-graph6 *)
+    END;
+    Put(order MOD 64);
+    FOR v := 0 TO order - 1 DO
+      IF t.directed THEN last := order - 1 ELSE last := v - 1 END;
+      FOR u := 0 TO last DO PutBit(u MOD 64 IN words[v * width + u DIV 64]) END
+    END;
+    WHILE count # 0 DO PutBit(FALSE) END;
+    block[used] := 0X; t.text := t.text + STR(block)
+  END Do;
+
+BEGIN Do(task(Task))
+END WriteRows;
+
+(** One line without a header or a line break: digraph6 for a directed graph,
+    graph6 for another. It has order * order / 12 characters, or 6 if directed. *)
+PROCEDURE Format*(g: Graph.Graph): STRING;
+VAR task: Task;
+BEGIN
+  task.g := g; task.order := Graph.Order(g); task.directed := Graph.IsDirected(g); IF task.directed THEN task.text := "&" ELSE task.text := "" END;
+  ASSERT(Arrays.Give(task.order * ((task.order + 63) DIV 64), 0, Edges.Raw(g), WriteRows, task))
+RETURN task.text
+END Format;
+END Numbers.Graph6.

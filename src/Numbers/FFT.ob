@@ -1,0 +1,250 @@
+(** The discrete Fourier transform of any length, and convolution.
+
+   A signal is a matrix. A real one is a vector, with one column. A complex one
+   has two columns, the real and the imaginary parts. A spectrum always has two.
+
+   Sign and scale. For n elements, Forward gives
+     X[k] = the sum over j of x[j] * exp(-2 pi i j k / n),
+   without a factor. Inverse has the sign + and the factor 1 / n, so it undoes
+   Forward.
+
+   All work is done with about 32 digits and rounded once. A length that is a
+   power of two takes the radix 2 method, any other the method of Bluestein.
+
+   Where `oberon doc` shows MaxLength = Wave.MaxLength, Wave is a private module
+   of this package. Use the name on the left. *)
+MODULE Numbers.FFT;
+IMPORT Math, Grid := Numbers.Internal.Grid, M := Numbers.Matrix, W := Numbers.Internal.Wide, Wave := Numbers.Internal.Transform, Store := Numbers.Internal.Store, Mistake := Numbers.Internal.Mistake, Lines := Numbers.Internal.Lines;
+
+CONST
+  (** The result is there, with the accuracy that the call promises. *)
+  Ok* = M.Ok;
+  (** More than MaxLength elements, or a result passes the largest REAL. *)
+  TooLarge* = M.TooLarge;
+  (** An operand holds a NaN or an infinity. *)
+  NotFinite* = M.NotFinite;
+  (** The system refuses the memory that the work would take. Nothing was changed. On macOS this cannot always be told before. *)
+  NoMemory* = M.NoMemory;
+  (** The most elements in a transform, or in the result of a convolution: 4294967296. A longer signal gives TooLarge. *)
+  MaxLength* = Wave.MaxLength;
+  Direct = 32;                  (* a convolution with a shorter operand than this is summed directly. LIMITS.md#two-ways-to-the-same-result *)
+
+(* ---- Matrices as signals ---- *)
+
+(* g := the elements of x times 2^-shift, at most 2 in magnitude, then zeros *)
+PROCEDURE Fetch(x: M.Matrix; length: INTEGER; VAR g: Wave.Signal; VAR shift: INTEGER);
+VAR h: Grid.Grid; i, k: INTEGER; most: REAL;
+BEGIN
+  Grid.Open(g, 4, length); Store.Load(x, TRUE, h); DEFER Grid.Close(h);
+  most := M.Largest(x); shift := 0; IF most > 0.0 THEN shift := Lines.Exponent(most) END;
+  FOR i := 0 TO h.lines - 1 DO Lines.ScaleLine(h, i, -shift); FOR k := 0 TO h.size - 1 DO Grid.Put(g, 2 * i, k, Grid.Get(h, i, k)) END END
+END Fetch;
+
+(* x := the first elements of g times 2^shift, rounded once *)
+PROCEDURE Deliver(g: Wave.Signal; length, columns, shift: INTEGER; VAR x: M.Matrix): INTEGER;
+VAR h: Grid.Grid; i, k, status: INTEGER; t: M.Matrix; v: REAL;
+BEGIN
+  Grid.Open(h, columns, length); DEFER Grid.Close(h); status := Ok;
+  FOR i := 0 TO columns - 1 DO
+    FOR k := 0 TO length - 1 DO v := Grid.Get(g, 2 * i, k) + Grid.Get(g, 2 * i + 1, k); PACK(v, shift); Grid.Put(h, i, k, v + 0.0) END
+  END;
+  Store.Save(h, TRUE, t); IF M.IsFinite(t) THEN x := t ELSE status := TooLarge END
+RETURN status
+END Deliver;
+
+PROCEDURE NeedSignal(call: STRING; x: M.Matrix);
+BEGIN
+  IF (M.Columns(x) # 1) & (M.Columns(x) # 2) & (M.Rows(x) > 0) THEN Mistake.Stop(call, "a signal has 1 or 2 columns, not the size " + M.Shape(x)) END
+END NeedSignal;
+
+PROCEDURE Check(x: M.Matrix): INTEGER;
+VAR status: INTEGER;
+BEGIN status := Ok; IF M.Rows(x) > MaxLength THEN status := TooLarge ELSE status := Store.Check(x, 48) END
+RETURN status
+END Check;
+
+(* The transform of a real signal has g[n - k] = the conjugate of g[k]. Make that
+   so to the last bit. *)
+PROCEDURE Mirror(VAR g: Wave.Signal);
+VAR k, n: INTEGER; z: Wave.Pair;
+BEGIN
+  n := g.size;
+  FOR k := 0 TO n DIV 2 DO  (* LIMITS.md#counts-of-the-method *)
+    IF k < n THEN
+      Wave.Take(g, k, z); IF 2 * k MOD n = 0 THEN W.Set(0.0, 0.0, z.im); Wave.Give(g, k, z) ELSE W.Negate(z.im, z.im); Wave.Give(g, n - k, z) END
+    END
+  END
+END Mirror;
+
+(** The transform of a signal with n elements. signal is a vector, or has two columns for the real and the imaginary parts, and result has n rows
+    and two columns. Any n is fast, also a prime. On failure result stays as it was. *)
+PROCEDURE Forward*(signal: M.Matrix; VAR result: M.Matrix): INTEGER;
+VAR g: Wave.Signal; shift, status: INTEGER;
+BEGIN
+  NeedSignal("FFT.Forward", signal); status := Check(signal);
+  IF status = Ok THEN
+    Fetch(signal, M.Rows(signal), g, shift); DEFER Grid.Close(g); Wave.Forward(g);
+    IF M.Columns(signal) = 1 THEN Mirror(g) END; status := Deliver(g, g.size, 2, shift, result)  (* LIMITS.md#counts-of-the-method *)
+  END
+RETURN status
+END Forward;
+
+(* signal := the inverse transform of g, for g with its scale apart *)
+PROCEDURE Back(VAR g: Wave.Signal; columns, shift: INTEGER; VAR signal: M.Matrix): INTEGER;
+VAR k, n: INTEGER; z: Wave.Pair;
+BEGIN
+  n := g.size; Wave.Conjugate(g); Wave.Forward(g); Wave.Conjugate(g);
+  FOR k := 0 TO n - 1 DO Wave.Take(g, k, z); W.DivideReal(z.re, FLT(n), z.re); W.DivideReal(z.im, FLT(n), z.im); Wave.Give(g, k, z) END
+RETURN Deliver(g, n, columns, shift, signal)
+END Back;
+
+(** The signal of a spectrum, with n rows and two columns, for the real and the imaginary parts. Like all calls here it takes a matrix with one
+    column as real. For a real signal `InverseReal` gives a vector. On failure signal stays as it was. *)
+PROCEDURE Inverse*(spectrum: M.Matrix; VAR signal: M.Matrix): INTEGER;
+VAR g: Wave.Signal; shift, status: INTEGER;
+BEGIN
+  NeedSignal("FFT.Inverse", spectrum); status := Check(spectrum);
+  IF status = Ok THEN Fetch(spectrum, M.Rows(spectrum), g, shift); DEFER Grid.Close(g); status := Back(g, 2, shift, signal) END
+RETURN status
+END Inverse;
+
+PROCEDURE NeedVector(call: STRING; x: M.Matrix);
+BEGIN IF (M.Columns(x) # 1) & (M.Rows(x) > 0) THEN Mistake.Stop(call, "a real signal has 1 column, not the size " + M.Shape(x)) END END NeedVector;
+
+(** The transform of a real signal of n elements has X[n - k] = the conjugate of
+   X[k]. half gets X[0] to X[n DIV 2] only. A length that is a power of two is much less work
+   than one next to it. *)
+PROCEDURE ForwardReal*(signal: M.Matrix; VAR half: M.Matrix): INTEGER;
+VAR full: M.Matrix; status: INTEGER;
+BEGIN
+  NeedVector("FFT.ForwardReal", signal); status := Forward(signal, full);
+  IF status = Ok THEN IF M.Rows(full) = 0 THEN half := full ELSE M.TakeRows(full, 0, M.Rows(full) DIV 2 + 1, half) END END
+RETURN status
+END ForwardReal;
+
+(** The real signal of n elements, a vector, from the half that ForwardReal gives.
+   n is needed since 2 m and 2 m + 1 elements have halves of the same size. The
+   imaginary parts of X[0], and of X[n DIV 2] if n is even, are 0 for a real
+   signal and do not count. *)
+PROCEDURE InverseReal*(half: M.Matrix; n: INTEGER; VAR signal: M.Matrix): INTEGER;
+VAR g, h: Wave.Signal; k, shift, status: INTEGER; z: Wave.Pair;
+BEGIN
+  IF (n < 0) OR (n = 0) & (M.Rows(half) # 0) OR (n > 0) & ((M.Rows(half) # n DIV 2 + 1) OR (M.Columns(half) # 2)) THEN
+    Mistake.Stop("FFT.InverseReal", "the size " + M.Shape(half) + " is not that of half a spectrum of this length")
+  END;
+  status := Check(half); IF n > MaxLength THEN status := TooLarge END;
+  IF status = Ok THEN
+    Fetch(half, M.Rows(half), h, shift); DEFER Grid.Close(h); Grid.Open(g, 4, n); DEFER Grid.Close(g);
+    FOR k := 0 TO n DIV 2 DO IF k < n THEN Wave.Take(h, k, z); Wave.Give(g, k, z) END END; Mirror(g);  (* LIMITS.md#counts-of-the-method *)
+    status := Back(g, 1, shift, signal)
+  END
+RETURN status
+END InverseReal;
+
+(* ---- Convolution ---- *)
+
+(* The largest p for which every element of g is a multiple of 2^p, or 4096 if
+   all are 0. *)
+PROCEDURE Lowest(g: Wave.Signal): INTEGER;
+VAR i, k, n, p, least: INTEGER; x: REAL;
+BEGIN
+  least := 4096;  (* LIMITS.md#marks-that-no-value-reaches *)
+  FOR i := 0 TO 2 BY 2 DO  (* LIMITS.md#counts-of-the-method *)
+    FOR k := 0 TO g.size - 1 DO
+      x := ABS(Grid.Get(g, i, k));
+      IF x > 0.0 THEN
+        UNPK(x, n); PACK(x, 52); p := FLOOR(x); DEC(n, 52); WHILE ~ODD(p) DO p := p DIV 2; INC(n) END;
+        IF n < least THEN least := n END
+      END
+    END
+  END
+RETURN least
+END Lowest;
+
+PROCEDURE Length(g: Wave.Signal): REAL;
+RETURN Math.Sqrt(Grid.Dot(g, 0, g, 0, 0, g.size) + Grid.Dot(g, 2, g, 2, 0, g.size))
+END Length;
+
+PROCEDURE Nearest(x: REAL): REAL;
+BEGIN IF ABS(x) < 4503599627370496.0 THEN x := FLT(FLOOR(x + 0.5)) END  (* LIMITS.md#form-of-a-real *)
+RETURN x
+END Nearest;
+
+(* g := its elements rounded to multiples of 2^p *)
+PROCEDURE Settle(VAR g: Wave.Signal; p: INTEGER);  (* LIMITS.md#counts-of-the-method *)
+VAR i, k: INTEGER; x, y, whole: REAL;
+BEGIN
+  FOR i := 0 TO 3 DO Lines.ScaleLine(g, i, -p) END;
+  FOR i := 0 TO 2 BY 2 DO
+    FOR k := 0 TO g.size - 1 DO
+      x := Grid.Get(g, i, k); y := Grid.Get(g, i + 1, k); whole := Nearest(x);
+      Grid.Put(g, i, k, whole); Grid.Put(g, i + 1, k, Nearest((x - whole) + y))
+    END
+  END;
+  FOR i := 0 TO 3 DO Lines.ScaleLine(g, i, p) END
+END Settle;
+
+(* r := the sum itself, of m and n elements, round a circle of the length of r *)
+PROCEDURE Sum(g, h: Wave.Signal; m, n: INTEGER; VAR r: Wave.Signal);
+VAR i, j, k: INTEGER; x: Wave.Pair; re, rl, im, il: REAL;
+BEGIN
+  FOR i := 0 TO m - 1 DO
+    Wave.Take(g, i, x);
+    FOR j := 0 TO n - 1 DO
+      k := (i + j) MOD r.size; re := Grid.Get(r, 0, k); rl := Grid.Get(r, 1, k); im := Grid.Get(r, 2, k); il := Grid.Get(r, 3, k);
+      Grid.AddProduct(x.re.hi, Grid.Get(h, 0, j), re, rl); Grid.AddProduct(-x.im.hi, Grid.Get(h, 2, j), re, rl);
+      Grid.AddProduct(x.re.hi, Grid.Get(h, 2, j), im, il); Grid.AddProduct(x.im.hi, Grid.Get(h, 0, j), im, il);
+      Grid.Put(r, 0, k, re); Grid.Put(r, 1, k, rl); Grid.Put(r, 2, k, im); Grid.Put(r, 3, k, il)
+    END
+  END
+END Sum;
+
+PROCEDURE Combine(a, b: M.Matrix; size: INTEGER; VAR result: M.Matrix): INTEGER;
+VAR g, h, r: Wave.Signal; i, k, m, n, full, fold, low, shift, other, columns, status: INTEGER; bound, unit: REAL; x, y: Wave.Pair;
+BEGIN
+  m := M.Rows(a); n := M.Rows(b); columns := Math.Max(1, Math.Max(M.Columns(a), M.Columns(b))); IF size > MaxLength THEN status := TooLarge ELSE status := Check(a) END;
+  IF status = Ok THEN status := Check(b) END;
+  IF status = Ok THEN
+    IF size = 0 THEN M.Zero(0, columns, result)
+    ELSE
+      full := m + n - 1; fold := full; IF Math.Min(m, n) >= Direct THEN fold := Wave.PowerOfTwo(full) END;
+      Fetch(a, fold, g, shift); DEFER Grid.Close(g); Fetch(b, fold, h, other); DEFER Grid.Close(h);
+      Grid.Open(r, 4, size); DEFER Grid.Close(r);
+      IF Math.Min(m, n) < Direct THEN Sum(g, h, m, n, r)
+      ELSE
+        (* If all elements are multiples of one power of two and the errors stay
+           below a quarter of it, the answer is known exactly. *)
+        low := Lowest(g) + Lowest(h); bound := FLT(fold) * Length(g) * Length(h);
+        Wave.Circle(g, h);
+        IF low < 4096 THEN unit := 1.0; IF low > -1000 THEN PACK(unit, low + 96) ELSE unit := 0.0 END; IF bound < unit THEN Settle(g, low) END END;  (* LIMITS.md#marks-that-no-value-reaches *)
+        FOR i := 0 TO full - 1 DO
+          Wave.Take(g, i, x); k := i MOD size; Wave.Take(r, k, y); W.Add(x.re, y.re, x.re); W.Add(x.im, y.im, x.im); Wave.Give(r, k, x)
+        END
+      END;
+      status := Deliver(r, size, columns, shift + other, result)
+    END
+  END
+RETURN status
+END Combine;
+
+(** result[k] = the sum of a[i] * b[k - i], with the elements of both of them
+   counted from 0 and 0 beyond their ends. For m and n elements it has
+   m + n - 1, or none if a or b has none. It is real, a vector, if a and b are. *)
+PROCEDURE Convolve*(a, b: M.Matrix; VAR result: M.Matrix): INTEGER;
+VAR size: INTEGER;
+BEGIN
+  NeedSignal("FFT.Convolve", a); NeedSignal("FFT.Convolve", b); size := 0;
+  IF (M.Rows(a) > 0) & (M.Rows(b) > 0) THEN size := M.Rows(a) + M.Rows(b) - 1 END
+RETURN Combine(a, b, size, result)
+END Convolve;
+
+(** The same for signals of one length n that repeat: result[k] = the sum of
+   a[i] * b[(k - i) MOD n], with n elements. *)
+PROCEDURE Cyclic*(a, b: M.Matrix; VAR result: M.Matrix): INTEGER;
+BEGIN
+  NeedSignal("FFT.Cyclic", a); NeedSignal("FFT.Cyclic", b);
+  IF M.Rows(a) # M.Rows(b) THEN Mistake.Mismatch("FFT.Cyclic", a, b) END
+RETURN Combine(a, b, M.Rows(a), result)
+END Cyclic;
+
+END Numbers.FFT.

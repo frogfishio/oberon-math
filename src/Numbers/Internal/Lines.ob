@@ -1,0 +1,65 @@
+MODULE Numbers.Internal.Lines;
+(* Private to this package; it may change in any version.
+
+   Powers of two for the lines of a grid, and the reflections of Householder, for which the lines of g and v are
+   columns. *)
+IMPORT Math, Grid := Numbers.Internal.Grid;
+
+(* The power of two in x: 2^n <= x < 2^(n + 1), for x > 0. *)
+PROCEDURE Exponent*(x: REAL): INTEGER;
+VAR n: INTEGER;
+BEGIN UNPK(x, n)
+RETURN n
+END Exponent;
+
+(* Multiply a line of a grid by 2^n. *)
+PROCEDURE ScaleLine*(VAR g: Grid.Grid; line, n: INTEGER);
+VAR step: INTEGER; f: REAL;
+BEGIN
+  WHILE n # 0 DO
+    step := Math.Max(-1000, Math.Min(1000, n)); f := 1.0; PACK(f, step);
+    Grid.Scale(g, line, f, 0); DEC(n, step)
+  END
+END ScaleLine;
+
+(* The power of two to take out of numbers up to x. *)
+PROCEDURE Gentle*(x: REAL; most: INTEGER): INTEGER;
+VAR n: INTEGER;
+BEGIN n := Exponent(x); IF n > 0 THEN n := Math.Max(n - most, 0) END
+RETURN n
+END Gentle;
+
+(* Triangularize the columns of a grid. *)
+PROCEDURE Reflect*(VAR g, v, tau: Grid.Grid);
+VAR k, j, n: INTEGER; most, alpha, length, beta, t: REAL;
+BEGIN
+  FOR k := 0 TO v.lines - 1 DO
+    most := Grid.Largest(g, k, k);
+    IF Grid.Largest(g, k, k + 1) > 0.0 THEN             (* else the column is triangular already *)
+      FOR j := k TO g.size - 1 DO Grid.Put(v, k, j, Grid.Get(g, k, j)) END;
+      n := Exponent(most); ScaleLine(v, k, -n);     (* so that no square is lost *)
+      alpha := Grid.Get(v, k, k); length := Math.Sqrt(Grid.Dot(v, k, v, k, k, v.size));
+      IF alpha < 0.0 THEN beta := length ELSE beta := -length END;
+      Grid.Put(v, k, k, alpha - beta); t := 1.0 / (length * (length + ABS(alpha)));
+      Grid.Put(tau, 0, k, t);
+      PACK(beta, n); Grid.Put(g, k, k, beta);
+      FOR j := k + 1 TO g.size - 1 DO Grid.Put(g, k, j, 0.0) END;
+      FOR j := k + 1 TO g.lines - 1 DO
+        Grid.AddScaled(g, j, -(t * Grid.Dot(v, k, g, j, k, g.size)), v, k, k)
+      END
+    END
+  END
+END Reflect;
+
+(* Make the first columns of the product of reflections. *)
+PROCEDURE Gather*(v, tau: Grid.Grid; VAR q: Grid.Grid);
+VAR k, j: INTEGER; t: REAL;
+BEGIN
+  FOR k := 0 TO q.lines - 1 DO Grid.Put(q, k, k, 1.0) END;
+  FOR k := v.lines - 1 TO 0 BY -1 DO
+    t := Grid.Get(tau, 0, k);
+    FOR j := k TO q.lines - 1 DO Grid.AddScaled(q, j, -(t * Grid.Dot(v, k, q, j, k, q.size)), v, k, k) END
+  END
+END Gather;
+
+END Numbers.Internal.Lines.

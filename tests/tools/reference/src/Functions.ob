@@ -1,0 +1,648 @@
+MODULE Functions;
+(* Exact values of the elementary and special functions, by methods other than the
+   library's: definitions through the exponential and logarithm, and power series in as many
+   digits as cancellation asks for. A result is a REAL where the value is special (a zero, a
+   whole number at an end, an infinity, a NaN) and otherwise a number with at least 40
+   digits. *)
+IMPORT Math, L := Long;
+
+CONST
+  Most = 199;                          (* numbers of Bernoulli: 2 to 2 Most *)
+  Large = 1000.0;                      (* from here an integral is faster than a series *)
+
+TYPE
+  Number = L.Number;
+  Value* = RECORD plain*: BOOLEAN; real*: REAL; long*: Number END;
+  Solution = RECORD beta: BOOLEAN; a, b, front: Number END;
+
+VAR
+  bernoulli: ARRAY Most + 1 OF Number;  (* B(2 k), to 250 digits *)
+  known: BOOLEAN;
+  one: Number;
+  keptA, keptL: ARRAY 6 OF Number; keptLimbs: ARRAY 6 OF INTEGER; nextKept: INTEGER;
+
+PROCEDURE Plain*(x: REAL; VAR v: Value);
+BEGIN v.plain := TRUE; v.real := x END Plain;
+
+PROCEDURE Give*(a: Number; VAR v: Value);
+BEGIN v.plain := FALSE; v.real := L.ToReal(a); L.Copy(a, v.long); IF L.Sign(a) = 0 THEN Plain(0.0, v) END END Give;
+
+PROCEDURE Larger*(a, b: REAL): REAL;
+BEGIN IF b > a THEN a := b END RETURN a END Larger;
+
+PROCEDURE Smaller*(a, b: REAL): REAL;
+BEGIN IF b < a THEN a := b END RETURN a END Smaller;
+
+PROCEDURE IsNaN*(x: REAL): BOOLEAN;
+BEGIN RETURN x # x END IsNaN;
+
+(* The digits that 1 / x has before its point. *)
+PROCEDURE Lost*(x: REAL): INTEGER;
+VAR n: INTEGER;
+BEGIN n := 0; IF (x # 0.0) & (ABS(x) < 1.0) THEN n := FLOOR(-Math.Log(ABS(x)) / 2.302585092994046) + 1 END RETURN n END Lost;
+
+(* Digits before the point. *)
+PROCEDURE Ahead*(x: REAL): INTEGER;
+VAR n: INTEGER;
+BEGIN n := 0; IF ABS(x) > 1.0 THEN n := FLOOR(Math.Log(ABS(x)) / 2.302585092994046) + 1 END RETURN n END Ahead;
+
+PROCEDURE IsWhole*(x: REAL): BOOLEAN;
+BEGIN RETURN (ABS(x) >= 4503599627370496.0) OR (x = FLT(FLOOR(x))) END IsWhole;
+
+PROCEDURE IsOdd(x: REAL): BOOLEAN;      (* for a whole x *)
+BEGIN RETURN (ABS(x) < 9007199254740992.0) & ODD(FLOOR(x)) END IsOdd;
+
+PROCEDURE Close(x: REAL): INTEGER;      (* the digits lost beside a whole number, and beside 0 *)
+VAR n: INTEGER;
+BEGIN n := Lost(x); IF ABS(x) < 4.0E+15 THEN n := n + Lost(x - FLT(FLOOR(x + 0.5))) END RETURN n END Close;
+
+(* ---- Elementary functions ---- *)
+
+(* The kinds are the names without a value of their own: 0 Expm1, 1 Log1p, 2 Log2, 3 Log10,
+   4 Cbrt, 5 Sinh, 6 Cosh, 7 Tanh, 8 Asinh, 9 Acosh, 10 Atanh, 11 Asin, 12 Acos, 13 Atan. *)
+PROCEDURE Elementary*(kind: INTEGER; x: REAL; VAR v: Value);
+VAR a, b, c, r: Number; old: INTEGER; inf: REAL; odd: BOOLEAN;
+BEGIN
+  inf := L.Infinity(); v.plain := FALSE; odd := (kind = 4) OR (kind = 5) OR (kind = 7) OR (kind = 8) OR (kind = 10) OR (kind = 11) OR (kind = 13);
+  IF IsNaN(x) THEN Plain(x, v)
+  ELSIF odd & (x = 0.0) THEN Plain(x, v)
+  ELSE
+    CASE kind OF
+      0: IF x = 0.0 THEN Plain(x, v) ELSIF x = -inf THEN Plain(-1.0, v) ELSIF x > 710.0 THEN Plain(inf, v) ELSIF x < -2000.0 THEN Plain(-1.0, v) END
+    | 1: IF (x = 0.0) OR (x = inf) THEN Plain(x, v) ELSIF x < -1.0 THEN Plain(L.NaN(), v) ELSIF x = -1.0 THEN Plain(-inf, v) END
+    | 2, 3: IF x = inf THEN Plain(x, v) ELSIF x < 0.0 THEN Plain(L.NaN(), v) ELSIF x = 0.0 THEN Plain(-inf, v) END
+    | 4, 8: IF ABS(x) = inf THEN Plain(x, v) END
+    | 5: IF ABS(x) > 711.0 THEN IF x > 0.0 THEN Plain(inf, v) ELSE Plain(-inf, v) END END
+    | 6: IF ABS(x) < 1.0E-160 THEN Plain(1.0, v) ELSIF ABS(x) > 711.0 THEN Plain(inf, v) END
+    | 7: IF ABS(x) > 100.0 THEN IF x > 0.0 THEN Plain(1.0, v) ELSE Plain(-1.0, v) END END
+    | 9: IF x < 1.0 THEN Plain(L.NaN(), v) ELSIF x = inf THEN Plain(x, v) ELSIF x = 1.0 THEN Plain(0.0, v) END
+    | 10: IF ABS(x) > 1.0 THEN Plain(L.NaN(), v) ELSIF x = 1.0 THEN Plain(inf, v) ELSIF x = -1.0 THEN Plain(-inf, v) END
+    | 11: IF ABS(x) < 1.0E-40 THEN Plain(x, v) ELSIF ABS(x) > 1.0 THEN Plain(L.NaN(), v) END
+    | 12: IF ABS(x) > 1.0 THEN Plain(L.NaN(), v) END
+    | 13: IF ABS(x) < 1.0E-40 THEN Plain(x, v) END
+    END
+  END;
+  IF ~v.plain THEN
+    old := L.Digits(90 + 2 * Lost(x)); IF ABS(x) # inf THEN L.FromReal(x, a) END; L.FromInt(1, r);
+    CASE kind OF
+      0: L.Exp(a, b); L.Subtract(b, one, r)
+    | 1: L.Add(a, one, b); L.Ln(b, r)
+    | 2: L.Ln(a, a); L.FromInt(2, b); L.Ln(b, b); L.Divide(a, b, r)
+    | 3: L.Ln(a, a); L.FromInt(10, b); L.Ln(b, b); L.Divide(a, b, r)
+    | 4: L.Abs(a, b); L.Ln(b, b); L.Over(b, 3, b); L.Exp(b, r); IF x < 0.0 THEN L.Negate(r) END
+    | 5: L.Exp(a, b); L.Divide(one, b, c); L.Subtract(b, c, r); L.Scale(r, -1, r)
+    | 6: L.Exp(a, b); L.Divide(one, b, c); L.Add(b, c, r); L.Scale(r, -1, r)
+    | 7: L.Scale(a, 1, a); L.Exp(a, b); L.Subtract(b, one, c); L.Add(b, one, b); L.Divide(c, b, r)
+    | 8: L.Abs(a, b); L.Multiply(b, b, c); L.Add(c, one, c); L.Sqrt(c, c); L.Add(b, c, b); L.Ln(b, r); IF x < 0.0 THEN L.Negate(r) END
+    | 9: L.Subtract(a, one, b); L.Add(a, one, c); L.Multiply(b, c, b); L.Sqrt(b, b); L.Add(a, b, a); L.Ln(a, r)
+    | 10: L.Add(one, a, b); L.Subtract(one, a, c); L.Divide(b, c, b); L.Ln(b, r); L.Scale(r, -1, r)
+    | 11, 12:
+        IF ABS(x) = 1.0 THEN
+          L.Pi(r); IF kind = 11 THEN L.Scale(r, -1, r); IF x < 0.0 THEN L.Negate(r) END ELSIF x > 0.0 THEN L.FromInt(0, r) END
+        ELSE
+          L.Subtract(one, a, b); L.Add(one, a, c);
+          IF kind = 11 THEN L.Multiply(b, c, b); L.Sqrt(b, b); L.Divide(a, b, b); L.ArcTan(b, r)
+          ELSE L.Divide(b, c, b); L.Sqrt(b, b); L.ArcTan(b, r); L.Scale(r, 1, r)
+          END
+        END
+    | 13: IF ABS(x) = inf THEN L.Pi(r); L.Scale(r, -1, r); IF x < 0.0 THEN L.Negate(r) END ELSE L.ArcTan(a, r) END
+    END;
+    Give(r, v); L.Keep(old)
+  END
+END Elementary;
+
+(* ---- Constants ---- *)
+
+(* The exact tangent numbers T(k), and from them B(2 k). *)
+PROCEDURE SetUp;
+VAR k, j, old: INTEGER; a, b: Number;
+BEGIN
+  IF ~known THEN
+    known := TRUE; old := L.Exactly(); L.FromInt(1, one); L.FromInt(1, bernoulli[1]);
+    FOR k := 2 TO Most DO L.Times(bernoulli[k - 1], k - 1, bernoulli[k]) END;
+    FOR k := 2 TO Most DO
+      FOR j := k TO Most DO L.Times(bernoulli[j - 1], j - k, a); L.Times(bernoulli[j], j - k + 2, b); L.Add(a, b, bernoulli[j]) END
+    END;
+    j := L.Digits(420);
+    FOR k := 1 TO Most DO      (* (-1)^(k - 1) 2 k T / (4^k (4^k - 1)) *)
+      L.Scale(one, 2 * k, a); L.Subtract(a, one, b); L.Multiply(a, b, a); L.Times(bernoulli[k], 2 * k, b); L.Divide(b, a, bernoulli[k]);
+      IF ~ODD(k) THEN L.Negate(bernoulli[k]) END
+    END;
+    L.Keep(old)
+  END
+END SetUp;
+
+PROCEDURE Bernoulli*(k: INTEGER; VAR r: Number);      (* B(2 k) *)
+BEGIN SetUp; L.Copy(bernoulli[k], r) END Bernoulli;
+
+(* The constant of Euler, by the method of Brent and McMillan. *)
+PROCEDURE Euler*(VAR r: Number);
+VAR a, b, u, v: Number; n, k, old: INTEGER;
+BEGIN
+  old := L.limbs; L.Keep(old + old DIV 2 + 3); n := 5 * old + 8; L.FromInt(n, a); L.Ln(a, a); L.Negate(a); L.Copy(a, u); L.FromInt(1, b); L.FromInt(1, v); k := 0;
+  REPEAT
+    INC(k); L.Times(b, n * n, b); L.Over(b, k * k, b); L.Times(a, n * n, a); L.Over(a, k, a); L.Add(a, b, a); L.Over(a, k, a); L.Add(u, a, u); L.Add(v, b, v)
+  UNTIL (k > n) & (L.Top(b) < L.Top(v) - old - 2);
+  L.Keep(old); L.Divide(u, v, r)
+END Euler;
+
+(* zeta(s) for s >= 2, by the formula of Euler and Maclaurin. *)
+PROCEDURE Zeta*(s: INTEGER; VAR r: Number);
+VAR t, u, f, p, n: Number; k, m, i, old: INTEGER;
+
+  PROCEDURE Raised(x, s: INTEGER; VAR r: Number);      (* x^-s *)
+  VAR i: INTEGER;
+  BEGIN L.FromInt(1, r); FOR i := 1 TO s DO L.Over(r, x, r) END END Raised;
+
+BEGIN
+  SetUp; old := L.limbs; L.Keep(old + 2); m := 100; L.FromInt(0, t);
+  FOR k := 1 TO m - 1 DO Raised(k, s, u); L.Add(t, u, t) END;
+  Raised(m, s - 1, u); L.Over(u, s - 1, u); L.Add(t, u, t); Raised(m, s, u); L.Scale(u, -1, u); L.Add(t, u, t);
+  L.FromInt(s, f); L.Scale(f, -1, f); Raised(m, s + 1, p);
+  FOR i := 1 TO 60 DO
+    L.Multiply(bernoulli[i], f, u); L.Multiply(u, p, u); L.Add(t, u, t);
+    L.Times(f, (s + 2 * i - 1) * (s + 2 * i), f); L.Over(f, (2 * i + 1) * (2 * i + 2), f); L.Over(p, m * m, p)
+  END;
+  L.FromInt(0, n); L.Keep(old); L.Add(t, n, r)
+END Zeta;
+
+(* ---- The gamma function ---- *)
+
+(* The integral of t^(a - 1) e^-t up to a bound beyond which nothing is left, by its series. *)
+PROCEDURE GammaOf(x: Number; VAR r: Number);
+VAR a, m, t, s, bound: Number; old, n: INTEGER; y: REAL;
+BEGIN
+  old := L.limbs; L.Keep(old + 2); L.Copy(x, a); L.FromInt(1, m);
+  IF L.ToReal(a) < 1.0 THEN L.Divide(m, a, m); L.Add(a, one, a) END;
+  WHILE L.ToReal(a) > 40.0 DO L.Subtract(a, one, a); L.Multiply(m, a, m) END;
+  y := L.ToReal(a); n := 9 * L.limbs * 24 DIV 10 + FLOOR(3.0 * y) + 40; L.FromInt(n, bound); L.Divide(one, a, t); L.Copy(t, s); L.Copy(a, bound);
+  REPEAT L.Add(bound, one, bound); L.Times(t, n, t); L.Divide(t, bound, t); L.Add(s, t, s) UNTIL (L.Top(t) < L.Top(s) - old - 2) & (L.ToReal(bound) > FLT(n));
+  L.FromInt(n, bound); L.Ln(bound, t); L.Multiply(t, a, t); L.Subtract(t, bound, t); L.Exp(t, t); L.Multiply(s, t, s); L.Keep(old); L.Multiply(s, m, r)
+END GammaOf;
+
+(* ln Gamma(x) for x > 0: from the integral up to 400, else from the formula of Stirling. *)
+PROCEDURE LnGamma*(x: Number; VAR r: Number);
+VAR a, m, s, t, q: Number; k, old, i: INTEGER; low: REAL;
+BEGIN
+  SetUp; k := 0;
+  WHILE (k < 6) & ((keptLimbs[k] < L.limbs) OR (L.Compare(keptA[k], x) # 0)) DO INC(k) END;
+  IF k < 6 THEN L.Copy(keptL[k], r)
+  ELSE
+    i := nextKept; nextKept := (nextKept + 1) MOD 6; keptLimbs[i] := 0; L.Copy(x, keptA[i]);
+    IF L.ToReal(x) <= 400.0 THEN GammaOf(x, t); L.Ln(t, s)
+    ELSE
+      old := L.limbs; L.Keep(old + 2); L.Copy(x, a); L.FromInt(1, m); low := 9.1 * FLT(old); low := FLT(FLOOR(Larger(low, 35.0 * Math.Exp(low / 173.0))) + 1);
+      WHILE L.ToReal(a) < low DO L.Multiply(m, a, m); L.Add(a, one, a) END;
+      L.Ln(a, t); L.Scale(one, -1, s); L.Subtract(a, s, s); L.Multiply(s, t, s); L.Subtract(s, a, s);
+      L.Pi(t); L.Scale(t, 1, t); L.Ln(t, t); L.Scale(t, -1, t); L.Add(s, t, s); L.Ln(m, t); L.Subtract(s, t, s);
+      L.Copy(a, q); L.Multiply(a, a, a); k := 0;
+      REPEAT INC(k); ASSERT(k <= Most); L.Over(bernoulli[k], 2 * k * (2 * k - 1), t); L.Divide(t, q, t); L.Add(s, t, s); L.Multiply(q, a, q) UNTIL L.Top(t) < -old - 1;
+      L.Keep(old)
+    END;
+    L.Copy(s, keptL[i]); keptLimbs[i] := L.limbs; L.Copy(s, r)
+  END
+END LnGamma;
+
+PROCEDURE SinPi(x: Number; VAR r: Number);      (* sin(pi x), x reduced exactly *)
+VAR a, b: Number; k, old: INTEGER;
+BEGIN
+  old := L.Exactly(); L.Copy(x, a); b := one; L.Scale(a, -1, a);
+  IF L.Exponent(a) < 60 THEN k := L.Floor(a); L.FromInt(k, b); L.Subtract(a, b, a) ELSE L.FromInt(0, a) END;
+  L.Scale(a, 1, a); k := 0; L.Scale(one, -1, b);      (* from 0 to 2, then to a quarter turn at most *)
+  IF L.Compare(a, one) >= 0 THEN L.Subtract(a, one, a); k := 1 END;
+  IF L.Compare(a, b) > 0 THEN L.Subtract(one, a, a) END;
+  L.Keep(old); L.Pi(b); L.Multiply(a, b, a); L.Sine(a, r); IF k = 1 THEN L.Negate(r) END
+END SinPi;
+
+PROCEDURE Gamma*(x: REAL; VAR v: Value);
+VAR a, b, c: Number; old: INTEGER;
+BEGIN
+  SetUp;
+  IF IsNaN(x) THEN Plain(x, v) ELSIF x = 0.0 THEN IF L.Bits(x) < 0 THEN Plain(-L.Infinity(), v) ELSE Plain(L.Infinity(), v) END
+  ELSIF (x < 0.0) & ((x < -1.7E+308) OR IsWhole(x)) THEN Plain(L.NaN(), v) ELSIF x > 200.0 THEN Plain(L.Infinity(), v)
+  ELSIF x < -250.0 THEN IF ODD(FLOOR(x)) THEN Plain(-0.0, v) ELSE Plain(0.0, v) END
+  ELSE
+    old := L.Digits(80 + Close(x)); L.FromReal(x, a);
+    IF x > 0.0 THEN GammaOf(a, b) ELSE L.Subtract(one, a, b); GammaOf(b, b); SinPi(a, c); L.Multiply(b, c, b); L.Pi(c); L.Divide(c, b, b) END;
+    Give(b, v); L.Keep(old)
+  END
+END Gamma;
+
+PROCEDURE LogGamma*(x: REAL; VAR v: Value);
+VAR a, b, c: Number; old: INTEGER;
+BEGIN
+  SetUp;
+  IF IsNaN(x) THEN Plain(x, v) ELSIF (ABS(x) = L.Infinity()) OR (x <= 0.0) & IsWhole(x) THEN Plain(L.Infinity(), v)
+  ELSIF (x = 1.0) OR (x = 2.0) THEN Plain(0.0, v)
+  ELSE
+    old := L.Digits(100 + Close(x)); L.FromReal(x, a);
+    IF x > 0.0 THEN LnGamma(a, b)
+    ELSE SinPi(a, c); L.Abs(c, c); L.Pi(b); L.Divide(b, c, c); L.Ln(c, c); L.Subtract(one, a, b); LnGamma(b, b); L.Subtract(c, b, b)
+    END;
+    Give(b, v); L.Keep(old)
+  END
+END LogGamma;
+
+(* The first or second derivative of ln Gamma at x > 0, from differences. *)
+PROCEDURE Difference(x: Number; order: INTEGER; VAR r: Number);
+VAR a, b, h, t, u: Number; k, old: INTEGER;
+BEGIN
+  old := L.limbs;
+  IF L.ToReal(x) > 5000.0 THEN
+    k := L.Digits(120); L.Copy(x, a); L.Multiply(a, a, h);
+    IF order = 1 THEN L.Ln(a, b); L.Scale(a, 1, t); L.Divide(one, t, t); L.Subtract(b, t, b)
+    ELSE L.Divide(one, a, b); L.Scale(h, 1, t); L.Divide(one, t, t); L.Add(b, t, b)
+    END;
+    L.Copy(h, u); IF order = 2 THEN L.Multiply(u, a, u) END;
+    FOR k := 1 TO 29 DO
+      IF order = 1 THEN L.Over(bernoulli[k], -2 * k, t) ELSE L.Copy(bernoulli[k], t) END; L.Divide(t, u, t); L.Add(b, t, b); L.Multiply(u, h, u)
+    END
+  ELSE
+    k := L.Digits(340); L.Copy(x, a); L.Scale(one, -300, h); IF L.ToReal(a) < 1.0 THEN L.Multiply(h, a, h) END;
+    L.Add(a, h, b); LnGamma(b, b); L.Subtract(a, h, t); LnGamma(t, t);
+    IF order = 1 THEN L.Subtract(b, t, b); L.Scale(h, 1, h); L.Divide(b, h, b)
+    ELSE L.Add(b, t, b); LnGamma(a, t); L.Scale(t, 1, t); L.Subtract(b, t, b); L.Divide(b, h, b); L.Divide(b, h, b)
+    END
+  END;
+  L.Keep(old); L.Copy(b, r)
+END Difference;
+
+PROCEDURE Digamma*(x: REAL; VAR v: Value);
+VAR a, b, c, d: Number; old: INTEGER;
+BEGIN
+  SetUp;
+  IF IsNaN(x) THEN Plain(x, v) ELSIF x = 0.0 THEN IF L.Bits(x) < 0 THEN Plain(L.Infinity(), v) ELSE Plain(-L.Infinity(), v) END
+  ELSIF (x < 0.0) & ((x < -1.7E+308) OR IsWhole(x)) THEN Plain(L.NaN(), v) ELSIF x = L.Infinity() THEN Plain(x, v)
+  ELSE
+    old := L.Digits(100 + Close(x)); L.FromReal(x, a);
+    IF ABS(x) < 1.0E-60 THEN L.Divide(one, a, b); Euler(c); L.Add(b, c, b); L.Negate(b)
+    ELSIF x > 0.0 THEN Difference(a, 1, b)
+    ELSE
+      L.Subtract(one, a, b); Difference(b, 1, b); SinPi(a, c); L.Scale(one, -1, d); L.Add(a, d, d); SinPi(d, d); L.Divide(d, c, c); L.Pi(d); L.Multiply(c, d, c); L.Subtract(b, c, b)
+    END;
+    Give(b, v); L.Keep(old)
+  END
+END Digamma;
+
+PROCEDURE Trigamma*(x: REAL; VAR v: Value);
+VAR a, b, c, d: Number; old: INTEGER;
+BEGIN
+  SetUp;
+  IF IsNaN(x) OR (x = -L.Infinity()) THEN Plain(L.NaN(), v) ELSIF x = L.Infinity() THEN Plain(0.0, v)
+  ELSIF (x <= 0.0) & IsWhole(x) THEN Plain(L.Infinity(), v)
+  ELSE
+    old := L.Digits(100 + 2 * Close(x)); L.FromReal(x, a);
+    IF ABS(x) < 1.0E-60 THEN L.Multiply(a, a, b); L.Divide(one, b, b)
+    ELSIF x > 0.0 THEN Difference(a, 2, b)
+    ELSE L.Subtract(one, a, b); Difference(b, 2, b); SinPi(a, c); L.Pi(d); L.Divide(d, c, c); L.Multiply(c, c, c); L.Subtract(c, b, b)
+    END;
+    Give(b, v); L.Keep(old)
+  END
+END Trigamma;
+
+(* ln B(a, b), with digits for what its large terms cancel. *)
+PROCEDURE LnBeta*(a, b: Number; VAR r: Number);
+VAR x, y, z: Number; old: INTEGER; big, small: REAL;
+BEGIN
+  SetUp; old := L.limbs; IF L.Compare(a, b) > 0 THEN L.Copy(a, x); L.Copy(b, y) ELSE L.Copy(b, x); L.Copy(a, y) END; big := L.ToReal(x); small := L.ToReal(y);
+  L.Keep(old + 5); IF big > 1.0 THEN L.Keep(L.limbs + FLOOR(Math.Log(big) / 20.0)) END;
+  L.Keep(L.limbs + Lost(small) DIV 9 + Lost(big) DIV 9);
+  L.Add(x, y, z); LnGamma(z, z); LnGamma(x, x); LnGamma(y, y); L.Add(x, y, x); L.Subtract(x, z, z);
+  L.Keep(old); L.Copy(z, r)
+END LnBeta;
+
+PROCEDURE IsValid(a: REAL): BOOLEAN;
+BEGIN RETURN (a > 0.0) & (a < L.Infinity()) END IsValid;
+
+PROCEDURE Beta*(a, b: REAL; log: BOOLEAN; VAR v: Value);
+VAR r, x, y: Number; old: INTEGER;
+BEGIN
+  IF ~IsValid(a) OR ~IsValid(b) THEN Plain(L.NaN(), v)
+  ELSE old := L.Digits(80); L.FromReal(a, x); L.FromReal(b, y); LnBeta(x, y, r); IF ~log THEN L.Exp(r, r) END; IF log & (a = 1.0) & (b = 1.0) THEN L.FromInt(0, r) END; Give(r, v); L.Keep(old)
+  END
+END Beta;
+
+(* ---- Error and incomplete functions ---- *)
+
+(* erf(x) and 1 - erf(x) by the alternating series, right to 1e-330 for |x| up to 30. *)
+PROCEDURE ErfParts*(x: Number; VAR p, q: Number);
+VAR t, s, u, z: Number; k, old: INTEGER; y: REAL;
+BEGIN
+  SetUp; y := L.ToReal(x); old := L.Digits(400 + FLOOR(y * y)); L.Copy(x, t); L.Copy(x, s); L.Multiply(x, x, z); k := 0;
+  WHILE (L.Sign(t) # 0) & ((L.Top(t) > L.Top(x) - L.limbs) OR (FLT(k) < y * y)) DO INC(k); L.Multiply(t, z, t); L.Over(t, -k, t); L.Over(t, 2 * k + 1, u); L.Add(s, u, s) END;
+  L.Scale(s, 1, s); L.Pi(u); L.Sqrt(u, u); L.Divide(s, u, s); L.Copy(s, p); L.Subtract(one, s, q); L.Keep(old)
+END ErfParts;
+
+PROCEDURE Erf*(x: REAL; upper: BOOLEAN; VAR v: Value);
+VAR a, p, q: Number;
+BEGIN
+  IF IsNaN(x) THEN Plain(x, v)
+  ELSIF ABS(x) > 30.0 THEN IF upper THEN IF x > 0.0 THEN Plain(0.0, v) ELSE Plain(2.0, v) END ELSIF x > 0.0 THEN Plain(1.0, v) ELSE Plain(-1.0, v) END
+  ELSIF x = 0.0 THEN IF upper THEN Give(one, v) ELSE Plain(x, v) END
+  ELSE L.FromReal(x, a); ErfParts(a, p, q); IF upper THEN Give(q, v) ELSE Give(p, v) END
+  END
+END Erf;
+
+(* e^a, or 0 when that is far below the REALs. *)
+PROCEDURE SafeExp*(a: Number; VAR r: Number);
+BEGIN IF (L.Sign(a) < 0) & (L.Exponent(a) > 30) THEN L.FromInt(0, r) ELSE L.Exp(a, r) END END SafeExp;
+
+(* For large parameters. On the scale u = ln x, or ln(x / (1 - x)) for the beta function, the
+   density is e^(a u - e^u), or e^(a u) / (1 + e^u)^(a + b), over a constant e^front. *)
+PROCEDURE LogDensity(beta: BOOLEAN; a, b, u: Number; VAR r: Number);
+VAR t, e: Number;
+BEGIN L.Exp(u, e); IF beta THEN L.Add(e, one, e); L.Ln(e, e); L.Add(a, b, t); L.Multiply(e, t, e) END; L.Multiply(a, u, t); L.Subtract(t, e, r) END LogDensity;
+
+(* The integral of the density from u away from its top: up, or down. The places are
+   u + w y with y = e^(v - e^-v) for equal steps of v, which gives each step twice the digits
+   of one twice as long. About 60 digits are right. *)
+PROCEDURE Side(beta: BOOLEAN; a, b, u, front: Number; up: BOOLEAN; VAR part: Number);
+CONST Steps = 32;
+VAR x, slope, w, at, y, f, t, sum: Number; k, old, i: INTEGER; done: BOOLEAN;
+BEGIN
+  old := L.limbs; i := L.Digits(81 + FLOOR(Math.Log(Larger(L.ToReal(a), L.ToReal(b))) / 2.3)); L.Exp(u, x);
+  IF beta THEN L.Add(x, one, t); L.Divide(x, t, x); L.Add(a, b, w); L.Multiply(w, x, w); L.Subtract(a, w, slope); L.Subtract(one, x, t); L.Multiply(w, t, w)
+  ELSE L.Subtract(a, x, slope); L.Copy(x, w)
+  END;
+  L.Sqrt(w, w); L.Abs(slope, slope); L.Add(w, slope, w); L.Divide(one, w, w);      (* the width *)
+  LogDensity(beta, a, b, u, at); L.FromInt(0, sum); k := -5 * Steps;
+  REPEAT
+    L.FromInt(-k, t); L.Over(t, Steps, t); L.Exp(t, f); L.Add(t, f, y); L.Negate(y); L.Exp(y, y); L.Add(f, one, f); L.Multiply(f, y, f);      (* f = y (1 + e^-v) *)
+    L.Multiply(y, w, t); IF ~up THEN L.Negate(t) END; L.Add(u, t, t); LogDensity(beta, a, b, t, t); L.Subtract(t, at, t);
+    done := (k > 0) & (L.ToReal(t) < -170.0); SafeExp(t, t); L.Multiply(t, f, t); L.Add(sum, t, sum); INC(k)
+  UNTIL done;
+  L.Multiply(sum, w, sum); L.Over(sum, Steps, sum); L.Subtract(at, front, t); SafeExp(t, t); L.Multiply(sum, t, part); L.Keep(old)
+END Side;
+
+(* The incomplete gamma function and the rest to 1, for x > 0: both right to 1e-330, or to 60
+   digits of the smaller one where a is Large. *)
+PROCEDURE GammaParts*(shape, x: Number; VAR p, q: Number);
+VAR s, t, u, z, c: Number; k, old: INTEGER; a, y: REAL;
+BEGIN
+  SetUp; y := L.ToReal(x); a := L.ToReal(shape);
+  IF y > 40.0 * a + 3000.0 THEN L.FromInt(1, p); L.FromInt(0, q)
+  ELSIF (a >= Large) & (y > 0.0) THEN
+    old := L.Digits(80 + FLOOR(Math.Log(a))); L.Copy(shape, z); L.Ln(x, u); LnGamma(z, t); L.Copy(z, c); Side(FALSE, z, c, u, t, L.Compare(x, z) > 0, s); L.Subtract(one, s, c);
+    IF L.Compare(x, z) > 0 THEN L.Copy(s, q); L.Copy(c, p) ELSE L.Copy(s, p); L.Copy(c, q) END; L.Keep(old)
+  ELSE
+    IF (a > 700.0) OR (y > 1500.0) THEN      (* all terms positive *)
+      old := L.Digits(410); L.Copy(shape, z); L.Divide(one, z, t); L.Copy(t, s); L.Copy(z, c);
+      REPEAT L.Add(c, one, c); L.Multiply(t, x, t); L.Divide(t, c, t); L.Add(s, t, s) UNTIL L.Top(t) < L.Top(s) - L.limbs;
+      L.Ln(x, u); L.Multiply(u, z, u); L.Subtract(u, x, u); LnGamma(z, t); L.Subtract(u, t, u)
+    ELSE                      (* the alternating series *)
+      old := L.Digits(400 + FLOOR(0.9 * y) + Lost(a)); L.Copy(shape, z); L.FromInt(1, t); L.Divide(one, z, s); L.Copy(z, c); k := 0;
+      REPEAT INC(k); L.Add(c, one, c); L.Multiply(t, x, t); L.Over(t, -k, t); L.Divide(t, c, u); L.Add(s, u, s) UNTIL (FLT(k) > y) & (L.Top(u) < L.Top(s) - L.limbs);
+      L.Ln(x, u); L.Multiply(u, z, u); LnGamma(z, t); L.Subtract(u, t, u)
+    END;
+    SafeExp(u, u); L.Multiply(s, u, s); L.Copy(s, p); L.Subtract(one, s, q); L.Keep(old)
+  END
+END GammaParts;
+
+PROCEDURE GammaShare*(a: REAL; x: Number; upper: BOOLEAN; VAR v: Value);      (* x >= 0 *)
+VAR p, q: Number;
+BEGIN
+  IF L.Sign(x) = 0 THEN IF upper THEN Plain(1.0, v) ELSE Plain(0.0, v) END
+  ELSE L.FromReal(a, p); GammaParts(p, x, p, q); IF upper THEN Give(q, v) ELSE Give(p, v) END
+  END
+END GammaShare;
+
+PROCEDURE GammaPQ*(a, x: REAL; upper: BOOLEAN; VAR v: Value);
+VAR y: Number;
+BEGIN
+  IF ~IsValid(a) OR ~(x >= 0.0) THEN Plain(L.NaN(), v)
+  ELSIF x = L.Infinity() THEN IF upper THEN Plain(0.0, v) ELSE Plain(1.0, v) END
+  ELSE L.FromReal(x, y); GammaShare(a, y, upper, v)
+  END
+END GammaPQ;
+
+(* The incomplete beta function and the rest to 1, for 0 < x < 1. rest is 1 - x. *)
+PROCEDURE BetaParts*(a, b, x, rest: Number; VAR p, q: Number);
+VAR y, z, m, n, s, t, u, c: Number; k, old: INTEGER; flip, sure: BOOLEAN; near: REAL;
+BEGIN
+  SetUp; sure := FALSE; old := L.limbs; k := L.Digits(420 + Lost(L.ToReal(a)) + Lost(L.ToReal(b))); L.Copy(a, m); L.Copy(b, n); L.Add(m, n, t); L.Multiply(t, x, t); flip := L.Compare(t, m) > 0;
+  IF (L.ToReal(a) >= Large) & (L.ToReal(b) >= Large) THEN
+    k := L.Digits(81 + FLOOR(Math.Log(Larger(L.ToReal(a), L.ToReal(b))))); L.Ln(x, u); L.Ln(rest, t); L.Subtract(u, t, u); LnBeta(a, b, t); Side(TRUE, a, b, u, t, flip, s); L.Subtract(one, s, t)
+  ELSE
+  L.Copy(x, y); L.Copy(rest, z); IF flip THEN L.Copy(rest, y); L.Copy(x, z); L.Copy(m, t); L.Copy(n, m); L.Copy(t, n) END;
+  IF (L.ToReal(y) > 0.9) & (L.ToReal(n) < 1000.0) THEN      (* the alternating series from the other end *)
+    flip := ~flip; near := L.ToReal(z) * L.ToReal(m); sure := (near > L.ToReal(n)) & (near - L.ToReal(n) * (1.0 + Math.Log(near + 1.0) - Math.Log(L.ToReal(n))) > 1000.0);
+    IF sure THEN near := 0.0 END;      (* what is left is below 1e-430: no series then *)
+    k := L.Digits(420 + Lost(L.ToReal(m)) + Lost(L.ToReal(n)) + FLOOR(0.9 * near)); L.FromInt(1, t); L.Divide(one, n, s); L.Copy(n, c); k := 0;
+    IF ~sure THEN REPEAT
+      INC(k); L.FromInt(k, u); L.Subtract(u, m, u); L.Multiply(t, u, t); L.Multiply(t, z, t); L.Over(t, k, t); L.Add(c, one, c); L.Divide(t, c, u); L.Add(s, u, s)
+    UNTIL (L.Sign(u) = 0) OR (FLT(k) > near) & (L.Top(u) < L.Top(s) - L.limbs) END;
+    L.Ln(z, u); L.Multiply(u, n, u)
+  ELSE
+    L.FromInt(1, t); L.FromInt(1, s); L.Add(m, n, u); L.Copy(m, c);
+    REPEAT L.Multiply(t, y, t); L.Multiply(t, u, t); L.Add(c, one, c); L.Divide(t, c, t); L.Add(s, t, s); L.Add(u, one, u) UNTIL L.Top(t) < L.Top(s) - L.limbs;
+    L.Divide(s, m, s); L.Ln(y, u); L.Multiply(u, m, u); L.Ln(z, t); L.Multiply(t, n, t); L.Add(u, t, u)
+  END;
+  IF sure THEN L.FromInt(1, s) ELSE LnBeta(a, b, t); L.Subtract(u, t, u); SafeExp(u, u); L.Multiply(s, u, s) END; L.Subtract(one, s, t)
+  END;
+  IF flip THEN L.Copy(t, p); L.Copy(s, q) ELSE L.Copy(s, p); L.Copy(t, q) END; L.Keep(old)
+END BetaParts;
+
+(* The same for x = w / (1 + w). *)
+PROCEDURE OddsParts*(a, b, w: Number; VAR p, q: Number);
+VAR x, y, t: Number; old: INTEGER;
+BEGIN SetUp; old := L.Digits(420); L.Add(one, w, t); L.Divide(w, t, x); L.Divide(one, t, y); BetaParts(a, b, x, y, p, q); L.Keep(old) END OddsParts;
+
+PROCEDURE BetaPQ*(a, b, x: REAL; upper: BOOLEAN; VAR v: Value);
+VAR y, z, p, q, m, n: Number; old: INTEGER;
+BEGIN
+  SetUp;
+  IF ~IsValid(a) OR ~IsValid(b) OR ~(x >= 0.0) OR (x > 1.0) THEN Plain(L.NaN(), v)
+  ELSIF (x = 0.0) OR (x = 1.0) THEN IF (x = 0.0) = upper THEN Plain(1.0, v) ELSE Plain(0.0, v) END
+  ELSE
+    old := L.Exactly(); L.FromReal(x, y); L.Subtract(one, y, z);
+    IF (b >= 1.0E+40) & (a <= 1.0E+5) THEN L.FromReal(b, z); L.Multiply(y, z, y); L.Keep(old); GammaShare(a, y, upper, v)      (* what is left out is about a^2 / b *)
+    ELSE L.Keep(old); L.FromReal(a, m); L.FromReal(b, n); BetaParts(m, n, y, z, p, q); IF upper THEN Give(q, v) ELSE Give(p, v) END
+    END
+  END
+END BetaPQ;
+
+(* ---- Inverses ---- *)
+
+(* ln of the smaller part at t, where x = e^t, or x / (1 - x) = e^t for the beta function,
+   and how fast the part itself grows with t. *)
+PROCEDURE Evaluate(VAR s: Solution; t: Number; second: BOOLEAN; VAR part, slope: Number);
+VAR x, p, q, m, u: Number;
+BEGIN
+  L.Exp(t, x); L.Multiply(s.a, t, u);
+  IF ~s.beta THEN GammaParts(s.a, x, p, q); L.Subtract(u, x, u)
+  ELSE
+    OddsParts(s.a, s.b, x, p, q); L.Add(s.a, s.b, m); L.Add(x, one, x); L.Ln(x, x); L.Multiply(x, m, x); L.Subtract(u, x, u)
+  END;
+  L.Subtract(u, s.front, u); SafeExp(u, slope); IF second THEN L.Copy(q, part) ELSE L.Copy(p, part) END
+END Evaluate;
+
+(* The method of Newton on the logarithm of the part, which is concave in t. *)
+PROCEDURE Solve(VAR s: Solution; goal: Number; falling: BOOLEAN; VAR t: Number);
+VAR g, p, h, slope, d, limit: Number; count: INTEGER; small, exact, lost: BOOLEAN; size: REAL;
+BEGIN
+  L.Ln(goal, g); L.FromInt(2, limit); L.FromInt(0, d); count := 0;      (* a longer step could lead where the part is 0 *)
+  size := L.ToReal(s.a); IF s.beta THEN size := Smaller(size, L.ToReal(s.b)) END;      (* the answer matters to a part of the width, 1 / sqrt(size) *)
+  exact := (L.ToReal(s.a) >= Large) & (~s.beta OR (L.ToReal(s.b) >= Large));
+  REPEAT
+    INC(count); ASSERT(count < 1000); Evaluate(s, t, falling, p, slope); lost := L.Sign(p) <= 0; small := FALSE;
+    IF ~lost THEN L.Ln(p, h); lost := ~exact & (count > 1) & (L.ToReal(h) < -870.0) END;
+    IF lost THEN      (* 1 less the other part has no digits there: half the last step back *)
+      ASSERT(count > 1); L.Scale(d, -1, d); IF falling THEN L.Subtract(t, d, t) ELSE L.Add(t, d, t) END
+    ELSE
+      L.Subtract(h, g, d); L.Multiply(d, p, d); L.Divide(d, slope, d);
+      IF L.Compare(d, limit) > 0 THEN L.Copy(limit, d) ELSE L.Negate(d); IF L.Compare(d, limit) > 0 THEN L.Copy(limit, d) END; L.Negate(d) END;
+      small := ABS(L.ToReal(d)) < 1.0E-24 / Math.Sqrt(1.0 + size); IF falling THEN L.Add(t, d, t) ELSE L.Subtract(t, d, t) END
+    END
+  UNTIL small
+END Solve;
+
+(* x with P(a, x) = p, or Q(a, x) = p if upper. The start may be rough. *)
+PROCEDURE InverseGamma*(a, p: REAL; upper: BOOLEAN; VAR v: Value);
+VAR low, high, m, t, lead: Number; old: INTEGER; s: Solution; h, z: REAL;
+BEGIN
+  SetUp;
+  IF ~IsValid(a) OR ~(p >= 0.0) OR (p > 1.0) THEN Plain(L.NaN(), v)
+  ELSIF (p = 0.0) OR (p = 1.0) THEN IF (p = 0.0) # upper THEN Plain(0.0, v) ELSE Plain(L.Infinity(), v) END
+  ELSE
+    old := L.Digits(90 + 2 * Ahead(a) + Lost(a) + Lost(1.0 - p)); L.FromReal(p, low); L.Keep(L.limbs + Lost(p) DIV 9); L.Subtract(one, low, high); IF upper THEN L.Copy(low, t); L.Copy(high, low); L.Copy(t, high) END;
+    L.FromReal(a, m); s.beta := FALSE; L.Copy(m, s.a); LnGamma(m, s.front); L.FromInt(0, lead);
+    IF a < 400.0 THEN L.Ln(low, lead); L.Add(lead, s.front, lead); L.Ln(m, t); L.Add(lead, t, lead); L.Divide(lead, m, lead) END; h := L.ToReal(lead);
+    IF h < -100.0 THEN IF h > -100000.0 THEN L.Exp(lead, t); Give(t, v) ELSE Plain(0.0, v) END
+    ELSE
+      IF L.ToReal(low) <= 0.5 THEN
+        L.FromReal(1.0 / Larger(a, 1.0E-300), t); L.Sqrt(t, t); L.Scale(t, 3, t); L.Ln(m, lead); L.Subtract(lead, t, t); IF (a < 400.0) & (h > L.ToReal(t)) THEN L.FromReal(h, t) END; Solve(s, low, FALSE, t)
+      ELSE L.Ln(high, t); z := -L.ToReal(t); IF a < 1.0E-10 THEN z := Larger(z + Math.Log(a), 0.0) END; L.FromReal(z + Math.Sqrt(a) * Math.Sqrt(2.0 * z) + 1.0, t); L.Add(t, m, t); L.Ln(t, t); Solve(s, high, TRUE, t)
+      END;
+      L.Exp(t, t); Give(t, v)
+    END;
+    L.Keep(old)
+  END
+END InverseGamma;
+
+(* x / (1 - x) for the x with I(x; a, b) = p, or 1 - I = p if upper. 0 < p < 1. *)
+PROCEDURE InverseOdds*(m, n: Number; p: REAL; upper: BOOLEAN; VAR w: Number);
+VAR low, high, t, lead, far: Number; old: INTEGER; s: Solution; a, b, h, z: REAL;
+BEGIN
+  SetUp; a := L.ToReal(m); b := L.ToReal(n); old := L.Digits(90 + 2 * Ahead(a) + 2 * Ahead(b) + Lost(a) + Lost(b) + Lost(p)); L.FromReal(p, low); L.Subtract(one, low, high); IF upper THEN L.Copy(low, t); L.Copy(high, low); L.Copy(t, high) END;
+  s.beta := TRUE; L.Copy(m, s.a); L.Copy(n, s.b); LnBeta(m, n, s.front);
+  L.Ln(low, lead); L.Add(lead, s.front, lead); L.Ln(m, t); L.Add(lead, t, lead); L.Divide(lead, m, lead);
+  L.Ln(high, far); L.Add(far, s.front, far); L.Ln(n, t); L.Add(far, t, far); L.Divide(far, n, far);
+  h := L.ToReal(lead); z := L.ToReal(far);
+  (* The leading term alone is right where (a + b) x, or (a + b) (1 - x), is tiny. *)
+  IF h < -100.0 - Math.Log(1.0 + a + b) THEN IF h > -100000.0 THEN L.Exp(lead, w) ELSE L.Scale(one, -144000, w) END      (* a REAL is 0 there *)
+  ELSIF z < -100.0 - Math.Log(1.0 + a + b) THEN L.Negate(far); IF z > -100000.0 THEN L.Exp(far, w) ELSE L.Scale(one, 144000, w) END
+  ELSE
+    L.Divide(m, n, t); L.Ln(t, t);
+    IF L.ToReal(low) <= 0.5 THEN IF (h > L.ToReal(t)) & (h < 1.0E+300) THEN L.FromReal(h, t) END; Solve(s, low, FALSE, t)
+    ELSE IF (z < 1.0E+300) & ((-z < L.ToReal(t)) OR (a < 1.0E-10)) THEN L.FromReal(-z, t) END; Solve(s, high, TRUE, t)
+    END;
+    L.Exp(t, w)
+  END;
+  L.Keep(old)
+END InverseOdds;
+
+PROCEDURE InverseBeta*(a, b, p: REAL; upper: BOOLEAN; VAR v: Value);
+VAR w, t, m, n: Number; old: INTEGER;
+BEGIN
+  SetUp;
+  IF ~IsValid(a) OR ~IsValid(b) OR ~(p >= 0.0) OR (p > 1.0) THEN Plain(L.NaN(), v)
+  ELSIF (p = 0.0) OR (p = 1.0) THEN IF (p = 0.0) # upper THEN Plain(0.0, v) ELSE Plain(1.0, v) END
+  ELSIF (b >= 1.0E+40) & (a <= 1.0E+5) THEN InverseGamma(a, p, upper, v); old := L.Digits(80); L.FromReal(b, w); L.Divide(v.long, w, t); Give(t, v); L.Keep(old)
+  ELSE old := L.Digits(80); L.FromReal(a, m); L.FromReal(b, n); InverseOdds(m, n, p, upper, w); L.Add(one, w, t); L.Divide(w, t, t); Give(t, v); L.Keep(old)
+  END
+END InverseBeta;
+
+(* z with the chance t below it under the normal curve. *)
+PROCEDURE NormalPoint*(t: REAL; VAR z: Number);
+VAR v: Value; small: REAL; old: INTEGER;
+BEGIN
+  IF t = 0.5 THEN L.FromInt(0, z)
+  ELSE
+    old := L.Digits(80); small := t; IF t > 0.5 THEN small := 1.0 - t END;
+    InverseGamma(0.5, 2.0 * small, TRUE, v); L.Scale(v.long, 1, z); L.Sqrt(z, z); IF t < 0.5 THEN L.Negate(z) END; L.Keep(old)
+  END
+END NormalPoint;
+
+PROCEDURE InverseErf*(y: REAL; VAR v: Value);
+VAR t: Number; old: INTEGER;
+BEGIN
+  SetUp;
+  IF ~(ABS(y) <= 1.0) THEN Plain(L.NaN(), v) ELSIF y = 0.0 THEN Plain(y, v) ELSIF ABS(y) = 1.0 THEN Plain(y * L.Infinity(), v)
+  ELSE
+    old := L.Digits(80);
+    IF ABS(y) < 1.0E-30 THEN L.Pi(t); L.Sqrt(t, t); L.Scale(t, -1, t); L.FromReal(ABS(y), v.long); L.Multiply(t, v.long, t)
+    ELSE InverseGamma(0.5, ABS(y), FALSE, v); L.Sqrt(v.long, t)
+    END;
+    IF y < 0.0 THEN L.Negate(t) END; Give(t, v); L.Keep(old)
+  END
+END InverseErf;
+
+PROCEDURE InverseErfc*(q: REAL; VAR v: Value);
+VAR t: Number; old: INTEGER;
+BEGIN
+  IF ~(q >= 0.0) OR (q > 2.0) THEN Plain(L.NaN(), v) ELSIF q = 0.0 THEN Plain(L.Infinity(), v) ELSIF q = 2.0 THEN Plain(-L.Infinity(), v)
+  ELSIF q >= 0.5 THEN InverseErf(1.0 - q, v)
+  ELSE old := L.Digits(80); InverseGamma(0.5, q, TRUE, v); L.Sqrt(v.long, t); Give(t, v); L.Keep(old)
+  END
+END InverseErfc;
+
+(* ---- Bessel functions, from their ascending series ---- *)
+
+(* J for alternating signs, I for equal ones. h = x / 2 > 0. *)
+PROCEDURE First(n: INTEGER; h: Number; turn: BOOLEAN; VAR r: Number);
+VAR q, t, s: Number; k: INTEGER; y: REAL;
+BEGIN
+  L.Multiply(h, h, q); IF turn THEN L.Negate(q) END; L.FromInt(1, t); FOR k := 1 TO n DO L.Multiply(t, h, t); L.Over(t, k, t) END; L.Copy(t, s); k := 0; y := L.ToReal(h);
+  REPEAT INC(k); L.Multiply(t, q, t); L.Over(t, k * (n + k), t); L.Add(s, t, s) UNTIL (FLT(k) > y) & (L.Top(t) < L.Top(s) - L.limbs);
+  L.Copy(s, r)
+END First;
+
+(* Y for alternating signs, K for equal ones (DLMF 10.8.1 and 10.31.1). *)
+PROCEDURE Second(n: INTEGER; h: Number; turn: BOOLEAN; VAR r: Number);
+VAR q, l, a, t, s, g, u: Number; k: INTEGER; y: REAL;
+BEGIN
+  L.Multiply(h, h, q); L.Ln(h, l); L.FromInt(0, a);
+  IF n > 0 THEN
+    L.Divide(one, h, t); FOR k := 1 TO n - 1 DO L.Times(t, k, t); L.Divide(t, h, t) END; L.Copy(t, a);
+    FOR k := 1 TO n - 1 DO L.Multiply(t, q, t); IF ~turn THEN L.Negate(t) END; L.Over(t, k * (n - k), t); L.Add(a, t, a) END
+  END;
+  Euler(g); L.Scale(g, 1, g); L.Negate(g); FOR k := 1 TO n DO L.Over(one, k, u); L.Add(g, u, g) END;
+  L.FromInt(1, t); FOR k := 1 TO n DO L.Multiply(t, h, t); L.Over(t, k, t) END; L.Multiply(g, t, s); k := 0; y := L.ToReal(h); IF turn THEN L.Negate(q) END;
+  REPEAT
+    INC(k); L.Over(one, k, u); L.Add(g, u, g); L.Over(one, n + k, u); L.Add(g, u, g); L.Multiply(t, q, t); L.Over(t, k * (n + k), t); L.Multiply(g, t, u); L.Add(s, u, s)
+  UNTIL (FLT(k) > y) & (L.Top(u) < L.Top(s) - L.limbs);
+  First(n, h, turn, t); L.Multiply(t, l, t);
+  IF turn THEN L.Scale(t, 1, t); L.Subtract(t, a, t); L.Subtract(t, s, t); L.Pi(u); L.Divide(t, u, r)
+  ELSE L.Scale(a, -1, a); L.Scale(s, -1, s); L.Subtract(s, t, s); IF ODD(n) THEN L.Negate(s) END; L.Add(a, s, r)
+  END
+END Second;
+
+(* kind is J, Y, I or K. *)
+PROCEDURE Bessel*(kind: CHAR; n: INTEGER; x: REAL; VAR v: Value);
+VAR h, r: Number; old, digits: INTEGER; negative, odd: BOOLEAN; inf: REAL;
+BEGIN
+  SetUp; inf := L.Infinity(); odd := ODD(n); negative := (n < 0) & odd & ((kind = "J") OR (kind = "Y")); n := ABS(n); v.plain := FALSE;
+  IF IsNaN(x) THEN Plain(x, v)
+  ELSIF kind = "J" THEN
+    IF x = 0.0 THEN IF n = 0 THEN Plain(1.0, v) ELSIF negative THEN Plain(-0.0, v) ELSE Plain(0.0, v) END
+    ELSIF ABS(x) = inf THEN IF negative # ((x < 0.0) & odd) THEN Plain(-0.0, v) ELSE Plain(0.0, v) END
+    END
+  ELSIF kind = "I" THEN
+    IF x = 0.0 THEN IF n = 0 THEN Plain(1.0, v) ELSE Plain(0.0, v) END
+    ELSIF ABS(x) > 1.0E+5 THEN IF (x > 0.0) OR ~odd THEN Plain(inf, v) ELSE Plain(-inf, v) END
+    END
+  ELSIF x < 0.0 THEN Plain(L.NaN(), v)
+  ELSIF x = 0.0 THEN IF (kind = "K") OR negative THEN Plain(inf, v) ELSE Plain(-inf, v) END
+  ELSIF kind = "K" THEN IF x > 1.0E+4 THEN Plain(0.0, v) END
+  ELSIF x = inf THEN IF negative THEN Plain(-0.0, v) ELSE Plain(0.0, v) END
+  END;
+  IF ~v.plain THEN
+    digits := 100; IF kind # "I" THEN digits := digits + FLOOR(0.9 * ABS(x)) END; IF (kind = "Y") OR (kind = "K") THEN digits := digits + FLOOR(0.9 * x) END;
+    old := L.Digits(digits); L.FromReal(ABS(x), h); L.Scale(h, -1, h);
+    IF (kind = "J") OR (kind = "I") THEN First(n, h, kind = "J", r); IF (x < 0.0) & odd THEN L.Negate(r) END ELSE Second(n, h, kind = "Y", r) END;
+    IF negative THEN L.Negate(r) END; Give(r, v); L.Keep(old)
+  END
+END Bessel;
+
+BEGIN known := FALSE; nextKept := 0; L.FromInt(1, one)
+END Functions.

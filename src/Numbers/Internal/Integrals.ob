@@ -1,0 +1,269 @@
+MODULE Numbers.Internal.Integrals;
+(* Private to this package; it may change in any version.
+
+   The exponential, trigonometric, scaled error and Fresnel integrals, the inverse of w e^w
+   and the zeta function, with about 28 digits, for Numbers.Special. A value too small or too
+   large for a REAL comes as r * 2^n. Callers check domains and take the signs.
+
+   Far from 0 the integrals come from one continued fraction, for z real or imaginary:
+
+     e^z z^-a Gamma(a, z) = 1 / (z + 1 - a - 1 (1 - a) / (z + 3 - a - 2 (2 - a) / (z + 5 - a - ...))). *)
+IMPORT Math, W := Numbers.Internal.Wide, K := Numbers.Internal.Kernel;
+
+CONST
+  (* BEGIN constants *)
+  EiZeroHi = 0.37250741078136663; EiZeroMid = 1.3140183414386028E-17; EiZeroLo = 6.4725688445954145E-34;
+  (* END constants *)
+  Near = 1.5;              (* up to here the exponential integrals come from their series. LIMITS.md#changes-of-formula *)
+  BesideWidth = 0.03;       (* from the zero of Ei. The terms fall like (0.03 / 0.37)^k, LIMITS.md#changes-of-formula *)
+  BesideTerms = 32;         (* so these leave less than 1e-35. LIMITS.md#terms-of-a-method *)
+  Turning = 4.0;           (* the same for an imaginary argument. LIMITS.md#changes-of-formula *)
+  Late* = 90.0;            (* from here e^x / x (1 + 1! / x + 2! / x^2 + ...) has 34 digits. LIMITS.md#changes-of-formula *)
+  LateSquare = 81.0;       (* the same for the series of Dawson's function, by x^2 *)
+  Done = 1.0E-34;  (* LIMITS.md#parts-too-small-to-count *)
+  Start = 30;              (* the terms of zeta that are added one by one. LIMITS.md#terms-of-a-method *)
+  Corrections = 16;        (* of Euler and Maclaurin. LIMITS.md#terms-of-a-method *)
+
+VAR
+  steps: ARRAY Corrections + 1 OF W.Real;      (* B(2 k) / (2 k)! *)
+
+PROCEDURE Whole(n: INTEGER; VAR r: W.Real);      (* n >= 0, exactly *)
+CONST Half = 2147483648;
+BEGIN W.Sum(FLT(n DIV Half) * FLT(Half), FLT(n MOD Half), r) END Whole;
+
+(* ---- The continued fraction ---- *)
+
+(* For z = x > 0 and c = -a. A step k is worth a factor of exp(-4 sqrt(k x)) at least, so
+   400 / x steps are enough for 34 digits. It is taken from its end, where no digits get lost. *)
+PROCEDURE Fraction(c, x: W.Real; VAR r: W.Real);
+VAR t, u, b, one: W.Real; k: INTEGER;
+BEGIN
+  W.Set(1.0, 0.0, one); k := FLOOR(400.0 / x.hi) + 10; W.Add(x, c, b); W.AddReal(b, FLT(2 * k + 1), t);
+  WHILE k > 0 DO
+    W.AddReal(c, FLT(k), u); W.MultiplyReal(u, FLT(k), u); W.Divide(u, t, u);
+    W.AddReal(b, FLT(2 * k - 1), t); W.Subtract(t, u, t); DEC(k)
+  END;
+  W.Divide(one, t, r)
+END Fraction;
+
+(* For z = -i v with v > 0, as re + i im. A step is worth exp(-4 sqrt(k v / 2)). *)
+PROCEDURE Turned(c: REAL; v: W.Real; VAR re, im: W.Real);
+VAR x, y, s, t, u: W.Real; k: INTEGER;
+BEGIN
+  k := FLOOR(800.0 / v.hi) + 10; W.Set(FLT(2 * k + 1) + c, 0.0, x); W.Negate(v, y);
+  W.Multiply(x, x, s); W.Multiply(y, y, t); W.Add(s, t, s);      (* |t|^2 *)
+  WHILE k > 0 DO
+    W.Set(FLT(k) * (FLT(k) + c), 0.0, u); W.Divide(u, s, u);
+    W.Multiply(u, x, x); W.Negate(x, x); W.AddReal(x, FLT(2 * k - 1) + c, x);
+    W.Multiply(u, y, y); W.Subtract(y, v, y); DEC(k);
+    W.Multiply(x, x, s); W.Multiply(y, y, t); W.Add(s, t, s)
+  END;
+  W.Divide(x, s, re); W.Divide(y, s, im); W.Negate(im, im)
+END Turned;
+
+(* ---- Exponential integrals ---- *)
+
+(* The integral of e^(-x t) / t^n from 1 to infinity, for n >= 1 and 0 < x < 1e15. *)
+PROCEDURE Falling*(n: INTEGER; x: W.Real; VAR r: W.Real; VAR e: INTEGER);
+VAR s, t, h, u, c: W.Real; m: INTEGER;
+BEGIN
+  Whole(n - 1, c); e := 0;
+  IF x.hi > Near THEN Fraction(c, x, s); W.Negate(x, t); W.Exp(t, t, e); W.Multiply(s, t, r)
+  ELSE
+    (* The sum of -(-x)^m / ((m - n + 1) m!), but for m = n - 1 the term is
+       (-x)^m / m! (digamma(n) - ln x). *)
+    W.Set(1.0, 0.0, t); W.Set(0.0, 0.0, s); W.Set(-W.EulerHi, -W.EulerLo, h); m := 0;
+    REPEAT
+      IF m = n - 1 THEN W.Log(x, u); W.Subtract(h, u, u); W.Multiply(u, t, u); W.Add(s, u, s)
+      ELSE W.AddReal(c, -FLT(m), u); W.Divide(t, u, u); W.Add(s, u, s)
+      END;
+      INC(m); W.Ratio(1.0, FLT(m), u); W.Add(h, u, h); W.Multiply(t, x, t); W.DivideReal(t, -FLT(m), t)
+    UNTIL 1000.0 * ABS(t.hi) <= Done * ABS(s.hi);  (* LIMITS.md#parts-too-small-to-count *)
+    r := s
+  END
+END Falling;
+
+(* Ei(x) beside its zero, where Euler + ln x and the sum cancel: the series of the integral of
+   e^t / t from the zero to x, with x - zero from a zero of three parts. *)
+PROCEDURE Beside(x: W.Real; VAR r: W.Real);
+VAR d, zero, e, g, t, sum, power: W.Real; k: INTEGER;
+BEGIN
+  W.AddReal(x, -EiZeroHi, d); W.AddReal(d, -EiZeroMid, d); W.AddReal(d, -EiZeroLo, d);
+  W.Set(EiZeroHi, EiZeroMid, zero); W.Exp(zero, e, k); W.Scale(e, k); W.Divide(e, zero, g); W.Multiply(g, d, sum); power := d;
+  FOR k := 1 TO BesideTerms DO      (* g is coefficient k of e^t / t, and e is e^zero / k! *)
+    W.DivideReal(e, FLT(k), e); W.Subtract(e, g, g); W.Divide(g, zero, g); W.Multiply(power, d, power); W.Multiply(g, power, t); W.DivideReal(t, FLT(k + 1), t); W.Add(sum, t, sum)
+  END;
+  r := sum
+END Beside;
+
+(* The integral of e^t / t from -infinity to x, its principal value, for 0 < x < 1e15. *)
+PROCEDURE Rising*(x: W.Real; VAR r: W.Real; VAR e: INTEGER);
+VAR s, t, u, sum: W.Real; k: INTEGER;
+BEGIN
+  e := 0; k := 0;
+  IF ABS(x.hi - EiZeroHi) < BesideWidth THEN Beside(x, r)
+  ELSIF x.hi <= Late THEN      (* Euler + ln x + the sum of x^k / (k k!) *)
+    W.Set(W.EulerHi, W.EulerLo, s); W.Set(1.0, 0.0, t); W.Log(x, u);
+    (* ln x and Euler have opposite signs for x < 1. The sum takes the smallest first. *)
+    W.Add(s, u, s); W.Set(0.0, 0.0, sum);
+    REPEAT INC(k); W.Multiply(t, x, t); W.DivideReal(t, FLT(k), t); W.DivideReal(t, FLT(k), u); W.Add(sum, u, sum) UNTIL (FLT(k) > x.hi) & (u.hi <= Done * sum.hi);
+    W.Add(s, sum, r)
+  ELSE
+    W.Set(1.0, 0.0, t); s := t;
+    REPEAT INC(k); W.MultiplyReal(t, FLT(k), t); W.Divide(t, x, t); W.Add(s, t, s) UNTIL (t.hi <= Done) OR (FLT(k) >= x.hi);
+    W.Divide(s, x, s); W.Exp(x, t, e); W.Multiply(s, t, r)
+  END
+END Rising;
+
+(* The integral of sin t / t from 0 to x, and Euler + ln x + that of (cos t - 1) / t, for
+   0 < x < 1e60. *)
+PROCEDURE Waves*(x: REAL; VAR sine, cosine: W.Real);
+VAR v, s, c, p, q, t, u: W.Real; k: INTEGER;
+BEGIN
+  W.Set(x, 0.0, v);
+  IF x <= Turning THEN
+    t := v; sine := v; W.Set(0.0, 0.0, cosine); k := 1;      (* t = x^k / k! with its sign *)
+    REPEAT
+      INC(k); W.Multiply(t, v, t); W.DivideReal(t, -FLT(k), t); W.DivideReal(t, FLT(k), u); W.Add(cosine, u, cosine);
+      INC(k); W.Multiply(t, v, t); W.DivideReal(t, FLT(k), t); W.DivideReal(t, FLT(k), u); W.Add(sine, u, sine)
+    UNTIL ABS(t.hi) <= Done * v.hi;
+    W.Log(v, t); W.Set(W.EulerHi, W.EulerLo, u); W.Add(t, u, t); W.Add(cosine, t, cosine)
+  ELSE
+    (* -Ci(x) + i (pi / 2 - Si(x)) = e^(i x) (p + i q) *)
+    Turned(0.0, v, p, q); W.SinCos(x, s, c);
+    W.Multiply(s, q, t); W.Multiply(c, p, u); W.Subtract(t, u, cosine);
+    W.Multiply(c, q, t); W.Multiply(s, p, u); W.Add(t, u, t); W.Set(0.5 * W.PiHi, 0.5 * W.PiLo, u); W.Subtract(u, t, sine)
+  END
+END Waves;
+
+(* ---- Integrals of e^(t^2) and its kin ---- *)
+
+(* e^(x^2) times the upper part of the error function, for 0 < x < 1e100. *)
+PROCEDURE ScaledRest*(x: REAL; VAR r: W.Real);
+VAR z, h, p, q: W.Real; n, m: INTEGER;
+BEGIN
+  W.Product(x, x, z);
+  IF x < 2.0 THEN  (* LIMITS.md#changes-of-formula *)
+    W.Set(0.5, 0.0, h); K.IncompleteGamma(h, z, p, n, q, m); W.Exp(z, z, n); W.Multiply(z, q, r); W.Scale(r, n + m)
+  ELSE W.Set(-0.5, 0.0, h); Fraction(h, z, z); W.MultiplyReal(z, x, z); W.Set(W.SqrtPiHi, W.SqrtPiLo, h); W.Divide(z, h, r)
+  END
+END ScaledRest;
+
+(* e^(-x^2) times the integral of e^(t^2) from 0 to x, for 1e-20 < x < 1e20. *)
+PROCEDURE Dawson*(x: REAL; VAR r: W.Real);
+VAR z, s, t, u: W.Real; k, n: INTEGER;
+BEGIN
+  W.Product(x, x, z); W.Set(1.0, 0.0, t); s := t; k := 0;
+  IF z.hi < LateSquare THEN      (* the sum of x^(2 k + 1) / ((2 k + 1) k!) *)
+    REPEAT INC(k); W.Multiply(t, z, t); W.DivideReal(t, FLT(k), t); W.DivideReal(t, FLT(2 * k + 1), u); W.Add(s, u, s) UNTIL (FLT(k) > z.hi) & (u.hi <= Done * s.hi);
+    W.Negate(z, z); W.Exp(z, z, n); W.Multiply(s, z, s); W.MultiplyReal(s, x, r); W.Scale(r, n)
+  ELSE                           (* 1 / (2 x) times the sum of 1 3 5 ... (2 k - 1) / (2 x^2)^k *)
+    W.Scale(z, 1);
+    REPEAT INC(k); W.MultiplyReal(t, FLT(2 * k - 1), t); W.Divide(t, z, t); W.Add(s, t, s) UNTIL (t.hi <= Done) OR (FLT(2 * k) >= z.hi);
+    W.DivideReal(s, x, r); W.Scale(r, -1)
+  END
+END Dawson;
+
+(* The integrals of sin(pi t^2 / 2) and cos(pi t^2 / 2) from 0 to x, for 0 < x < 1e40. The
+   first is sine * 2^n. *)
+PROCEDURE Fresnel*(x: REAL; VAR sine, cosine: W.Real; VAR n: INTEGER);
+VAR z, v, s, c, p, q, t, u: W.Real; k: INTEGER; y: REAL;
+BEGIN
+  W.Set(W.PiHi, W.PiLo, v); W.Scale(v, -1); n := 0;
+  IF x < 1.0E-20 THEN      (* x and v x / 3, whose square is far below the REALs for a tiny x *)
+    W.Set(x, 0.0, cosine); y := x; UNPK(y, n); W.Product(y, y, z); W.Multiply(v, z, v); W.MultiplyReal(v, y, v); W.DivideReal(v, 3.0, sine); n := 3 * n
+  ELSE
+    W.Product(x, x, z); W.Multiply(v, z, v);
+    IF v.hi <= Turning THEN
+      W.Set(1.0, 0.0, t); cosine := t; W.DivideReal(v, 3.0, sine); t := v; k := 1;      (* t = v^k / k! with its sign *)
+      REPEAT
+        INC(k); W.Multiply(t, v, t); W.DivideReal(t, -FLT(k), t); W.DivideReal(t, FLT(2 * k + 1), u); W.Add(cosine, u, cosine);
+        INC(k); W.Multiply(t, v, t); W.DivideReal(t, FLT(k), t); W.DivideReal(t, FLT(2 * k + 1), u); W.Add(sine, u, sine)
+      UNTIL ABS(t.hi) <= Done * v.hi;
+      W.MultiplyReal(sine, x, sine); W.MultiplyReal(cosine, x, cosine)
+    ELSE
+      (* The integral of e^(i pi t^2 / 2) from x on is x / 2 e^(i v) (p + i q). *)
+      Turned(-0.5, v, p, q); W.Scale(z, -1); W.SinCosPi(z, s, c); y := 0.5 * x;
+      W.Multiply(c, p, t); W.Multiply(s, q, u); W.Subtract(t, u, t); W.MultiplyReal(t, -y, t); W.AddReal(t, 0.5, cosine);
+      W.Multiply(c, q, t); W.Multiply(s, p, u); W.Add(t, u, t); W.MultiplyReal(t, -y, t); W.AddReal(t, 0.5, sine)
+    END
+  END
+END Fresnel;
+
+(* ---- The inverse of w e^w ---- *)
+
+(* The w with w e^w = x: the one from -1 up, or with lower the one from -1 down. x lies
+   strictly between -1 / e and infinity, below 0 for lower, and |x| > 1e-20 for the other. *)
+PROCEDURE Lambert*(x: REAL; lower: BOOLEAN; VAR w: W.Real);
+VAR a, l, s, t, u: W.Real; y, p: REAL; n, k: INTEGER; logs: BOOLEAN;
+BEGIN
+  W.Set(x, 0.0, a); W.Set(ABS(x), 0.0, l); W.Log(l, l);
+  (* Start from the first terms at the branch point, or from logarithms. *)
+  IF x < -0.25 THEN
+    W.Set(1.0, 0.0, t); W.Exp(t, t, n); W.Scale(t, n); W.Multiply(t, a, t); W.AddReal(t, 1.0, t);      (* 1 + e x *)
+    p := 0.0; IF t.hi > 0.0 THEN p := Math.Sqrt(2.0 * t.hi) END; IF lower THEN p := -p END; y := -1.0 + p * (1.0 + p * (-1.0 / 3.0 + p * 11.0 / 72.0))
+  ELSIF lower THEN y := l.hi - Math.Log(-l.hi)
+  ELSIF x < 3.0 THEN y := Math.Log(1.0 + x); IF x < 0.0 THEN y := x * (1.0 - x) END
+  ELSE y := l.hi - Math.Log(l.hi)
+  END;
+  logs := (x > 3.0) OR lower & (x > -0.25); W.Set(y, 0.0, w); k := 0;  (* LIMITS.md#changes-of-formula *)
+  REPEAT      (* the method of Newton *)
+    INC(k);
+    IF logs THEN      (* ln |w| + w = ln |x|, with the slope (1 + w) / w *)
+      s := w; IF lower THEN W.Negate(s, s) END; W.Log(s, s); W.Add(s, w, s); W.Subtract(s, l, s); W.Multiply(s, w, s)
+    ELSE              (* w - x e^-w = 0, with the slope 1 + w at the solution *)
+      W.Negate(w, s); W.Exp(s, s, n); W.Scale(s, n); W.Multiply(s, a, s); W.Subtract(w, s, s)
+    END;
+    W.AddReal(w, 1.0, u);
+    IF u.hi # 0.0 THEN W.Divide(s, u, s); W.Subtract(w, s, w) ELSE W.Set(0.0, 0.0, s) END
+  UNTIL (ABS(s.hi) <= 1.0E-20 * ABS(w.hi)) OR (k = 60)
+END Lambert;
+
+(* ---- Zeta ---- *)
+
+(* The sum of k^-s from 2 on, continued to all s, as r * 2^n, for s = 1 + d and d > -1.
+   n is 0 for s below 1. By the formula of Euler and Maclaurin with Start: the first
+   correction left out is below 4e-38 of the last term. *)
+PROCEDURE ZetaRest*(d: W.Real; VAR r: W.Real; VAR n: INTEGER);
+VAR s, t, u, v, f, l, ln2, sum: W.Real; k, m: INTEGER; many: BOOLEAN;
+BEGIN
+  (* All is relative to 2^-s. *)
+  W.AddReal(d, 1.0, s); W.Set(W.Ln2Hi, W.Ln2Lo, ln2); W.Set(1.0, 0.0, sum); k := 3; many := TRUE;
+  WHILE many & (k < Start) DO
+    W.Set(FLT(k), 0.0, l); W.Log(l, l); W.Subtract(ln2, l, l); W.Multiply(l, s, l); W.Exp(l, t, m);
+    IF m < -130 THEN many := FALSE ELSE W.Scale(t, m); W.Add(sum, t, sum); INC(k) END  (* LIMITS.md#parts-too-small-to-count *)
+  END;
+  IF many THEN
+    W.Set(FLT(Start), 0.0, l); W.Log(l, l); W.Subtract(ln2, l, l); W.Multiply(l, s, l); W.Exp(l, t, m); W.Scale(t, m);      (* v = Start^-s *)
+    v := t; W.MultiplyReal(v, FLT(Start), u); W.Divide(u, d, u); W.Add(sum, u, sum); u := v; W.Scale(u, -1); W.Add(sum, u, sum);
+    W.DivideReal(v, FLT(Start), v); W.Multiply(v, s, v); f := s;      (* v = s (s + 1) ... (s + 2 k - 2) Start^(1 - s - 2 k) *)
+    FOR k := 1 TO Corrections DO
+      W.Multiply(steps[k], v, u); W.Add(sum, u, sum);
+      W.AddReal(s, FLT(2 * k - 1), f); W.Multiply(v, f, v); W.AddReal(s, FLT(2 * k), f); W.Multiply(v, f, v); W.DivideReal(v, FLT(Start * Start), v)
+    END
+  END;
+  W.Multiply(s, ln2, l); W.Negate(l, l); W.Exp(l, t, n); W.Multiply(sum, t, sum);
+  IF s.hi < 1.0 THEN W.Scale(sum, n); n := 0 END; r := sum
+END ZetaRest;
+
+(* zeta(-y) for y > 0, as r * 2^n: -2 (2 pi)^(-1 - y) sin(pi y / 2) Gamma(1 + y) zeta(1 + y). *)
+PROCEDURE ZetaBelow*(y: REAL; VAR r: W.Real; VAR n: INTEGER);
+VAR d, s, c, t, g: W.Real; m: INTEGER;
+BEGIN
+  W.Set(y, 0.0, d); ZetaRest(d, r, n); W.Scale(r, Math.Max(n, -300)); W.AddReal(r, 1.0, r);
+  t := d; W.Scale(t, -1); W.SinCosPi(t, s, c); W.Multiply(r, s, r); W.Negate(r, r);
+  W.AddReal(d, 1.0, d); K.Gamma(d, g, n); W.Multiply(r, g, r);
+  IF y < 1.0E+13 THEN  (* LIMITS.md#results-outside-the-reals *)
+    W.Set(W.PiHi, W.PiLo, t); W.Scale(t, 1); W.Log(t, t); W.Multiply(t, d, t); W.Negate(t, t); W.Exp(t, t, m); W.Multiply(r, t, r); n := n + m + 1
+  END      (* above, Gamma is so large that nothing brings the product back below infinity, and Exp has no exponent for it *)
+END ZetaBelow;
+
+PROCEDURE SetUp;
+VAR k: INTEGER; f: W.Real;
+BEGIN
+  W.Set(1.0, 0.0, f);
+  FOR k := 1 TO Corrections DO W.DivideReal(f, FLT((2 * k - 1) * (2 * k)), f); K.Bernoulli(k, steps[k]); W.Multiply(steps[k], f, steps[k]) END
+END SetUp;
+
+BEGIN SetUp
+END Numbers.Internal.Integrals.

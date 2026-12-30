@@ -1,0 +1,355 @@
+(** Parameters that make a model fit data best: the sum of the squares of what is
+   left over is least. The model need not be linear in them.
+
+   The answer is a local one, reached by steps down from the start. Another start
+   may lead to a better fit. The derivatives come from differences.
+
+   Where `oberon doc` shows MaxSize = R.MaxSize, R is a private module
+   of this package. Use the name on the left. *)
+MODULE Numbers.Fitting;
+IMPORT Math, Text, Grid := Numbers.Internal.Grid, Words := Numbers.Text, M := Numbers.Matrix, F := Numbers.Functions, Spectrum := Numbers.Spectrum, R := Numbers.Internal.Region, Store := Numbers.Internal.Store, Mistake := Numbers.Internal.Mistake, Lines := Numbers.Internal.Lines;
+
+CONST
+  (** No small change of the parameters makes the fit better, and the data determine all of them. *)
+  Ok* = M.Ok;
+  (** More than MaxSize parameters, or more points than a matrix can hold. *)
+  TooLarge* = M.TooLarge;
+  (** Fewer points than parameters, or no parameters. *)
+  TooFew* = M.TooFew;
+  (** The model is not finite at the start. *)
+  NotFinite* = M.NotFinite;
+  (** The limit of calls was reached first. The fit holds the best so far. *)
+  Unfinished* = M.Unfinished;
+  (** The search ended away from a best fit: see Stuck and Away. The fit holds the best so far. *)
+  NotSettled* = M.NotSettled;
+  (** Some combination of the parameters can change without any effect on the fit. The fit holds one of many answers. *)
+  Undetermined* = M.Undetermined;
+  (** The system refuses the memory that the work would take. Nothing was changed. On macOS this cannot always be told before. *)
+  NoMemory* = M.NoMemory;
+
+  (** The most parameters: 64. *)
+  MaxSize* = R.MaxSize;
+
+  (* Why a fit ended *)
+  (** Reason: no small change of the parameters makes the fit better, as far as the digits tell. *)
+  Level* = 82;
+  (** Reason: no better fit was found, though the slope is not 0. There may be a kink, a jump or too much rounding. *)
+  Stuck* = 81;
+  (** Reason: the limit of calls was reached. *)
+  Limited* = 80;
+  (** Reason: a parameter still moves, and the fit hardly changes. It may belong at infinity. *)
+  Away* = 87;
+
+  Unit = 1.1102230246251565E-16;        (* 2^-53 *)
+  UsualCalls = 1000000;  (* LIMITS.md#calls-of-a-function *)
+  (* Without a limit a fit that creeps would not come back. With 100 points and a plain
+     formula this many take a second or two. When it is reached the status is Unfinished,
+     with the best fit so far, and the caller can allow more. *)
+
+TYPE
+  (** The value at x for the parameters p. The array has MaxSize elements, and
+     those behind the parameters do not matter. *)
+  Model* = PROCEDURE(x: REAL; p: ARRAY OF REAL): REAL;
+  (** What is left over at the point i, counted from 0. The context holds the
+     data. For points that are known better or worse, divide by the uncertainty
+     of the point. *)
+  Residual* = PROCEDURE(i: INTEGER; p: ARRAY OF REAL; VAR c: F.Context): REAL;
+
+  (** parameters is a vector, and squares the sum of the squares left over.
+     deviation is the standard deviation of a point from the fit, the root of
+     squares divided by points - parameters. uncertainties holds the standard
+     deviation of each parameter that follows from it, and covariance the matrix
+     behind that. They take the model as right, the errors of the points as
+     independent, and the model as linear so close to the answer. With as many
+     parameters as points they are infinite, which means not known: nothing is left
+     to judge by. They are infinite too for a parameter that the data do not
+     determine, and for all if the reason is not Level: away from the best fit they
+     would mean nothing. Text.FromReal stops the program on an infinity. Print a
+     fit with Report, or a number with Matrix.Number.
+
+     errors is another thing: how far a parameter may be from the exact least
+     sum, by rounding and by the last step. It is infinite in the same cases, but
+     for as many parameters as points.
+
+     rank is the number of combinations of parameters that the data determine.
+     slope is the largest cosine between what is left over and the effect of one
+     parameter, 0 at a perfect end. calls counts how often all points were asked
+     for, and reason is one of the constants above. If it is Limited, slope is infinite
+     and rank 0, which mean not known. *)
+  Fit* = RECORD
+    parameters*, uncertainties*, covariance*, errors*: M.Matrix;
+    squares*, deviation*, slope*: REAL; rank*, calls*, reason*: INTEGER
+  END;
+
+  (** calls: how often all points together may be asked for. 0 or less allows nothing. *)
+  Limits* = RECORD calls*: INTEGER END;
+
+  Data = RECORD (F.Context) xs, ys: Grid.Grid; f: Model END;
+
+(** The reason in words. *)
+PROCEDURE Why*(reason: INTEGER): STRING;
+VAR text: STRING;
+BEGIN
+  IF reason = Level THEN text := "No small change of the parameters makes the fit better."
+  ELSIF reason = Stuck THEN text := "No better fit was found, but the slope is not 0."
+  ELSIF reason = Limited THEN text := "The limit of calls was reached. Raise limits.calls and call ResidualsWithin."
+  ELSIF reason = Away THEN text := "A parameter still moves while the fit hardly changes."
+  ELSE text := "Unknown reason."
+  END
+RETURN text
+END Why;
+
+(** The limits that the other calls use: a million calls. *)
+PROCEDURE Defaults*(VAR limits: Limits);
+BEGIN limits.calls := UsualCalls END Defaults;
+
+(** A sentence for a status of this module. *)
+PROCEDURE Describe*(status: INTEGER): STRING;
+VAR text: STRING;
+BEGIN IF status = Unfinished THEN text := Why(Limited) ELSE text := Words.Describe(status) END
+RETURN text
+END Describe;
+
+(** The parameters for which the sum of the squares of f over the points 0 ..
+   points - 1 is least, near the start.
+
+   Ok means that no small change makes the sum smaller as far as the digits tell,
+   and that the data determine all the parameters. Undetermined means that they
+   do not: some combination of the parameters can change without any effect on
+   the fit, as for a * b with only the product in the model. Then fit holds one of
+   the many answers, its rank says how many combinations are known, and the
+   uncertainties are infinite for the parameters concerned.
+
+   Unfinished: limits.calls was reached first, and the reason is Limited. NotSettled: the
+   reason is Stuck or Away. In both cases fit holds the best that was reached,
+   and no uncertainty is known. With any other status fit stays
+   as it was. TooFew with fewer
+   points than parameters, or without parameters. NotFinite if f is not finite at
+   the start. A NaN later on only turns the search away from there. *)
+PROCEDURE ResidualsWithin*(f: Residual; VAR c: F.Context; points: INTEGER; start: M.Matrix; limits: Limits; VAR fit: Fit): INTEGER;
+CONST Now = 0; Next = 1; Best = 2; Old = 3; New = 4; A = 5; B = 6; C = 7; D = 8; Rows = 9;       (* lines of work *)
+VAR
+  n, i, j, k, status, reason: INTEGER; work, jacobian, copy: Grid.Grid; r: Fit;
+  x, y, begin, keep, scale, noise, curve, along, single, q, step: R.List; v: ARRAY MaxSize OF R.List;
+  sum, next, first, radius, gain, full, size, wanted, quiet, floor, before, rate, t: REAL; moved, done, same, fresh, refused: BOOLEAN;
+
+  (* The squares of all points for z, which go to a line of work *)
+  PROCEDURE Ask(z: R.List; line: INTEGER): REAL;
+  VAR i: INTEGER; y, hi, lo: REAL;
+  BEGIN
+    hi := 0.0; lo := 0.0;
+    IF r.calls >= limits.calls THEN refused := TRUE; hi := R.Infinity
+    ELSE INC(r.calls); FOR i := 0 TO points - 1 DO y := f(i, z, c); Grid.Put(work, line, i, y); IF ~(ABS(y) <= 1.0E+150) THEN hi := R.Infinity; lo := 0.0 ELSIF hi < R.Infinity THEN Grid.AddProduct(y, y, hi, lo) END END  (* LIMITS.md#staying-inside-the-reals *)
+    END
+  RETURN hi + lo
+  END Ask;
+
+  PROCEDURE Norm(g: Grid.Grid; line: INTEGER): REAL;
+  VAR i: INTEGER; most, t, hi, lo: REAL;
+  BEGIN
+    most := Grid.Largest(g, line, 0); hi := 0.0; lo := 0.0; IF most > 0.0 THEN FOR i := 0 TO points - 1 DO t := Grid.Get(g, line, i) / most; Grid.AddProduct(t, t, hi, lo) END END
+  RETURN most * Math.Sqrt(hi)
+  END Norm;
+
+  (* The effect of parameter j on every point, from values at four places. The
+     distance is made smaller until the results agree best, and noise is how well
+     they do. While the search runs, a scale never grows back: a parameter whose
+     effect fades would otherwise run off. *)
+  PROCEDURE Effect(j: INTEGER);
+  VAR k, i, worse: INTEGER; h, u, t, est, most, best, grain, at: REAL; z: R.List; before: BOOLEAN;
+  BEGIN
+    z := x; h := 0.1 * R.Larger(ABS(x[j]), 1.0); best := R.Infinity; grain := 0.0; at := 1.0; before := FALSE; k := 0; worse := 0; Grid.Scale(jacobian, j, 0.0, 0);
+    WHILE (k < 22) & (worse < 3) DO  (* LIMITS.md#distances-for-a-slope *)
+      u := x[j] + h; h := u - x[j]; most := R.Infinity;
+      IF h > 0.0 THEN
+        z[j] := x[j] - 2.0 * h; most := Ask(z, A); z[j] := x[j] - h; most := most + Ask(z, B); z[j] := x[j] + h; most := most + Ask(z, C); z[j] := x[j] + 2.0 * h; most := most + Ask(z, D)
+      END;
+      IF most < R.Infinity THEN
+        FOR i := 0 TO points - 1 DO Grid.Put(work, New, i, (8.0 * (Grid.Get(work, C, i) - Grid.Get(work, B, i)) - (Grid.Get(work, D, i) - Grid.Get(work, A, i))) / (12.0 * h)) END;
+        IF before THEN
+          FOR i := 0 TO points - 1 DO Grid.Put(work, Old, i, Grid.Get(work, New, i) - Grid.Get(work, Old, i)) END;
+          est := Norm(work, Old) + 4.0 * Unit * Math.Sqrt(most) / h; IF est < best THEN best := est; at := h; grain := 0.0; worse := 0; FOR i := 0 TO points - 1 DO Grid.Put(jacobian, j, i, Grid.Get(work, New, i)) END ELSE INC(worse); grain := R.Larger(grain, est * h) END
+        END;
+        FOR i := 0 TO points - 1 DO Grid.Put(work, Old, i, Grid.Get(work, New, i)) END; before := TRUE
+      END;
+      h := 0.2 * h; INC(k)
+    END;
+    noise[j] := R.Larger(best, grain / at); t := Norm(jacobian, j); scale[j] := 1.0; IF t > 0.0 THEN scale[j] := 1.0 / t END; IF ~fresh & (keep[j] < scale[j]) THEN scale[j] := keep[j] END; keep[j] := scale[j]
+  END Effect;
+
+  (* The combinations of parameters that act on their own, from the singular
+     values of the effects scaled to the length 1. What lies below the noise
+     counts as no effect at all. *)
+  PROCEDURE Directions;
+  VAR i, j, k: INTEGER; g, w, tau, square: Grid.Grid; a, u, s, vt: M.Matrix; most: REAL;
+  BEGIN
+    FOR j := 0 TO n - 1 DO Effect(j) END; floor := 1.0E-14;
+    FOR j := 0 TO n - 1 DO t := noise[j] * scale[j]; IF t < R.Infinity THEN floor := R.Larger(floor, t) ELSE floor := 0.1 END END;
+    floor := 4.0 * FLT(n) * floor; IF floor > 0.1 THEN floor := 0.1 END;  (* LIMITS.md#noise-of-a-function *)
+    Grid.Open(g, n + 1, points); Grid.Open(w, n, points); Grid.Open(tau, 1, n); Grid.Open(square, n, n);
+    FOR j := 0 TO n - 1 DO FOR i := 0 TO points - 1 DO Grid.Put(g, j, i, Grid.Get(jacobian, j, i) * scale[j]) END END; FOR i := 0 TO points - 1 DO Grid.Put(g, n, i, Grid.Get(work, Now, i)) END;
+    Lines.Reflect(g, w, tau); FOR j := 0 TO n - 1 DO FOR i := 0 TO j DO Grid.Put(square, i, j, Grid.Get(g, j, i)) END END; Store.Save(square, FALSE, a);
+    IF Spectrum.SVD(a, u, s, vt) # Ok THEN status := NotSettled
+    ELSE
+      r.rank := 0; most := M.Item(s, 0);
+      FOR k := 0 TO n - 1 DO
+        single[k] := M.Item(s, k); along[k] := 0.0; FOR i := 0 TO n - 1 DO v[k][i] := M.Get(vt, i, k); along[k] := along[k] + M.Get(u, i, k) * Grid.Get(g, n, i) END;
+        IF single[k] > floor * most THEN INC(r.rank); along[k] := along[k] * single[k]; curve[k] := single[k] * single[k] ELSE along[k] := 0.0; curve[k] := 1.0 END
+      END
+    END;
+    Grid.Close(g); Grid.Close(w); Grid.Close(tau); Grid.Close(square)
+  END Directions;
+
+  PROCEDURE Move;
+  VAR j, k: INTEGER; t: REAL;
+  BEGIN FOR j := 0 TO n - 1 DO t := 0.0; FOR k := 0 TO n - 1 DO t := t + v[k][j] * q[k] END; y[j] := x[j] + scale[j] * t; step[j] := y[j] - x[j] END END Move;
+
+  PROCEDURE Accept;
+  VAR i: INTEGER;
+  BEGIN x := y; sum := next; FOR i := 0 TO points - 1 DO Grid.Put(work, Now, i, Grid.Get(work, Next, i)) END; moved := TRUE END Accept;
+
+  (* How much the sum changes in the last digits of the parameters *)
+  PROCEDURE Grain(): REAL;
+  VAR j, k: INTEGER; most, t: REAL; z: R.List;
+  BEGIN
+    most := 16.0 * Unit * sum;
+    FOR k := 1 TO 8 DO z := x; FOR j := 0 TO n - 1 DO z[j] := x[j] * (1.0 + 2.0 * Unit * FLT((k * 5 + j * 3) MOD 9 - 4)) END; t := ABS(Ask(z, Next) - sum); IF t < R.Infinity THEN most := R.Larger(most, t) END END  (* LIMITS.md#noise-of-a-function *)
+  RETURN most
+  END Grain;
+
+  PROCEDURE Column(a: R.List; VAR to: M.Matrix);
+  VAR g: Grid.Grid; j: INTEGER;
+  BEGIN Grid.Open(g, 1, n); FOR j := 0 TO n - 1 DO Grid.Put(g, 0, j, a[j]) END; Store.Save(g, TRUE, to); Grid.Close(g) END Column;
+
+  (* The uncertainties, and the errors of the search itself *)
+  PROCEDURE Judge;
+  VAR i, j, k: INTEGER; t, grain, bend, spread: REAL; a: Grid.Grid; e, u: R.List;
+  BEGIN
+    Grid.Open(a, n, n); spread := R.Infinity; IF points > n THEN spread := Math.Sqrt(sum / FLT(points - n)) END; r.deviation := spread;
+    grain := Math.Sqrt(sum); FOR j := 0 TO n - 1 DO grain := grain + ABS(x[j]) / scale[j] END; grain := 4.0 * Unit * grain; bend := 0.0; FOR j := 0 TO n - 1 DO bend := R.Larger(bend, noise[j] * scale[j]) END; bend := bend * Math.Sqrt(sum);
+    t := R.Step(n, curve, along, R.Infinity, q); Move; r.slope := 0.0;
+    FOR i := 0 TO n - 1 DO
+      e[i] := ABS(step[i]) / (1.0 - rate) + Unit * ABS(x[i]); same := FALSE;
+      FOR k := 0 TO n - 1 DO
+        IF single[k] > floor * single[0] THEN e[i] := e[i] + scale[i] * ABS(v[k][i]) * (grain / single[k] + bend / curve[k]) ELSIF ABS(v[k][i]) > 1.0E-3 THEN same := TRUE END  (* LIMITS.md#noise-of-a-function *)
+      END;
+      IF same OR (reason # Level) THEN e[i] := R.Infinity END;
+      t := 0.0; FOR j := 0 TO points - 1 DO t := t + Grid.Get(jacobian, i, j) * scale[i] * Grid.Get(work, Now, j) END; IF sum > 0.0 THEN r.slope := R.Larger(r.slope, ABS(t) / Math.Sqrt(sum)) END;
+      FOR j := 0 TO i DO
+        t := 0.0; FOR k := 0 TO n - 1 DO IF single[k] > floor * single[0] THEN t := t + v[k][i] / single[k] * (v[k][j] / single[k]) END END;
+        t := t * (scale[i] * spread) * (scale[j] * spread); IF (e[i] = R.Infinity) OR (e[j] = R.Infinity) OR (points = n) THEN t := R.Infinity END; Grid.Put(a, i, j, t); Grid.Put(a, j, i, t)
+      END;
+      u[i] := Math.Sqrt(Grid.Get(a, i, i))
+    END;
+    Store.Save(a, FALSE, r.covariance); Grid.Close(a); Column(u, r.uncertainties); Column(e, r.errors)
+  END Judge;
+
+  PROCEDURE Unknown;                            (* everything but the best parameters *)
+  VAR a: Grid.Grid; i, j: INTEGER; e: R.List;
+  BEGIN
+    r.rank := 0; r.slope := R.Infinity; r.deviation := R.Infinity; IF points > n THEN r.deviation := Math.Sqrt(sum / FLT(points - n)) END; Grid.Open(a, n, n);
+    FOR i := 0 TO n - 1 DO e[i] := R.Infinity; FOR j := 0 TO n - 1 DO Grid.Put(a, i, j, R.Infinity) END END;
+    Store.Save(a, FALSE, r.covariance); Grid.Close(a); Column(e, r.uncertainties); Column(e, r.errors)
+  END Unknown;
+
+  PROCEDURE Descend;
+  VAR old: REAL;
+  BEGIN
+    WHILE ~done & ~moved DO
+      gain := R.Step(n, curve, along, radius, q); Move; size := R.Length(q, n);
+      same := TRUE; FOR j := 0 TO n - 1 DO IF y[j] # x[j] THEN same := FALSE END END;
+      IF refused THEN done := TRUE
+      ELSIF same THEN done := TRUE; IF full <= 10.0 * quiet THEN reason := Level ELSE reason := Stuck END
+      ELSE
+        next := Ask(y, Next);
+        IF (full <= quiet) & (gain >= 0.5 * full) THEN  (* LIMITS.md#radius-of-a-search *)
+          (* The sum cannot tell any more. The step still to go can, while it shrinks. *)
+          IF (full < 0.9 * wanted) & (ABS(next - sum) <= 4.0 * quiet) THEN wanted := full; Accept ELSE done := TRUE; reason := Level END  (* LIMITS.md#radius-of-a-search, LIMITS.md#noise-of-a-function *)
+        ELSE
+          old := 0.5 * (sum - next) / gain; IF ~(gain > 0.0) OR ~Math.IsFinite(next) THEN old := -1.0 END;
+          IF old >= 1.0E-4 THEN Accept END;  (* LIMITS.md#radius-of-a-search *)
+          IF ~(old >= 0.25) THEN radius := 0.25 * size ELSIF (old > 0.75) & (size >= 0.9 * radius) THEN radius := 3.0 * size END  (* LIMITS.md#radius-of-a-search *)
+        END
+      END
+    END
+  END Descend;
+
+BEGIN
+  n := M.Rows(start); IF (M.Columns(start) # 1) & (n > 0) THEN Mistake.Stop("Fitting", "a start has 1 column, not the size " + M.Shape(start)) END;
+  status := Ok; r.calls := 0; refused := FALSE;
+  IF n > MaxSize THEN status := TooLarge ELSIF (n = 0) OR (points < n) THEN status := TooFew ELSIF points > M.MaxElements DIV (MaxSize + Rows) THEN status := TooLarge ELSIF ~Grid.Room(2 * points * (n + Rows)) THEN status := NoMemory ELSIF ~M.IsFinite(start) THEN status := NotFinite END;
+  IF status = Ok THEN
+    Grid.Open(work, Rows, points); DEFER Grid.Close(work); Grid.Open(jacobian, n, points); DEFER Grid.Close(jacobian);
+    FOR j := 0 TO MaxSize - 1 DO x[j] := 0.0 END; FOR j := 0 TO n - 1 DO x[j] := M.Item(start, j) END; y := x; begin := x; sum := Ask(x, Now); IF ~Math.IsFinite(sum) & ~refused THEN status := NotFinite END;
+    first := sum; radius := R.Infinity; wanted := R.Infinity; before := R.Infinity; rate := 0.5; done := FALSE; reason := 0; fresh := FALSE; FOR j := 0 TO n - 1 DO keep[j] := R.Infinity END;
+    WHILE ~done & (status = Ok) DO
+      IF ~refused THEN Directions END; moved := FALSE; IF refused THEN done := TRUE END;
+      IF ~done & (status = Ok) THEN
+        full := R.Step(n, curve, along, R.Infinity, q); Move; quiet := Grain(); rate := 0.5; IF (full > 0.0) & (before < R.Infinity) THEN rate := R.Larger(0.5, Math.Sqrt(full / before)) END; IF rate > 0.95 THEN rate := 0.95 END; before := full;  (* LIMITS.md#radius-of-a-search *)
+        IF radius = R.Infinity THEN             (* at first no parameter moves more than ten times its size *)
+          t := 1.0; FOR j := 0 TO n - 1 DO t := R.Larger(t, ABS(step[j]) / (10.0 * R.Larger(ABS(x[j]), 1.0))) END; radius := R.Length(q, n) / t; IF radius = 0.0 THEN radius := 1.0 END
+        END;
+        IF (full = 0.0) OR (full <= 1.0E-32 * first) THEN done := TRUE; reason := Level END;
+        Descend
+      END
+    END;
+    fresh := TRUE; IF ~refused & (status = Ok) THEN Directions END;
+    IF refused & (status = Ok) THEN Unknown; r.squares := sum; r.reason := Limited; Column(x, r.parameters); fit := r; status := Unfinished END;
+    IF status = Ok THEN
+      t := R.Step(n, curve, along, R.Infinity, q); Move;
+      IF reason = Level THEN
+        size := 0.0; FOR j := 0 TO n - 1 DO size := R.Larger(size, ABS(x[j])) END;
+        FOR j := 0 TO n - 1 DO IF ABS(step[j]) > 1.0E-6 * (ABS(x[j]) + ABS(begin[j])) + 1.0E-10 * size THEN reason := Away END END  (* LIMITS.md#end-of-a-search *)
+      END;
+      Judge; r.squares := sum; r.reason := reason; Column(x, r.parameters); fit := r;
+      IF r.rank < n THEN status := Undetermined ELSIF reason # Level THEN status := NotSettled END
+    END
+  END
+RETURN status
+END ResidualsWithin;
+
+(** ResidualsWithin with the limits of Defaults. *)
+PROCEDURE Residuals*(f: Residual; VAR c: F.Context; points: INTEGER; start: M.Matrix; VAR fit: Fit): INTEGER;
+VAR limits: Limits;
+BEGIN Defaults(limits)
+RETURN ResidualsWithin(f, c, points, start, limits, fit)
+END Residuals;
+
+PROCEDURE Left(i: INTEGER; p: ARRAY OF REAL; VAR c: F.Context): REAL;
+VAR y: REAL;
+BEGIN y := c(Data).f(Grid.Get(c(Data).xs, 0, i), p) - Grid.Get(c(Data).ys, 0, i)
+RETURN y
+END Left;
+
+(** The same for a curve f through the points xs and ys, two vectors of the same
+   length, where f(x, p) should be close to y. The fit is the best one near the start: another
+   start may lead to a smaller sum of squares, so look at fit and points together. Vectors of different lengths stop
+   the program. *)
+PROCEDURE Curve*(f: Model; xs, ys, start: M.Matrix; VAR fit: Fit): INTEGER;
+VAR c: Data; status: INTEGER;
+BEGIN
+  IF (M.Rows(xs) # M.Rows(ys)) OR (M.Columns(xs) # M.Columns(ys)) OR (M.Columns(xs) # 1) & (M.Rows(xs) > 0) THEN Mistake.Mismatch("Fitting.Curve", xs, ys) END;
+  status := NoMemory;
+  IF Grid.Room(2 * M.Rows(xs)) THEN                     (* a copy, since each point is asked for hundreds of times *)
+    c.f := f; Store.Load(xs, TRUE, c.xs); DEFER Grid.Close(c.xs); Store.Load(ys, TRUE, c.ys); DEFER Grid.Close(c.ys);
+    status := Residuals(Left, c, M.Rows(xs), start, fit)
+  END
+RETURN status
+END Curve;
+
+(** What a fit found, as text of several lines: why it ended, what is left over,
+   and each parameter with its uncertainty. It also takes uncertainties that are
+   not known. *)
+PROCEDURE Report*(fit: Fit): STRING;
+VAR text: STRING; i, n: INTEGER;
+BEGIN
+  IF fit.reason = 0 THEN text := "Nothing was fitted yet."
+  ELSE
+    n := M.Rows(fit.parameters); text := Why(fit.reason); IF (fit.rank < n) & (fit.reason # Limited) THEN text := text + (" The data determine " + Text.FromInt(fit.rank) + " of " + Text.FromInt(n) + " parameters.") END;
+    text := text + ("\nsquares = " + M.Number(fit.squares)) + (", deviation of a point "); IF Math.IsFinite(fit.deviation) THEN text := text + M.Number(fit.deviation) ELSE text := text + "unknown" END;
+    FOR i := 0 TO n - 1 DO text := text + ("\n" + R.Line("p" + Text.FromInt(i), M.Item(fit.parameters, i), M.Item(fit.uncertainties, i), "uncertainty")) END
+  END
+RETURN text
+END Report;
+
+END Numbers.Fitting.

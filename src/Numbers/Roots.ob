@@ -1,0 +1,415 @@
+(** All real roots of a polynomial in one variable, each between two fractions
+    that hold no other root, without rounding.
+
+      VAR p: Algebra.Polynomial; roots: Roots.List; root: Roots.Root; x: REAL; at: INTEGER;
+      ASSERT(Algebra.Parse("(x^2 - 2)(3 x - 1)^2", p, at) = Algebra.Ok);
+      ASSERT(Roots.Isolate(p, roots) = Roots.Ok);        (* 3 of them *)
+      Roots.Get(roots, 1, root);                         (* 1/3, with multiplicity 2 *)
+      Roots.Get(roots, 2, root);
+      ASSERT(Roots.ToReal(p, root, x) = Roots.Ok)        (* 1.4142135623730951 *)
+
+    A root that is a fraction is given as itself: low = high. For any other one,
+    low < root < high, and the polynomial without its repeated factors has
+    different signs at low and at high, so that anyone can check it.
+
+    Polynomial.Roots of Numbers.Polynomial finds complex roots too, for REAL coefficients
+    and with rounding. *)
+MODULE Numbers.Roots;
+IMPORT Algebra := Numbers.Algebra, B := BigNum, Cell := Numbers.Internal.Cell, Lists := Numbers.List, Numbers.Internal.Modular, Packed := Numbers.Internal.Packed, Rational := Numbers.Rational, Fractions := Numbers.Rationals, Numbers.Internal.Single, Numbers.Internal.Splitting, Terms := Numbers.Internal.Terms;
+
+CONST
+  (** The call did what it says. With any other status its results are unchanged, unless their description says more. *)
+  Ok* = Algebra.Ok;
+  (** ToReal: the root is beyond the REAL numbers. *)
+  TooLarge* = Algebra.TooLarge;
+  (** The polynomial has more than one variable, or it is 0. *)
+  WrongVariables* = Algebra.WrongVariables;
+  (** A limit was reached first. *)
+  Unfinished* = Algebra.Unfinished;
+  (** The computer has not enough memory for this. *)
+  NoMemory* = Algebra.NoMemory;
+  (** A result did not pass its own check: a fault in this library. The result is not given out. Please report it. *)
+  Internal* = Algebra.Internal;
+  (** The polynomial without repeated factors does not change its sign from low to high. *)
+  NotARoot* = 46;
+
+TYPE
+  (** A real root. If low = high it is that fraction. Otherwise low < root < high, and no other root of the polynomial is between them.
+      Multiplicity tells how often the polynomial has the root. *)
+  Root* = RECORD low*, high*: Rational.Number; multiplicity*: INTEGER END;
+  (** The real roots from the lowest to the highest, at positions from 0. A new list is empty. *)
+  List* = RECORD bounds: Fractions.List; powers: Lists.List END;       (* from the lowest root to the highest; a new one is empty *)
+
+  (* There is a root of the polynomial for each one of poly between 0 and 1,
+     which stands for low / 2^depth to (low + 1) / 2^depth. *)
+  Job = POINTER TO JobData;
+  JobData = RECORD next: Job; poly: Terms.Term; low: Cell.Number; depth: INTEGER END;
+  Bracket = RECORD low, high, under: Cell.Number; exact: BOOLEAN; power: INTEGER END;       (* low / under and high / under *)
+
+  Search = RECORD r: Terms.Run; limits: Algebra.Limits; f: Terms.Term; status: INTEGER END;
+
+(** What a status of this module means, in a sentence for a person. *)
+PROCEDURE Describe*(status: INTEGER): STRING;
+VAR text: STRING;
+BEGIN
+  IF status = NotARoot THEN text := "These bounds do not hold a root of this polynomial."
+  ELSIF status = TooLarge THEN text := "The root is beyond the REAL numbers."
+  ELSIF status = WrongVariables THEN text := "Roots need a polynomial in one variable that is not 0."
+  ELSE text := Algebra.Describe(status)
+  END
+RETURN text
+END Describe;
+
+(** The number of different roots. One that is there more than once counts once. *)
+PROCEDURE Count*(roots: List): INTEGER;                (* a root that is there more than once counts once *)
+RETURN Lists.Count(roots.powers)
+END Count;
+
+(** A root by its position, from 0 to Count - 1, the lowest first. Another position stops the program. *)
+PROCEDURE Get*(roots: List; index: INTEGER; VAR root: Root);
+BEGIN root.multiplicity := Lists.Get(roots.powers, index); Fractions.Get(roots.bounds, 2 * index, root.low); Fractions.Get(roots.bounds, 2 * index + 1, root.high)
+END Get;
+
+(* ---- Values ---- *)
+
+(* The sign of f at over / under, where under is above 0. *)
+PROCEDURE SignAt(VAR r: Terms.Run; f: Terms.Term; over, under: Cell.Number): INTEGER;
+VAR value, scale, part, by: Cell.Number; power, next: INTEGER;
+BEGIN
+  Cell.FromInteger(0, value); Cell.FromInteger(1, scale);
+  IF f # NIL THEN
+    power := f.power[0];
+    WHILE (r.stop = 0) & (power >= 0) DO               (* Horner's rule, times the powers of under *)
+      IF f # NIL THEN Cell.Multiply(f.c, scale, part); Cell.Add(value, part, value); f := f.next END; next := 0; IF f # NIL THEN next := f.power[0] ELSIF power = 0 THEN next := -1 END;
+      IF next >= 0 THEN Terms.PowerOf(r, over, power - next, by); Cell.Multiply(value, by, value); Terms.PowerOf(r, under, power - next, by); Cell.Multiply(scale, by, scale) END;
+      Modular.Spend(r, Cell.Weight(value) + Cell.Weight(scale)); power := next
+    END
+  END
+RETURN Cell.Sign(value)
+END SignAt;
+
+(* Make the interval half as long. F must change its sign in it, at one root. *)
+PROCEDURE Halve(VAR r: Terms.Run; f: Terms.Term; below: INTEGER; VAR b: Bracket);
+VAR middle: Cell.Number; sign: INTEGER;
+BEGIN
+  Cell.Add(b.low, b.high, middle); Cell.Add(b.low, b.low, b.low); Cell.Add(b.high, b.high, b.high); Cell.Add(b.under, b.under, b.under); sign := SignAt(r, f, middle, b.under);
+  IF r.stop = 0 THEN IF sign = 0 THEN b.low := middle; b.high := middle; b.exact := TRUE ELSIF sign = below THEN b.low := middle ELSE b.high := middle END END
+END Halve;
+
+(* ---- Descartes' rule ---- *)
+
+(* The term of every power, also those with 0, the highest first. *)
+PROCEDURE Dense(VAR r: Terms.Run; f: Terms.Term): Terms.Term;
+VAR first, last, t: Terms.Term; power: INTEGER;
+BEGIN
+  first := NIL; last := NIL; power := f.power[0];
+  WHILE (r.stop = 0) & (power >= 0) DO
+    t := Terms.New(r); IF t # NIL THEN t.power[0] := power; IF f # NIL THEN IF f.power[0] = power THEN t.c := f.c; f := f.next END END; IF last = NIL THEN first := t ELSE last.next := t END; last := t END; DEC(power)
+  END
+RETURN first
+END Dense;
+
+(* Put x + 1 in place of x, in a dense polynomial. *)
+PROCEDURE ShiftByOne(VAR r: Terms.Run; f: Terms.Term);
+VAR degree, i, left: INTEGER; t: Terms.Term;
+BEGIN
+  IF f # NIL THEN
+    degree := f.power[0];
+    FOR i := degree TO 1 BY -1 DO IF r.stop = 0 THEN t := f; FOR left := 1 TO i DO Cell.Add(t.next.c, t.c, t.next.c); t := t.next END; Modular.Spend(r, i * Cell.Weight(t.c)) END END
+  END
+END ShiftByOne;
+
+PROCEDURE Changes(f: Terms.Term): INTEGER;
+VAR last, sign, changes: INTEGER;
+BEGIN
+  last := 0; changes := 0; WHILE f # NIL DO sign := Cell.Sign(f.c); IF sign # 0 THEN IF sign = -last THEN INC(changes) END; last := sign END; f := f.next END
+RETURN changes
+END Changes;
+
+(* The roots between 0 and 1 are at most this many, and as many if it is 0 or 1. *)
+PROCEDURE Bound(VAR r: Terms.Run; f: Terms.Term): INTEGER;
+VAR copy, back, next: Terms.Term; degree, changes: INTEGER;
+BEGIN
+  copy := Terms.Copy(r, f); back := NIL; degree := f.power[0]; WHILE copy # NIL DO next := copy.next; copy.next := back; copy.power[0] := degree - copy.power[0]; back := copy; copy := next END;       (* x^n f(1 / x) *)
+  IF r.stop = 0 THEN ShiftByOne(r, back) END; changes := Changes(back); Terms.Free(r, back)
+RETURN changes
+END Bound;
+
+(* f := f / (x - 1), or f / x when zero is TRUE. *)
+PROCEDURE Remove(VAR r: Terms.Run; VAR f: Terms.Term; zero: BOOLEAN);
+VAR t, last: Terms.Term;
+BEGIN
+  t := f; last := NIL;
+  WHILE t.next # NIL DO IF ~zero THEN Cell.Add(t.next.c, t.c, t.next.c) END; t.power[0] := t.power[0] - 1; last := t; t := t.next END;
+  ASSERT(Cell.Sign(t.c) = 0); IF last = NIL THEN f := NIL ELSE last.next := NIL END; Terms.Free(r, t)
+END Remove;
+
+(* f := 2^(by degree) f(x / 2^by) if up, else f(2^by x). *)
+PROCEDURE Stretch(VAR r: Terms.Run; f: Terms.Term; by: INTEGER; up: BOOLEAN);
+VAR two, scale: Cell.Number; degree, k: INTEGER;
+BEGIN
+  Cell.FromInteger(2, two); degree := f.power[0];
+  WHILE (f # NIL) & (r.stop = 0) DO
+    k := f.power[0]; IF up THEN k := degree - k END; Terms.PowerOf(r, two, k * by, scale); Cell.Multiply(f.c, scale, f.c); Modular.Spend(r, Cell.Weight(f.c)); f := f.next
+  END
+END Stretch;
+
+(* Give each root of f above 0 its interval, from the lowest to the highest.
+   They are all below 2 M, where M is not below |b / a|^(1 / i) for the first coefficient a, at x^n, and each b with the other sign, at x^(n - i).
+   For from 2 M on these terms come to less than |a| x^n (1/2 + 1/4 + ...), and the others have the sign of a. M is a power of 2 here,
+   2^k, found from the lengths alone: |b| < 2^(bits of b) and |a| >= 2^(bits of a - 1). *)
+PROCEDURE Positive(VAR r: Terms.Run; f: Terms.Term; VAR found: List);
+VAR jobs, job: Job; g, half, t: Terms.Term; k, size, changes, sign, back: INTEGER; low, high: Cell.Number; exact, any: BOOLEAN;
+
+  PROCEDURE Push(poly: Terms.Term; low: Cell.Number; depth: INTEGER);
+  VAR job: Job;
+  BEGIN
+    job := NIL; IF r.stop = 0 THEN NEW(job); IF job = NIL THEN r.stop := Modular.OutOfMemory END END;
+    IF job # NIL THEN job.poly := poly; job.low := low; job.depth := depth; job.next := jobs; jobs := job ELSE Terms.Free(r, poly) END
+  END Push;
+
+  PROCEDURE Give(low: Cell.Number; depth, width: INTEGER);
+  VAR over, under, two, scale: Cell.Number; x: Rational.Number; i: INTEGER; a, b: B.Integer;
+  BEGIN
+    Cell.FromInteger(2, two);
+    FOR i := 0 TO 1 DO
+      over := low; IF i = 1 THEN Cell.FromInteger(width, under); Cell.Add(over, under, over) END; Cell.FromInteger(1, under);
+      IF k >= depth THEN Terms.PowerOf(r, two, k - depth, scale); Cell.Multiply(over, scale, over) ELSE Terms.PowerOf(r, two, depth - k, under) END;
+      Cell.ToBig(over, a); Cell.ToBig(under, b); IF r.stop = 0 THEN ASSERT(Rational.FromFraction(a, b, x) = Rational.Ok); Fractions.Add(found.bounds, x) END
+    END;
+    Lists.Add(found.powers, 1)
+  END Give;
+
+BEGIN
+  jobs := NIL; g := Dense(r, f); k := 0;
+  IF r.stop = 0 THEN
+    sign := Cell.Sign(f.c); any := FALSE; t := f.next;
+    WHILE t # NIL DO
+      IF Cell.Sign(t.c) = -sign THEN back := f.power[0] - t.power[0]; size := -((Cell.Bits(f.c) - Cell.Bits(t.c) - 1) DIV back); IF ~any OR (size > k) THEN k := size END; any := TRUE END; t := t.next
+    END;
+    IF any THEN                                        (* without a second sign no root is above 0 *)
+      INC(k); IF k >= 0 THEN Stretch(r, g, k, FALSE) ELSE Stretch(r, g, -k, TRUE) END; Cell.FromInteger(0, low); Push(g, low, 0); g := NIL
+    END
+  END;
+  Terms.Free(r, g);
+  WHILE jobs # NIL DO
+    job := jobs; jobs := job.next; g := job.poly;
+    IF (r.stop = 0) & (g # NIL) THEN
+      changes := Bound(r, g);
+      IF (changes = 1) & (r.stop = 0) THEN Give(job.low, job.depth, 1)
+      ELSIF (changes > 1) & (r.stop = 0) THEN
+        Stretch(r, g, 1, TRUE); half := Terms.Copy(r, g); IF r.stop = 0 THEN ShiftByOne(r, half) END; Cell.Add(job.low, job.low, low); Cell.FromInteger(1, high); Cell.Add(low, high, high); exact := FALSE;
+        IF r.stop = 0 THEN t := half; WHILE t.next # NIL DO t := t.next END; exact := Cell.Sign(t.c) = 0 END;
+        IF exact THEN Remove(r, g, FALSE); Remove(r, half, TRUE) END;                               (* the middle is a root *)
+        Push(half, high, job.depth + 1); IF exact THEN Push(NIL, high, job.depth + 1) END; Push(g, low, job.depth + 1); g := NIL
+      END
+    ELSIF r.stop = 0 THEN Give(job.low, job.depth, 0)
+    END;
+    Terms.Free(r, g); FREE(job)
+  END
+END Positive;
+
+(* ---- All roots ---- *)
+
+(* F := the polynomial, with whole coefficients. *)
+PROCEDURE Begin(VAR s: Search; p: Algebra.Polynomial; limits: Algebra.Limits): BOOLEAN;
+VAR ring: Packed.Ring;
+BEGIN
+  s.f := NIL; s.status := Ok;
+  IF (p.terms = 0) OR (p.variables > 1) THEN s.status := WrongVariables
+  ELSE ASSERT(Packed.IncludeAll(ring, p)); Packed.Start(ring, limits, s.r); s.r.variables := 1; s.f := Packed.Load(s.r, p, ring); Terms.MakePrimitive(s.r, s.f)
+  END
+RETURN (s.status = Ok) & (s.r.stop = 0)
+END Begin;
+
+PROCEDURE End(VAR s: Search): INTEGER;
+BEGIN Terms.Free(s.r, s.f); IF s.status = Ok THEN s.status := Packed.Status(s.r) END
+RETURN s.status
+END End;
+
+(* Leave out repeated factors. *)
+PROCEDURE Simple(VAR r: Terms.Run; VAR f: Terms.Term);
+VAR t, g: Terms.Term;
+BEGIN t := Terms.Derivative(r, f, 0); g := Terms.GCD(r, f, t); Terms.Free(r, t); Terms.DivideBy(r, f, g); Terms.Free(r, g)
+END Simple;
+
+PROCEDURE ToBracket(root: Root; VAR b: Bracket);
+VAR n, m, x: B.Integer; y: Cell.Number;
+BEGIN
+  Rational.Denominator(root.low, n); Rational.Denominator(root.high, m);
+  Rational.Numerator(root.low, x); B.Multiply(x, m, x); Cell.FromBig(x, b.low); Rational.Numerator(root.high, x); B.Multiply(x, n, x); Cell.FromBig(x, b.high); B.Multiply(m, n, m); Cell.FromBig(m, b.under);
+  Cell.GCD(b.low, b.high, y); Cell.GCD(y, b.under, y); Cell.Divide(b.low, y, b.low); Cell.Divide(b.high, y, b.high); Cell.Divide(b.under, y, b.under); b.exact := Cell.Order(b.low, b.high) = 0; b.power := root.multiplicity
+END ToBracket;
+
+PROCEDURE FromBracket(b: Bracket; VAR root: Root);
+VAR x, y: B.Integer;
+BEGIN
+  Cell.ToBig(b.low, x); Cell.ToBig(b.under, y); ASSERT(Rational.FromFraction(x, y, root.low) = Rational.Ok); Cell.ToBig(b.high, x); ASSERT(Rational.FromFraction(x, y, root.high) = Rational.Ok); root.multiplicity := b.power
+END FromBracket;
+
+(** The same as Isolate, within limits. *)
+PROCEDURE IsolateWithin*(p: Algebra.Polynomial; limits: Algebra.Limits; VAR roots: List): INTEGER;
+VAR s: Search; parts: Splitting.Parts; simple, mirror, rest, t: Terms.Term; i, k, m, pass, sign, status: INTEGER; found, below, new: List; root: Root; b: Bracket; x, y, least, lead: Cell.Number;
+
+  (* Take the factor of the root low / under out of rest. *)
+  PROCEDURE TakeOut(b: Bracket);
+  VAR factor, last: Terms.Term; g, a, c: Cell.Number;
+  BEGIN
+    Cell.GCD(b.low, b.under, g); Cell.Divide(b.under, g, a); Cell.Divide(b.low, g, c); Cell.Negate(c); factor := Terms.FromCell(s.r, a); last := Terms.FromCell(s.r, c); IF factor # NIL THEN factor.power[0] := 1; factor.next := last END;
+    Terms.DivideBy(s.r, rest, factor); Terms.Free(s.r, factor)
+  END TakeOut;
+
+  PROCEDURE Fetch(i: INTEGER);                         (* number i of all, the lowest first *)
+  VAR swap: Cell.Number;
+  BEGIN
+    IF i < m THEN Get(below, m - 1 - i, root); ToBracket(root, b); swap := b.low; b.low := b.high; b.high := swap; Cell.Negate(b.low); Cell.Negate(b.high) ELSE Get(found, i - m, root); ToBracket(root, b) END
+  END Fetch;
+
+  PROCEDURE IsRoot(over, under: Cell.Number): BOOLEAN;
+  RETURN SignAt(s.r, simple, over, under) = 0
+  END IsRoot;
+
+BEGIN
+  simple := NIL; mirror := NIL; rest := NIL;
+  IF Begin(s, p, limits) THEN IF s.f.power[0] > 0 THEN
+    Splitting.SquareFree(s.r, s.f, parts); simple := Terms.FromInteger(s.r, 1); FOR i := 0 TO parts.count - 1 DO Terms.MultiplyBy(s.r, simple, Single.Get(parts, i)) END; rest := Terms.Copy(s.r, simple);
+    IF s.r.stop = 0 THEN
+      t := simple; WHILE t.next # NIL DO t := t.next END;
+      IF t.power[0] > 0 THEN                           (* 0 is a root *)
+        Rational.FromInteger(0, root.low); Fractions.Add(found.bounds, root.low); Fractions.Add(found.bounds, root.low); Lists.Add(found.powers, 1); t := rest; WHILE t # NIL DO t.power[0] := t.power[0] - 1; t := t.next END
+      END;
+      mirror := Terms.Copy(s.r, rest); t := mirror; WHILE t # NIL DO IF ODD(t.power[0]) THEN Cell.Negate(t.c) END; t := t.next END;
+      IF s.r.stop = 0 THEN IF rest.power[0] > 0 THEN Positive(s.r, rest, found); IF s.r.stop = 0 THEN Positive(s.r, mirror, below) END END END
+    END;
+    IF s.r.stop = 0 THEN
+      m := Count(below); lead := simple.c;
+      FOR pass := 0 TO 1 DO                            (* first take out what is exact, then see that no bound is a root *)
+        FOR i := 0 TO m + Count(found) - 1 DO
+          IF s.r.stop = 0 THEN
+            Fetch(i);
+            IF pass = 0 THEN IF b.exact & (Cell.Sign(b.low) # 0) THEN TakeOut(b) END
+            ELSE
+              IF ~b.exact THEN
+                sign := SignAt(s.r, rest, b.low, b.under); IF (sign = 0) & (s.r.stop = 0) THEN s.r.stop := Terms.Unproved END;
+                WHILE (s.r.stop = 0) & ~b.exact & (IsRoot(b.low, b.under) OR IsRoot(b.high, b.under)) DO Halve(s.r, rest, sign, b) END;
+                Cell.Subtract(b.high, b.low, x); Cell.Multiply(x, lead, x);
+                WHILE (s.r.stop = 0) & ~b.exact & (Cell.Order(x, b.under) >= 0) DO Halve(s.r, rest, sign, b); Cell.Subtract(b.high, b.low, x); Cell.Multiply(x, lead, x) END;
+                IF (s.r.stop = 0) & ~b.exact THEN      (* a fraction times the first coefficient is whole, and only one number can be that now *)
+                  Cell.Multiply(b.high, lead, x); Cell.DivMod(x, b.under, x, y); Cell.Multiply(x, b.under, y); Cell.Multiply(b.low, lead, least);
+                  IF (Cell.Order(y, least) > 0) & IsRoot(x, lead) THEN b.low := y; b.high := y; Cell.Multiply(b.under, lead, b.under); b.exact := TRUE END
+                END
+              END;
+              b.power := 0;                            (* the part that has the root *)
+              FOR k := 0 TO parts.count - 1 DO
+                sign := SignAt(s.r, Single.Get(parts, k), b.low, b.under); IF b.exact & (sign = 0) OR ~b.exact & (sign # SignAt(s.r, Single.Get(parts, k), b.high, b.under)) THEN b.power := Single.PowerAt(parts, k) END
+              END;
+              IF (b.power = 0) & (s.r.stop = 0) THEN s.r.stop := Terms.Unproved END;
+              IF s.r.stop = 0 THEN FromBracket(b, root); Fractions.Add(new.bounds, root.low); Fractions.Add(new.bounds, root.high); Lists.Add(new.powers, b.power) END
+            END
+          END
+        END
+      END
+    END;
+    Terms.Free(s.r, simple); Terms.Free(s.r, mirror); Terms.Free(s.r, rest); Splitting.Clear(s.r, parts)
+  END END;
+  status := End(s); IF status = Ok THEN roots := new END
+RETURN status
+END IsolateWithin;
+
+(** Find all real roots, each with its multiplicity. A number that is not 0 has
+    none.
+    The limits are those of Defaults. *)
+PROCEDURE Isolate*(p: Algebra.Polynomial; VAR roots: List): INTEGER;
+VAR limits: Algebra.Limits;
+BEGIN Algebra.Defaults(limits)
+RETURN IsolateWithin(p, limits, roots)
+END Isolate;
+
+(* Prepare to come closer to a root: below becomes the sign at the lower bound. *)
+PROCEDURE Approach(VAR s: Search; p: Algebra.Polynomial; root: Root; VAR b: Bracket; VAR below: INTEGER): BOOLEAN;
+BEGIN
+  IF Begin(s, p, s.limits) THEN
+    IF (s.f.power[0] = 0) OR (Rational.Compare(root.low, root.high) > 0) THEN s.status := NotARoot
+    ELSE
+      Simple(s.r, s.f); ToBracket(root, b); below := SignAt(s.r, s.f, b.low, b.under);
+      IF b.exact & (below # 0) OR ~b.exact & (below * SignAt(s.r, s.f, b.high, b.under) >= 0) THEN s.status := NotARoot END; IF s.r.stop # 0 THEN s.status := Ok END
+    END
+  END
+RETURN (s.status = Ok) & (s.r.stop = 0)
+END Approach;
+
+(** Bring the bounds of a root of p closer together, until high - low is at most
+    width. Traps unless width is above 0.
+    Take the p from which `Isolate` made the root. Of another polynomial, or for bounds made by hand, only the signs at the two
+    bounds are looked at: NotARoot if they are the same, and else Ok with one of the roots between them, whichever comes first. *)
+PROCEDURE Refine*(VAR root: Root; p: Algebra.Polynomial; width: Rational.Number): INTEGER;
+VAR s: Search; b: Bracket; below, status: INTEGER; x, over, under: Cell.Number; n: B.Integer;
+BEGIN
+  ASSERT(Rational.Sign(width) > 0); Algebra.Defaults(s.limits); Rational.Numerator(width, n); Cell.FromBig(n, over); Rational.Denominator(width, n); Cell.FromBig(n, under);
+  IF Approach(s, p, root, b, below) THEN
+    Cell.Subtract(b.high, b.low, x); Cell.Multiply(x, under, x); Cell.Multiply(b.under, over, over);             (* (high - low) / b.under against over / under *)
+    WHILE (s.r.stop = 0) & ~b.exact & (Cell.Order(x, over) > 0) DO
+      Halve(s.r, s.f, below, b); Cell.Subtract(b.high, b.low, x); Cell.Multiply(x, under, x); Cell.Add(over, over, over)
+    END
+  END;
+  status := End(s); IF status = Ok THEN FromBracket(b, root) END
+RETURN status
+END Refine;
+
+(** The REAL that is nearest to the root: it is rounded once, as IEEE 754 asks
+    for. The root itself stays as it is. `Refine` says what p must be. *)
+PROCEDURE ToReal*(p: Algebra.Polynomial; root: Root; VAR x: REAL): INTEGER;
+VAR s: Search; b: Bracket; below, first, second, status: INTEGER; low, high: REAL; now: Root; done: BOOLEAN;
+BEGIN
+  Algebra.Defaults(s.limits); low := 0.0; high := 0.0;
+  IF Approach(s, p, root, b, below) THEN
+    REPEAT
+      FromBracket(b, now); first := Rational.ToReal(now.low, low); second := Rational.ToReal(now.high, high);
+      done := (first = second) & ((first # Rational.Ok) & (Rational.Sign(now.low) = Rational.Sign(now.high)) OR (low = high)); IF ~done THEN Halve(s.r, s.f, below, b) END
+    UNTIL done OR (s.r.stop # 0);
+    IF done & (first # Rational.Ok) THEN s.status := TooLarge END
+  END;
+  status := End(s); IF status = Ok THEN x := low END
+RETURN status
+END ToReal;
+
+(* ---- Sturm's theorem ---- *)
+
+(** The same as CountBetween, within limits. *)
+PROCEDURE CountBetweenWithin*(p: Algebra.Polynomial; low, high: Rational.Number; limits: Algebra.Limits; VAR count: INTEGER): INTEGER;
+VAR s: Search; b: Bracket; root: Root; u, v, t: Terms.Term; first, last, changes, status: INTEGER; g, m, c: Cell.Number;
+
+  PROCEDURE Look(f: Terms.Term);
+  VAR sign: INTEGER;
+  BEGIN
+    sign := SignAt(s.r, f, b.low, b.under); IF sign # 0 THEN IF sign = -first THEN INC(changes) END; first := sign END;
+    sign := SignAt(s.r, f, b.high, b.under); IF sign # 0 THEN IF sign = -last THEN DEC(changes) END; last := sign END
+  END Look;
+
+BEGIN
+  changes := 0; first := 0; last := 0;
+  IF Begin(s, p, limits) & (Rational.Compare(low, high) < 0) THEN
+    Simple(s.r, s.f); root.low := low; root.high := high; ToBracket(root, b); u := Terms.Copy(s.r, s.f); v := Terms.Derivative(s.r, u, 0); IF s.r.stop = 0 THEN Look(u) END;
+    WHILE (s.r.stop = 0) & (v # NIL) DO
+      Look(v);
+      WHILE (s.r.stop = 0) & (u # NIL) & (Terms.Degree(u, 0) >= v.power[0]) DO                      (* u := u MOD v, times a number above 0 *)
+        Cell.GCD(u.c, v.c, g); Cell.Divide(v.c, g, m); Cell.Divide(u.c, g, c); IF Cell.Sign(m) < 0 THEN Cell.Negate(m); Cell.Negate(c) END; Cell.Negate(c);
+        t := Terms.FromInteger(s.r, 1); IF t # NIL THEN t.power[0] := u.power[0] - v.power[0]; Terms.Grow(s.r, u, m); Terms.AddScaled(s.r, u, v, c, t); Terms.Free(s.r, t) END
+      END;
+      IF u # NIL THEN Terms.Content(s.r, u, c); Terms.Shrink(u, c); Terms.Negate(u) END; t := u; u := v; v := t
+    END;
+    Terms.Free(s.r, u); Terms.Free(s.r, v)
+  END;
+  status := End(s); IF status = Ok THEN count := changes END
+RETURN status
+END CountBetweenWithin;
+
+(** Count the different roots above low and not above high. This shares no step
+    with Isolate but the one that leaves out repeated factors.
+    The limits are those of Defaults. *)
+PROCEDURE CountBetween*(p: Algebra.Polynomial; low, high: Rational.Number; VAR count: INTEGER): INTEGER;
+VAR limits: Algebra.Limits;
+BEGIN Algebra.Defaults(limits)
+RETURN CountBetweenWithin(p, low, high, limits, count)
+END CountBetween;
+END Numbers.Roots.

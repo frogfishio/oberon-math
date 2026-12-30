@@ -1,0 +1,447 @@
+(** Statements about variables that are true or false, for Numbers.SAT to solve. A formula is a list of clauses, and each clause
+    asks that at least one of its literals is true. The procedures here write the clauses for you.
+
+    A variable is a number from 1, and as a literal it says "true". The negative number says "false": Implies(f, rain, -sun).
+    Take each variable from Variable, by a name, or from NewVariable. Or use numbers of your own: then Declare all of them first.
+    For AtMost, Exactly, Parity and the others take variables of their own, help variables, with the next free numbers. After
+    AtMostOne for the variables 1 to 6, the variable 7 can be one of them.
+
+    What stops the program, with a line on stderr or a failed assertion: a help variable in a clause, a count or an assumption of
+    yours, the literal 0, and a number beyond MaxVariables.
+
+    A formula is a plain value: a new variable has no clauses, assignment copies, and there is nothing to close. *)
+MODULE Numbers.Formula;
+IMPORT IO, IO.Console, Bytes, Managed := Bytes.Managed, Numbers.List, Numbers.BitSet, Numbers.Internal.Vector, Text;
+
+CONST
+  (** The largest number that a variable can have. *)
+  MaxVariables* = 1073741822;  (* LIMITS.md#variables-of-a-formula *)
+  (* STOPGAP: a place in the hash tables has 24 bits for the number of a name. Numbers that count from the first name of their table, and fewer bits of the hash in large tables, replace it. *)
+  (** So many variables can have a name. *)
+  MaxNames* = 16777215;  (* LIMITS.md#names-in-a-formula *)
+  (** So many literals and ends of clauses can be in one formula, 2 GB. One more stops the program. Length tells how many there are: a
+      clause of n literals adds n + 1, AtMost at most 7 most + 2 for each literal, and Parity 20. *)
+  MaxLength* = 268435456;  (* LIMITS.md#length-of-a-formula *)
+
+  Buckets = 64; Fields = 5;  (* LIMITS.md#pages-of-a-table, LIMITS.md#counts-of-the-method *)
+  Numbers = 16777216; Tags = 128;                      (* a place has the number of an entry from 1, and 7 bits of the hash above it *)
+  Recent = 64; Growth = 8; Tables = 6;                 (* names in the last table: 64 * 8^6, which is MaxNames + 1. LIMITS.md#pages-of-a-table *)
+
+TYPE
+  (** A list of clauses, with the names of its variables. A new one is empty: it has no variables, and everything satisfies it. *)
+  Formula* = RECORD
+    variables, clauses: INTEGER;
+    helpFirst, helpLast: INTEGER;   (* the last help variables that have numbers in a row *)
+    help: List.List;                (* the first and the last of all others, in order *)
+    literals: List.List;            (* every clause followed by 0 *)
+    names: BYTES;                   (* all names in UTF-8, one after the other *)
+    entries: List.List;             (* for each name: variable, start, length, hash, the entry before in its bucket *)
+    recent: INTEGER;                (* the first entry that is not in a table yet *)
+    bucket: ARRAY Buckets OF INT32; (* the last of these in each bucket plus 1, or 0 *)
+    first: ARRAY Tables OF INT32;   (* the first entry in each table *)
+    table: ARRAY Tables OF BYTES    (* hash tables, the oldest names in the last one *)
+  END;
+
+(* ---- Variables ---- *)
+
+(** The largest number of a variable so far, help variables included. *)
+PROCEDURE Variables*(f: Formula): INTEGER;
+RETURN f.variables
+END Variables;
+
+(** Make sure that the variables 1 to count exist. Call it first if you use numbers of your own, so that no help variable gets one
+    of them. A smaller count than before changes nothing. More than MaxVariables stops the program. *)
+PROCEDURE Declare*(VAR f: Formula; count: INTEGER);
+BEGIN ASSERT(count <= MaxVariables); IF count > f.variables THEN f.variables := count END
+END Declare;
+
+(** One more variable, without a name. It is yours: never a help variable, whatever was called before. *)
+PROCEDURE NewVariable*(VAR f: Formula): INTEGER;
+BEGIN Declare(f, f.variables + 1)
+RETURN f.variables
+END NewVariable;
+
+(** AtMost, Parity or another procedure here took this variable for itself. FALSE for a number that no variable has. *)
+PROCEDURE IsHelp*(f: Formula; variable: INTEGER): BOOLEAN;
+VAR low, high, middle: INTEGER; found: BOOLEAN;
+BEGIN
+  found := (variable >= f.helpFirst) & (variable <= f.helpLast) & (variable > 0);
+  IF (variable > 0) & (variable < f.helpFirst) THEN
+    low := 0; high := List.Count(f.help) DIV 2;
+    WHILE low < high DO middle := (low + high) DIV 2; IF List.Get(f.help, 2 * middle + 1) < variable THEN low := middle + 1 ELSE high := middle END END;
+    IF low < List.Count(f.help) DIV 2 THEN found := List.Get(f.help, 2 * low) <= variable END  (* LIMITS.md#counts-of-the-method *)
+  END
+RETURN found
+END IsHelp;
+
+(** From here on the help variables of f are like all others. This is for a program
+    that works on the clauses themselves, as Literal shows them: it splits by any
+    variable, or adds clauses about help variables that it knows. It gives up the
+    protection: a clause that names one by mistake then changes what AtMost, Parity
+    and the others mean, and nothing tells. Calls after Adopt mark new ones again. *)
+PROCEDURE Adopt*(VAR f: Formula);
+BEGIN f.helpFirst := 0; f.helpLast := 0; List.Clear(f.help)
+END Adopt;
+
+(* Count new help variables with numbers in a row. The result is the first. *)
+PROCEDURE Help(VAR f: Formula; count: INTEGER): INTEGER;
+VAR first: INTEGER;
+BEGIN
+  first := f.variables + 1; Declare(f, f.variables + count);
+  IF (f.helpLast = 0) OR (f.helpLast # first - 1) THEN
+    IF f.helpLast > 0 THEN List.Add(f.help, f.helpFirst); List.Add(f.help, f.helpLast) END; f.helpFirst := first
+  END;
+  f.helpLast := f.variables
+RETURN first
+END Help;
+
+PROCEDURE Hash(name: BYTES): INTEGER;
+VAR i, hash: INTEGER;
+BEGIN hash := 7; FOR i := 0 TO LEN(name) - 1 DO hash := (hash * 257 + name[i]) MOD 1000000007 END
+RETURN hash
+END Hash;
+
+(* Hand over the only reference, so + can extend the value in place. *)
+PROCEDURE Give(VAR data: BYTES): BYTES;
+VAR result, empty: BYTES;
+BEGIN result := data; data := empty
+RETURN result
+END Give;
+
+(* ---- The index of the names ----
+   A BYTES never changes, so that copies of a formula can share it. New names go
+   into the few buckets of the record. After every 64 names these are written into
+   a table that holds up to 512, with all that the table had before; when it would
+   hold more, into the next one, which holds 8 times as many and takes over all
+   smaller ones. So each name is written a few times for each table, there are at most 6
+   tables to look into, and nothing grows with the number of names but slowly. *)
+
+PROCEDURE IsName(f: Formula; entry, hash: INTEGER; name: BYTES): BOOLEAN;
+VAR start, i: INTEGER; same: BOOLEAN;
+BEGIN
+  same := (List.Get(f.entries, entry + 3) = hash) & (List.Get(f.entries, entry + 2) = LEN(name));
+  IF same THEN start := List.Get(f.entries, entry + 1); i := 0; WHILE (i < LEN(name)) & (f.names[start + i] = name[i]) DO INC(i) END; same := i = LEN(name) END
+RETURN same
+END IsName;
+
+(* Where to look first in a table of this size, a power of 2. *)
+PROCEDURE Place(hash, size: INTEGER): INTEGER;
+RETURN ASR((hash * 2654435769) MOD 4294967296 * size, 32)
+END Place;
+
+(* The number that a table of 4 bytes for each place has there. *)
+PROCEDURE At(table: BYTES; place: INTEGER): INTEGER;
+RETURN table[4 * place] + 256 * table[4 * place + 1] + 65536 * table[4 * place + 2] + 16777216 * table[4 * place + 3]
+END At;
+
+PROCEDURE Entry(f: Formula; name: BYTES; hash: INTEGER): INTEGER;
+VAR entry, k, size, place, number, tag: INTEGER; found: BOOLEAN;
+BEGIN
+  entry := f.bucket[hash MOD Buckets] - 1; found := FALSE;
+  WHILE (entry >= 0) & ~found DO
+    found := IsName(f, entry, hash, name); IF ~found THEN entry := List.Get(f.entries, entry + 4) END
+  END;
+  k := 0;
+  WHILE ~found & (k < Tables) DO
+    size := LEN(f.table[k]) DIV 4;
+    IF size > 0 THEN
+      place := Place(hash, size); number := At(f.table[k], place); tag := hash MOD Tags;
+      WHILE (number > 0) & ~found DO
+        IF ASR(number, 24) = tag THEN entry := Fields * (number MOD Numbers - 1); found := IsName(f, entry, hash, name) END;
+        IF ~found THEN place := (place + 1) MOD size; number := At(f.table[k], place) END
+      END
+    END;
+    INC(k)
+  END;
+  IF ~found THEN entry := -1 END
+RETURN entry
+END Entry;
+
+(* A table of the entries from first on, at most half full. *)
+PROCEDURE Written(entries: List.List; first: INTEGER): BYTES;
+VAR work: Vector.Vector; size, count, number, place, i, value, hash: INTEGER; block: ARRAY 4096 OF BYTE; used: INTEGER; part, result: BYTES;  (* LIMITS.md#blocks-of-text-and-bytes *)
+BEGIN
+  count := List.Count(entries) DIV Fields; size := 2 * Recent; WHILE size < 2 * (count - first) DO size := 2 * size END;  (* LIMITS.md#pages-of-a-table *)
+  ASSERT(Vector.Reserve(work, size));                  (* new memory is 0 *)
+  FOR number := first + 1 TO count DO
+    hash := List.Get(entries, Fields * (number - 1) + 3); place := Place(hash, size); WHILE Vector.Get(work, place) # 0 DO place := (place + 1) MOD size END; Vector.Set(work, place, hash MOD Tags * Numbers + number)
+  END;
+  used := 0;
+  FOR i := 0 TO size - 1 DO
+    value := Vector.Get(work, i); block[used] := value MOD 256; block[used + 1] := ASR(value, 8) MOD 256; block[used + 2] := ASR(value, 16) MOD 256; block[used + 3] := ASR(value, 24); INC(used, 4);
+    IF (used = LEN(block)) OR (i = size - 1) THEN ASSERT(Managed.Freeze(block, used, part) = Managed.Ok); result := Give(result) + part; used := 0 END
+  END;
+  Vector.Free(work)
+RETURN result
+END Written;
+
+(* Write the names in the buckets into the first table that has room for them
+   and for all names of the smaller tables. *)
+PROCEDURE Settle(VAR f: Formula);
+VAR k, i, room, first, count: INTEGER; empty: BYTES;
+BEGIN
+  count := List.Count(f.entries) DIV Fields; k := 0; room := Recent * Growth; first := f.recent; IF LEN(f.table[0]) > 0 THEN first := f.first[0] END;
+  WHILE count - first > room DO INC(k); room := room * Growth; IF LEN(f.table[k]) > 0 THEN first := f.first[k] END END;
+  f.table[k] := Written(f.entries, first); f.first[k] := first; FOR i := 0 TO k - 1 DO f.table[i] := empty END;
+  FOR i := 0 TO Buckets - 1 DO f.bucket[i] := 0 END; f.recent := count
+END Settle;
+
+(** The variable with this name, or 0 if there is none. *)
+PROCEDURE Lookup*(f: Formula; name: STRING): INTEGER;
+VAR raw: BYTES; entry, variable: INTEGER;
+BEGIN
+  raw := Text.Encode(name); entry := Entry(f, raw, Hash(raw)); variable := 0;
+  IF entry >= 0 THEN variable := List.Get(f.entries, entry) END
+RETURN variable
+END Lookup;
+
+(** The variable with this name. The first use of a name makes the variable, and it is never a help variable. A name can be any
+    text. More than MaxNames of them stop the program. *)
+PROCEDURE Variable*(VAR f: Formula; name: STRING): INTEGER;
+VAR raw: BYTES; hash, entry, variable: INTEGER;
+BEGIN
+  raw := Text.Encode(name); hash := Hash(raw); entry := Entry(f, raw, hash);
+  IF entry >= 0 THEN variable := List.Get(f.entries, entry)
+  ELSE
+    entry := List.Count(f.entries); ASSERT(entry < Fields * MaxNames); variable := NewVariable(f);
+    List.Add(f.entries, variable); List.Add(f.entries, LEN(f.names)); List.Add(f.entries, LEN(raw)); List.Add(f.entries, hash);
+    List.Add(f.entries, f.bucket[hash MOD Buckets] - 1); f.bucket[hash MOD Buckets] := entry + 1;
+    f.names := Give(f.names) + raw; IF (List.Count(f.entries) DIV Fields) - f.recent = Recent THEN Settle(f) END
+  END
+RETURN variable
+END Variable;
+
+(** The name of a variable, or "" if it has none. *)
+PROCEDURE Name*(f: Formula; variable: INTEGER): STRING;
+VAR low, high, middle, i, left: INTEGER; name: STRING; raw, more: BYTES; part: Bytes.Range; block: ARRAY 512 OF BYTE;  (* LIMITS.md#blocks-of-text-and-bytes *)
+BEGIN
+  low := 0; high := List.Count(f.entries) DIV Fields; name := "";        (* the variables of the entries go up *)
+  WHILE low < high DO
+    middle := (low + high) DIV 2;
+    IF List.Get(f.entries, Fields * middle) < variable THEN low := middle + 1 ELSE high := middle END
+  END;
+  low := Fields * low;
+  IF low < List.Count(f.entries) THEN
+    IF List.Get(f.entries, low) = variable THEN
+      part.start := List.Get(f.entries, low + 1); left := List.Get(f.entries, low + 2);
+      WHILE left > 0 DO                                (* once, unless the name is very long *)
+        part.count := left; IF left > LEN(block) THEN part.count := LEN(block) END;
+        ASSERT(Managed.CopyFrom(f.names, part, block, 0)); ASSERT(Managed.Freeze(block, part.count, more) = Managed.Ok); raw := Give(raw) + more; INC(part.start, part.count); DEC(left, part.count)
+      END;
+      ASSERT(Text.Decode(raw, name, i) = 0)
+    END
+  END
+RETURN name
+END Name;
+
+(* ---- Clauses ---- *)
+
+(** The number of clauses, with those that the counting procedures wrote. *)
+PROCEDURE Clauses*(f: Formula): INTEGER;
+RETURN f.clauses
+END Clauses;
+
+(** The number of literals, counting a 0 after each clause. *)
+PROCEDURE Length*(f: Formula): INTEGER;
+RETURN List.Count(f.literals)
+END Length;
+
+(** All clauses as one sequence, position 0 to Length - 1. A 0 ends each clause. *)
+PROCEDURE Literal*(f: Formula; position: INTEGER): INTEGER;
+RETURN List.Get(f.literals, position)
+END Literal;
+
+(* The variable of a literal from the caller, who must not mean a help variable. *)
+PROCEDURE Need(VAR f: Formula; literal: INTEGER);
+BEGIN
+  ASSERT((literal # 0) & (literal >= -MaxVariables) & (literal <= MaxVariables));
+  IF IsHelp(f, ABS(literal)) THEN
+    IF Console.ErrorLine("Numbers.Formula: " + Text.FromInt(ABS(literal)) + " is a help variable; take NewVariable for one of your own, or call Adopt if you mean this one") = IO.Ok THEN END;
+    ASSERT(FALSE)                                      (* see the line above on stderr *)
+  END;
+  Declare(f, ABS(literal))
+END Need;
+
+(* Before a help variable is made, all variables of the caller must have their numbers. *)
+PROCEDURE NeedAll(VAR f: Formula; literals: List.List);
+VAR i: INTEGER;
+BEGIN FOR i := 0 TO List.Count(literals) - 1 DO Need(f, List.Get(literals, i)) END
+END NeedAll;
+
+PROCEDURE Put(VAR f: Formula; literal: INTEGER);
+BEGIN ASSERT(Length(f) < MaxLength); List.Add(f.literals, literal)
+END Put;
+
+PROCEDURE PutOwn(VAR f: Formula; literal: INTEGER);
+BEGIN Need(f, literal); Put(f, literal)
+END PutOwn;
+
+PROCEDURE End(VAR f: Formula);
+BEGIN ASSERT(Length(f) < MaxLength); List.Add(f.literals, 0); INC(f.clauses)
+END End;
+
+(** At least one of the literals is true. Without literals nothing can satisfy f any more. New numbers are declared. A literal
+    0 or of a help variable stops the program, here and in all procedures below that take literals. *)
+PROCEDURE Clause*(VAR f: Formula; literals: List.List);
+VAR i: INTEGER;
+BEGIN FOR i := 0 TO List.Count(literals) - 1 DO PutOwn(f, List.Get(literals, i)) END; End(f)
+END Clause;
+
+(** At least one of the literals is false: they are not all true. *)
+PROCEDURE NotAll*(VAR f: Formula; literals: List.List);
+VAR i: INTEGER;
+BEGIN FOR i := 0 TO List.Count(literals) - 1 DO PutOwn(f, -List.Get(literals, i)) END; End(f)
+END NotAll;
+
+(** The literal is true. *)
+PROCEDURE Require*(VAR f: Formula; a: INTEGER);
+BEGIN PutOwn(f, a); End(f)
+END Require;
+
+(** At least one of the two is true. *)
+PROCEDURE Either*(VAR f: Formula; a, b: INTEGER);
+BEGIN PutOwn(f, a); PutOwn(f, b); End(f)
+END Either;
+
+(** If a is true, b is true. *)
+PROCEDURE Implies*(VAR f: Formula; a, b: INTEGER);
+BEGIN Either(f, -a, b)
+END Implies;
+
+(** Both are true, or both are false. *)
+PROCEDURE Equivalent*(VAR f: Formula; a, b: INTEGER);
+BEGIN Implies(f, a, b); Implies(f, b, a)
+END Equivalent;
+
+(* ---- Counting ---- These may add help variables. ---- *)
+
+PROCEDURE Two(VAR f: Formula; a, b: INTEGER);
+BEGIN Put(f, a); Put(f, b); End(f)
+END Two;
+
+(* Sinz's sequential counter: More(i, j) says that more than j of the literals
+   0 to i are true. Factor 1 or -1 is for all literals. *)
+PROCEDURE Counter(VAR f: Formula; literals: List.List; factor, most: INTEGER);
+VAR count, first, i, j, x: INTEGER;
+
+  PROCEDURE More(i, j: INTEGER): INTEGER;
+  RETURN first + i * most + j
+  END More;
+
+BEGIN
+  count := List.Count(literals); ASSERT(most <= MaxVariables DIV count); first := Help(f, (count - 1) * most);
+  FOR i := 0 TO count - 1 DO
+    x := factor * List.Get(literals, i);
+    IF i > 0 THEN Two(f, -x, -More(i - 1, most - 1)) END;
+    IF i < count - 1 THEN
+      Two(f, -x, More(i, 0));
+      IF i > 0 THEN
+        FOR j := 0 TO most - 1 DO Two(f, -More(i - 1, j), More(i, j)) END;
+        FOR j := 1 TO most - 1 DO Put(f, -x); Put(f, -More(i - 1, j - 1)); Put(f, More(i, j)); End(f) END
+      END
+    END
+  END
+END Counter;
+
+PROCEDURE Bound(VAR f: Formula; literals: List.List; factor, most: INTEGER);
+VAR count, i, j: INTEGER;
+BEGIN
+  NeedAll(f, literals); count := List.Count(literals);
+  IF most < 0 THEN End(f)                                            (* impossible: the empty clause *)
+  ELSIF most = 0 THEN FOR i := 0 TO count - 1 DO Put(f, -factor * List.Get(literals, i)); End(f) END
+  ELSIF (most = 1) & (count <= 5) THEN  (* LIMITS.md#two-ways-to-the-same-result *)
+    FOR i := 0 TO count - 1 DO
+      FOR j := 0 TO i - 1 DO Two(f, -factor * List.Get(literals, j), -factor * List.Get(literals, i)) END
+    END
+  ELSIF most < count THEN Counter(f, literals, factor, most)
+  END
+END Bound;
+
+(** At most "most" of the literals are true. One that is listed twice counts twice. This may add help variables: about most for
+    each literal. With most below 0 nothing can satisfy f any more. *)
+PROCEDURE AtMost*(VAR f: Formula; literals: List.List; most: INTEGER);
+BEGIN Bound(f, literals, 1, most)
+END AtMost;
+
+(** At least "least" of the literals are true. It counts, and may add help variables, as AtMost does. *)
+PROCEDURE AtLeast*(VAR f: Formula; literals: List.List; least: INTEGER);
+BEGIN IF least = 1 THEN Clause(f, literals) ELSE Bound(f, literals, -1, List.Count(literals) - least) END
+END AtLeast;
+
+(** So many of the literals are true, not more and not fewer. This is AtMost and AtLeast together. *)
+PROCEDURE Exactly*(VAR f: Formula; literals: List.List; count: INTEGER);
+BEGIN AtMost(f, literals, count); AtLeast(f, literals, count)
+END Exactly;
+
+(** No two of the literals are true. More than five literals take help variables. *)
+PROCEDURE AtMostOne*(VAR f: Formula; literals: List.List);
+BEGIN AtMost(f, literals, 1)
+END AtMostOne;
+
+(** One of the literals is true and no other one. More than five literals take help variables. *)
+PROCEDURE ExactlyOne*(VAR f: Formula; literals: List.List);
+BEGIN Exactly(f, literals, 1)
+END ExactlyOne;
+
+(** The number of true literals is odd, or with FALSE it is even. More than four literals take help variables. *)
+PROCEDURE Parity*(VAR f: Formula; literals: List.List; odd: BOOLEAN);
+VAR part: ARRAY 4 OF INTEGER; count, held, i, sum: INTEGER;  (* LIMITS.md#two-ways-to-the-same-result *)
+
+  (* Exclude every way in which part[0..held-1] has the wrong parity. *)
+  PROCEDURE Write(odd: BOOLEAN);
+  VAR way, i: INTEGER; parity: BOOLEAN;
+  BEGIN
+    FOR way := 0 TO LSL(1, held) - 1 DO
+      parity := FALSE; FOR i := 0 TO held - 1 DO IF ODD(ASR(way, i)) THEN parity := ~parity END END;
+      IF parity # odd THEN
+        FOR i := 0 TO held - 1 DO IF ODD(ASR(way, i)) THEN Put(f, -part[i]) ELSE Put(f, part[i]) END END; End(f)
+      END
+    END
+  END Write;
+
+BEGIN
+  NeedAll(f, literals); count := List.Count(literals); held := 0;
+  FOR i := 0 TO count - 1 DO
+    IF (held = 3) & (i < count - 1) THEN                  (* a new variable stands for these three *)
+      sum := Help(f, 1); part[3] := sum; held := 4; Write(FALSE); part[0] := sum; held := 1  (* LIMITS.md#two-ways-to-the-same-result *)
+    END;
+    part[held] := List.Get(literals, i); INC(held)
+  END;
+  Write(odd)
+END Parity;
+
+(* ---- Models ---- A model is the set of the variables that are true. ---- *)
+
+(** What a model says about a literal. A variable that is not in the model is false. *)
+PROCEDURE IsTrue*(model: BitSet.Set; literal: INTEGER): BOOLEAN;
+RETURN BitSet.Contains(model, ABS(literal)) = (literal > 0)
+END IsTrue;
+
+(** The model without the help variables of f, to show or compare it. Result may be the same variable as model. *)
+PROCEDURE WithoutHelp*(f: Formula; model: BitSet.Set; VAR result: BitSet.Set);
+VAR own: BitSet.Set; variable: INTEGER;
+BEGIN
+  variable := BitSet.Next(model, BitSet.None);
+  WHILE variable # BitSet.None DO IF ~IsHelp(f, variable) THEN BitSet.Include(own, variable) END; variable := BitSet.Next(model, variable) END;
+  result := own
+END WithoutHelp;
+
+(** The model makes at least one literal of every clause true. This checks an answer without trust in the solver. *)
+PROCEDURE Satisfied*(f: Formula; model: BitSet.Set): BOOLEAN;
+VAR i, literal: INTEGER; clause, all: BOOLEAN;
+BEGIN
+  clause := FALSE; all := TRUE;
+  FOR i := 0 TO Length(f) - 1 DO
+    literal := Literal(f, i);
+    IF literal = 0 THEN IF ~clause THEN all := FALSE END; clause := FALSE
+    ELSIF IsTrue(model, literal) THEN clause := TRUE
+    END
+  END
+RETURN all
+END Satisfied;
+
+(** F has at least the variables of older, and starts with exactly its clauses. *)
+PROCEDURE Extends*(f, older: Formula): BOOLEAN;
+RETURN (f.variables >= older.variables) & (f.clauses >= older.clauses) & List.StartsWith(f.literals, older.literals)
+END Extends;
+END Numbers.Formula.

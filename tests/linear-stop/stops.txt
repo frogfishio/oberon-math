@@ -1,0 +1,75 @@
+0 1 Numbers.Matrix.Get: there is no row 2, the matrix is 2 by 3
+1 1 Numbers.Matrix.Get: there is no column 3, the matrix is 2 by 3
+2 1 Numbers.Matrix.Set: there is no row -1, the matrix is 2 by 3
+3 1 Numbers.Matrix.Set: there is no column -1, the matrix is 2 by 3
+4 1 Numbers.Matrix.Item: a 2 by 3 matrix is not a vector
+5 1 Numbers.Matrix.Item: there is no element 4, the vector is 4 by 1
+6 1 Numbers.Matrix.SetItem: there is no element -1, the vector is 4 by 1
+7 1 Numbers.Matrix.Multiply: the sizes 2 by 3 and 2 by 2 do not fit
+8 1 Numbers.Matrix.Add: the sizes 2 by 3 and 2 by 2 do not fit
+9 1 Numbers.Matrix.Dot: the sizes 2 by 3 and 2 by 2 do not fit
+10 1 Numbers.Matrix.TakeRows: 2 rows from row 1 are not in a matrix of 2 by 3
+11 1 Numbers.Matrix.TakeColumns: 0 columns from column 4 are not in a matrix of 2 by 3
+12 1 Numbers.Matrix.Stack: the sizes 2 by 3 and 2 by 2 do not fit
+13 1 Numbers.Matrix.Beside: the sizes 2 by 3 and 4 by 1 do not fit
+14 1 Numbers.Matrix.Zero: 200000 by 200000 is more than MaxElements
+15 1 Numbers.Matrix.Zero: a size is negative
+16 1 Numbers.Linear.Solve: a 2 by 3 matrix is not square
+17 1 Numbers.Linear.Solve: the sizes 2 by 2 and 4 by 1 do not fit
+18 1 Numbers.Linear.LeastSquares: the sizes 2 by 3 and 4 by 1 do not fit
+19 1 Numbers.Linear.Determinant: a 2 by 3 matrix is not square
+20 1 Numbers.Linear.Cholesky: a 2 by 3 matrix is not square
+21 1 Numbers.Linear.Inverse: a 2 by 3 matrix is not square
+22 1 Numbers.Linear.SolveWith: the sizes 2 by 2 and 4 by 1 do not fit
+23 1 Numbers.Matrix.SetRow: the sizes 2 by 3 and 4 by 1 do not fit
+24 1 Numbers.Matrix.SetColumn: the sizes 2 by 3 and 4 by 1 do not fit
+25 1 Numbers.Matrix.FromDiagonal: a 2 by 3 matrix is not a vector
+26 1 Numbers.Spectrum.Symmetric: a 2 by 3 matrix is not square
+27 1 Numbers.Spectrum.General: a 2 by 3 matrix is not square
+28 1 Numbers.Spectrum.Exponential: a 2 by 3 matrix is not square
+29 1 Numbers.Spectrum.MinimumNorm: the sizes 2 by 3 and 4 by 1 do not fit
+30 1 Numbers.FFT.Forward: a signal has 1 or 2 columns, not the size 2 by 3
+31 1 Numbers.FFT.ForwardReal: a real signal has 1 column, not the size 2 by 2
+32 1 Numbers.FFT.InverseReal: the size 2 by 2 is not that of half a spectrum of this length
+33 1 Numbers.FFT.Cyclic: the sizes 2 by 2 and 4 by 1 do not fit
+34 1 Numbers.FFT.Convolve: a signal has 1 or 2 columns, not the size 2 by 3
+35 1 Numbers.Sparse.Add: there is no place 2, 0 in a 2 by 2 matrix
+36 1 Numbers.Sparse.Add: there is no place 0, -1 in a 2 by 2 matrix
+37 1 Numbers.Sparse.Start: a size is negative
+38 1 Numbers.Sparse.Get: there is no place 0, 3 in a 2 by 3 matrix
+39 1 Numbers.Sparse.Entry: there is no element 1 of 1
+40 1 Numbers.Sparse.Multiply: the sizes 2 by 3 and 2 by 3 do not fit
+41 1 Numbers.Sparse.Product: the sizes 2 by 3 and 2 by 2 do not fit
+42 1 Numbers.Sparse.Combine: the sizes 2 by 3 and 2 by 2 do not fit
+43 1 Numbers.Sparse.Solve: a 2 by 3 matrix is not square
+44 1 Numbers.Sparse.Solve: the sizes 2 by 2 and 4 by 1 do not fit
+45 1 Numbers.Sparse.Iterate: the sizes 2 by 2 and 4 by 1 do not fit
+46 1 Numbers.Sparse.SolveWith: the solver was not prepared
+47 1 Numbers.Sparse.Lowest: a 2 by 3 matrix is not square
+48 1 Numbers.Sparse.Start: 40000000000 by 2 is more than MaxElements
+49 1 Numbers.Sparse.Prepare: a 2 by 3 matrix is not square
+50 1 Numbers.Draft.Put: the draft is not open; call Start or Edit first. Finish and Drop close it
+51 1 Numbers.Draft.Put: there is no row 2, the draft is 2 by 3
+52 1 Numbers.Draft.Get: there is no column 3, the draft is 2 by 3
+53 1 Numbers.Draft.PutRows: 2 rows from row 1 are not in a draft of 2 by 3
+54 1 Numbers.Draft.PutRows: 2 rows are 6 elements, and the array has 5
+55 1 Numbers.Draft.Put: a copy of this draft was used first; of two copies only the one that is used first goes on
+56 1 Numbers.Draft.Finish: a copy of this draft was used first; of two copies only the one that is used first goes on
+57 1 Numbers.Draft.Put: a copy of this draft was used first; of two copies only the one that is used first goes on
+58 1 Numbers.Draft.Append: a copy of this draft was used first; of two copies only the one that is used first goes on
+59 1 Numbers.Draft.Get: a copy of this draft was used first; of two copies only the one that is used first goes on
+60 1 Numbers.Draft.PutRows: a copy of this draft was used first; of two copies only the one that is used first goes on
+61 1 Numbers.Draft.Finish: a copy of this draft was used first; of two copies only the one that is used first goes on
+62 1 Numbers.Draft.Finish: the draft is not open; call Start or Edit first. Finish and Drop close it
+63 1 Numbers.Draft.Append: the draft has no columns
+64 1 Numbers.Draft.Put: column 1 of the last row is not there yet, call Append
+65 1 Numbers.Draft.PutRows: the last row is not full yet, call Append
+66 1 Numbers.Matrix.GetRows: 6 elements do not fit into an array of 5
+67 1 Numbers.Matrix.GetRows: 1 rows from row 2 are not in a matrix of 2 by 3
+68 1 Numbers.Draft.Start: a size is negative
+69 1 Numbers.Draft.Finish: a copy of this draft was used first; of two copies only the one that is used first goes on
+70 1 Numbers.Draft.Put: a copy of this draft was used first; of two copies only the one that is used first goes on
+71 1 Numbers.Draft.Put: a copy of this draft was used first; of two copies only the one that is used first goes on
+72 1 Numbers.Draft.Get: a copy of this draft was used first; of two copies only the one that is used first goes on
+73 1 Numbers.Draft.Put: a copy of this draft was used first; of two copies only the one that is used first goes on
+74 1 Numbers.Draft.Get: a copy of this draft was used first; of two copies only the one that is used first goes on

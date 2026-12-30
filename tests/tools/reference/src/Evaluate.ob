@@ -1,0 +1,67 @@
+MODULE Evaluate;
+(* From the text of a call in a test program to its exact value. *)
+IMPORT Text, L := Long, F := Functions, S := Samples, W := Wholes, D := Laws, T := Trials, I := Integrals, E := Elliptic, G := Signals;
+
+TYPE Call* = RECORD name: STRING; k: ARRAY 2 OF INTEGER END;
+
+(* Reads such as "Law(3, 1, b))": the name, and the numbers in front of the arguments. *)
+PROCEDURE Read*(s: STRING; VAR c: Call);
+VAR rest, item, more: STRING; i, at: INTEGER;
+BEGIN
+  IF ~Text.Cut(s, "(", c.name, rest) THEN c.name := ""; rest := "" END; c.k[0] := 0; c.k[1] := 0; i := 0;
+  WHILE (i < 2) & Text.Cut(rest, ",", item, more) & (Text.ParseInt(Text.Trim(item), c.k[i], at) = 0) DO INC(i); rest := more END
+END Read;
+
+PROCEDURE Unary(name: STRING): INTEGER;
+VAR k: INTEGER;
+BEGIN
+  IF name = "N.Expm1" THEN k := 0 ELSIF name = "N.Log1p" THEN k := 1 ELSIF name = "N.Log2" THEN k := 2 ELSIF name = "N.Log10" THEN k := 3 ELSIF name = "N.Cbrt" THEN k := 4
+  ELSIF name = "N.Sinh" THEN k := 5 ELSIF name = "N.Cosh" THEN k := 6 ELSIF name = "N.Tanh" THEN k := 7 ELSIF name = "N.Asinh" THEN k := 8 ELSIF name = "N.Acosh" THEN k := 9
+  ELSIF name = "N.Atanh" THEN k := 10 ELSIF name = "N.Asin" THEN k := 11 ELSIF name = "N.Acos" THEN k := 12 ELSIF name = "N.Atan" THEN k := 13 ELSE k := -1
+  END
+RETURN k
+END Unary;
+
+(* The value for the three arguments, which are words or whole numbers. *)
+PROCEDURE Value*(p: Call; x, y, z: INTEGER; VAR v: F.Value): BOOLEAN;
+VAR a, b, c: REAL; known: BOOLEAN; pair: S.List; n: STRING;
+BEGIN
+  a := L.OfBits(x); b := L.OfBits(y); c := L.OfBits(z); known := TRUE; n := p.name;
+  IF Unary(n) >= 0 THEN F.Elementary(Unary(n), a, v)
+  ELSIF n = "N.Hypot" THEN IF (ABS(a) = L.Infinity()) OR (ABS(b) = L.Infinity()) THEN F.Plain(L.Infinity(), v) ELSE pair[0] := a; pair[1] := b; S.Norm(pair, 2, v) END
+  ELSIF n = "S.Gamma" THEN F.Gamma(a, v) ELSIF n = "S.LogGamma" THEN F.LogGamma(a, v) ELSIF n = "S.Digamma" THEN F.Digamma(a, v) ELSIF n = "S.Trigamma" THEN F.Trigamma(a, v)
+  ELSIF n = "S.Beta" THEN F.Beta(a, b, FALSE, v) ELSIF n = "S.LogBeta" THEN F.Beta(a, b, TRUE, v)
+  ELSIF n = "S.Erf" THEN F.Erf(a, FALSE, v) ELSIF n = "S.Erfc" THEN F.Erf(a, TRUE, v) ELSIF n = "S.InverseErf" THEN F.InverseErf(a, v) ELSIF n = "S.InverseErfc" THEN F.InverseErfc(a, v)
+  ELSIF n = "S.GammaP" THEN F.GammaPQ(a, b, FALSE, v) ELSIF n = "S.GammaQ" THEN F.GammaPQ(a, b, TRUE, v)
+  ELSIF n = "S.InverseGammaP" THEN F.InverseGamma(a, b, FALSE, v) ELSIF n = "S.InverseGammaQ" THEN F.InverseGamma(a, b, TRUE, v)
+  ELSIF n = "S.BetaP" THEN F.BetaPQ(a, b, c, FALSE, v) ELSIF n = "S.BetaQ" THEN F.BetaPQ(a, b, c, TRUE, v)
+  ELSIF n = "S.InverseBetaP" THEN F.InverseBeta(a, b, c, FALSE, v) ELSIF n = "S.InverseBetaQ" THEN F.InverseBeta(a, b, c, TRUE, v)
+  ELSIF n = "S.ExpIntegral" THEN I.Ei(a, v) ELSIF n = "S.ExpIntegralE" THEN I.E(x, b, v) ELSIF n = "S.SinIntegral" THEN I.Si(a, v) ELSIF n = "S.CosIntegral" THEN I.Ci(a, v)
+  ELSIF n = "S.FresnelS" THEN I.Fresnel(a, TRUE, v) ELSIF n = "S.FresnelC" THEN I.Fresnel(a, FALSE, v) ELSIF n = "S.ErfcScaled" THEN I.Scaled(a, v) ELSIF n = "S.Dawson" THEN I.Dawson(a, v)
+  ELSIF n = "S.LambertW" THEN I.Lambert(a, FALSE, v) ELSIF n = "S.LambertWLower" THEN I.Lambert(a, TRUE, v) ELSIF n = "S.Zeta" THEN I.Zeta(a, FALSE, v) ELSIF n = "S.ZetaMinusOne" THEN I.Zeta(a, TRUE, v)
+  ELSIF n = "E.K" THEN E.Complete(0, 0.0, a, v) ELSIF n = "E.E" THEN E.Complete(1, 0.0, a, v) ELSIF n = "E.CompletePi" THEN E.Complete(2, a, b, v)
+  ELSIF n = "E.F" THEN E.Incomplete(0, 0.0, a, b, v) ELSIF n = "E.IncompleteE" THEN E.Incomplete(1, 0.0, a, b, v) ELSIF n = "E.IncompletePi" THEN E.Incomplete(2, a, b, c, v)
+  ELSIF n = "E.CarlsonF" THEN E.Carlson(FALSE, a, b, c, 0.0, v) ELSIF n = "E.CarlsonC" THEN E.Carlson(FALSE, a, b, b, 0.0, v) ELSIF n = "E.CarlsonD" THEN E.Carlson(TRUE, a, b, c, c, v)
+  ELSIF n = "E.CarlsonJ" THEN E.Carlson(TRUE, a, b, c, S.first[0], v) ELSIF n = "Jacobi" THEN E.Jacobi(p.k[0], a, b, v)
+  ELSIF n = "B.J" THEN F.Bessel("J", x, b, v) ELSIF n = "B.Y" THEN F.Bessel("Y", x, b, v) ELSIF n = "B.I" THEN F.Bessel("I", x, b, v) ELSIF n = "B.K" THEN F.Bessel("K", x, b, v)
+  ELSIF (n = "Total") OR (n = "Merged") THEN S.Total(x, v) ELSIF n = "Dot" THEN S.Dot(x, v) ELSIF n = "Norm" THEN S.Norm(S.first, x, v) ELSIF n = "A.MulAdd" THEN S.MulAdd(a, b, c, v)
+  ELSIF n = "Stat" THEN S.Statistic(p.k[0], x, v) ELSIF n = "Pair" THEN S.OfPairs(p.k[0], x, v)
+  ELSIF (n = "Quantile") OR (n = "Sorted") THEN S.Quantile(x, b, v) ELSIF n = "Bin" THEN S.Bin(x, y, v)
+  ELSIF n = "Respond" THEN G.Response(p.k[0], a, v) ELSIF n = "Filtered" THEN G.Filtered(p.k[0] = 1, x, y, v) ELSIF n = "Lag" THEN G.Lag(x, y, z, v) ELSIF n = "Later" THEN G.Later(x, y, c, v)
+  ELSIF n = "Density" THEN G.Density(p.k[0], x, y, v) ELSIF n = "Sampled" THEN G.Sampled(x, y, v)
+  ELSIF n = "Law" THEN D.Law(p.k[0], p.k[1], b, v) ELSIF n = "Trial" THEN T.Trial(p.k[0], p.k[1], x, y, b, v)
+  ELSE known := FALSE
+  END
+RETURN known
+END Value;
+
+(* The same for calls whose value is an INTEGER. *)
+PROCEDURE Whole*(p: Call; x, y, z: INTEGER; VAR value: INTEGER): BOOLEAN;
+VAR known: BOOLEAN;
+BEGIN
+  known := TRUE;
+  IF p.name = "Whole" THEN value := W.Value(p.k[0], x, y, z) ELSIF p.name = "Close" THEN value := W.Nearest(L.OfBits(x), y, p.k[0] = 1) ELSE known := FALSE END
+RETURN known
+END Whole;
+
+END Evaluate.

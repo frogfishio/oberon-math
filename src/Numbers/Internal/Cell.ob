@@ -1,0 +1,189 @@
+MODULE Numbers.Internal.Cell;
+(* Internal to @oberon/math: whole numbers of any size that are quick while
+   they are small. Numbers.Certificate does not use it, so that a fault here
+   cannot hide in both. *)
+IMPORT B := BigNum;
+
+CONST
+  Small = 1152921504606846976; Half = 1073741824;      (* 2^60, 2^30. LIMITS.md#whole-numbers-in-64-bits *)
+  Quick = 8600;                                        (* bits up to which BigNum works in one array. LIMITS.md#cost-of-a-long-product *)
+
+TYPE Number* = RECORD value: INTEGER; long: BOOLEAN; big: B.Integer END;      (* value counts unless long *)
+
+PROCEDURE ToBig*(x: Number; VAR result: B.Integer);
+BEGIN IF x.long THEN result := x.big ELSE B.FromInteger(x.value, result) END
+END ToBig;
+
+PROCEDURE FromBig*(x: B.Integer; VAR result: Number);
+VAR new: Number;
+BEGIN
+  new.long := B.ToInteger(x, new.value) # B.Ok; IF ~new.long THEN new.long := (new.value > Small) OR (new.value < -Small) END;
+  IF new.long THEN new.big := x END; result := new
+END FromBig;
+
+PROCEDURE FromInteger*(x: INTEGER; VAR result: Number);
+VAR new: Number;
+BEGIN ASSERT(ABS(x) <= Small); new.value := x; result := new
+END FromInteger;
+
+PROCEDURE Sign*(x: Number): INTEGER;
+VAR sign: INTEGER;
+BEGIN IF x.long THEN sign := B.Sign(x.big) ELSE sign := ORD(x.value > 0) - ORD(x.value < 0) END
+RETURN sign
+END Sign;
+
+PROCEDURE Negate*(VAR x: Number);
+BEGIN IF x.long THEN B.Negate(x.big, x.big) ELSE x.value := -x.value END
+END Negate;
+
+(* The steps of a product of two numbers of this length, and more than those of a sum.
+   Up to 288 limbs,
+   which are 8,600 bits, the time grows with the square of the length, and above it is three
+   times as long for twice the length. *)
+PROCEDURE Cost*(bits: INTEGER): INTEGER;
+VAR times, cost: INTEGER;
+BEGIN
+  IF bits <= Quick THEN cost := 24 + bits DIV 9 + bits * bits DIV 15000
+  ELSE times := 1; WHILE bits > 2 * Quick DO bits := bits DIV 2; times := 3 * times END; cost := times * (24 + bits DIV 9 + bits * bits DIV 10000)  (* LIMITS.md#cost-of-a-long-product *)
+  END
+RETURN cost
+END Cost;
+
+(* The same for a product of this size. *)
+PROCEDURE Weight*(x: Number): INTEGER;
+VAR weight: INTEGER;
+BEGIN IF x.long THEN weight := Cost(B.BitLength(x.big)) ELSE weight := 1 END
+RETURN weight
+END Weight;
+
+(* The steps of GCD, which takes as long as two or three products, at any length up to
+   330,000 bits. *)
+PROCEDURE CommonWeight*(a, b: Number): INTEGER;
+RETURN Weight(a) + Weight(b)
+END CommonWeight;
+
+PROCEDURE IsHalf(x: Number): BOOLEAN;
+RETURN ~x.long & (x.value < Half) & (x.value > -Half)
+END IsHalf;
+
+(* x := (x * p - a * b) / d, where d divides it and is not 0. *)
+PROCEDURE Combine*(VAR x: Number; p, a, b, d: Number);
+VAR s, t, u: B.Integer; value: INTEGER;
+BEGIN
+  IF IsHalf(x) & IsHalf(p) & IsHalf(a) & IsHalf(b) & ~d.long THEN
+    value := x.value * p.value - a.value * b.value; IF d.value # 1 THEN ASSERT(value MOD ABS(d.value) = 0); value := value DIV d.value END;
+    x.value := value; IF ABS(value) > Small THEN x.long := TRUE; B.FromInteger(value, x.big) END
+  ELSE
+    ToBig(x, s); ToBig(p, t); B.Multiply(s, t, s); ToBig(a, t); ToBig(b, u); B.Multiply(t, u, t); B.Subtract(s, t, s);
+    ToBig(d, t); ASSERT(B.DivMod(s, t, s, u) = B.Ok); ASSERT(B.Sign(u) = 0); FromBig(s, x)
+  END
+END Combine;
+
+(* The sign of a * b - c * d. *)
+PROCEDURE Compare*(a, b, c, d: Number): INTEGER;
+VAR s, t, u: B.Integer; value: INTEGER;
+BEGIN
+  IF IsHalf(a) & IsHalf(b) & IsHalf(c) & IsHalf(d) THEN value := a.value * b.value - c.value * d.value; value := ORD(value > 0) - ORD(value < 0)
+  ELSE ToBig(a, s); ToBig(b, t); B.Multiply(s, t, s); ToBig(c, t); ToBig(d, u); B.Multiply(t, u, t); value := B.Compare(s, t)
+  END
+RETURN value
+END Compare;
+
+(* ---- Arithmetic ---- A result may be an operand. ---- *)
+
+PROCEDURE Set(value: INTEGER; VAR result: Number);     (* any INTEGER *)
+VAR new: Number;
+BEGIN IF ABS(value) <= Small THEN new.value := value ELSE new.long := TRUE; B.FromInteger(value, new.big) END; result := new
+END Set;
+
+PROCEDURE Add*(a, b: Number; VAR result: Number);
+VAR s, t: B.Integer;
+BEGIN
+  IF ~a.long & ~b.long THEN Set(a.value + b.value, result)
+  ELSE ToBig(a, s); ToBig(b, t); B.Add(s, t, s); FromBig(s, result)
+  END
+END Add;
+
+PROCEDURE Subtract*(a, b: Number; VAR result: Number);
+VAR minus: Number;
+BEGIN minus := b; Negate(minus); Add(a, minus, result)
+END Subtract;
+
+PROCEDURE Multiply*(a, b: Number; VAR result: Number);
+VAR s, t: B.Integer;
+BEGIN
+  IF IsHalf(a) & IsHalf(b) THEN Set(a.value * b.value, result)
+  ELSE ToBig(a, s); ToBig(b, t); B.Multiply(s, t, s); FromBig(s, result)
+  END
+END Multiply;
+
+(* As DIV and MOD: the remainder is never negative. Traps if b is 0. *)
+PROCEDURE DivMod*(a, b: Number; VAR quotient, remainder: Number);
+VAR s, t, u: B.Integer; rest: INTEGER;
+BEGIN
+  IF ~a.long & ~b.long THEN rest := a.value MOD b.value; Set(a.value DIV b.value, quotient); Set(rest, remainder)
+  ELSE ToBig(a, s); ToBig(b, t); ASSERT(B.DivMod(s, t, s, u) = B.Ok); FromBig(s, quotient); FromBig(u, remainder)
+  END
+END DivMod;
+
+(* The quotient, which must have no remainder. *)
+PROCEDURE Divide*(a, b: Number; VAR quotient: Number);
+VAR rest, new: Number;
+BEGIN DivMod(a, b, new, rest); ASSERT(Sign(rest) = 0); quotient := new
+END Divide;
+
+(* Never negative. *)
+PROCEDURE GCD*(a, b: Number; VAR result: Number);
+VAR s, t: B.Integer; x, y, z: INTEGER; u, v, w, q: Number;
+BEGIN
+  u := a; v := b;
+  IF u.long # v.long THEN                              (* one step makes both small *)
+    IF v.long THEN w := u; u := v; v := w END; IF Sign(v) # 0 THEN DivMod(u, v, q, w); u := v; v := w END
+  END;
+  IF ~u.long & ~v.long THEN
+    x := ABS(u.value); y := ABS(v.value); WHILE y # 0 DO z := x MOD y; x := y; y := z END; Set(x, result)
+  ELSE ToBig(u, s); ToBig(v, t); B.GCD(s, t, s); FromBig(s, result)
+  END
+END GCD;
+
+(* -1 if a < b, 0 if they are equal, 1 if a > b *)
+PROCEDURE Order*(a, b: Number): INTEGER;
+VAR order: INTEGER; s, t: B.Integer;
+BEGIN
+  IF a.long OR b.long THEN ToBig(a, s); ToBig(b, t); order := B.Compare(s, t) ELSE order := ORD(a.value > b.value) - ORD(a.value < b.value) END
+RETURN order
+END Order;
+
+PROCEDURE IsOne*(a: Number): BOOLEAN;
+RETURN ~a.long & (a.value = 1)
+END IsOne;
+
+(* a MOD m, for a small m above 0. *)
+PROCEDURE Residue*(a: Number; m: INTEGER): INTEGER;
+VAR q, rest, by: Number;
+BEGIN IF a.long THEN FromInteger(m, by); DivMod(a, by, q, rest) ELSE rest.value := a.value MOD m END
+RETURN rest.value
+END Residue;
+
+(* The value if it is small. *)
+PROCEDURE ToInteger*(a: Number; VAR value: INTEGER): BOOLEAN;
+BEGIN IF ~a.long THEN value := a.value END
+RETURN ~a.long
+END ToInteger;
+
+PROCEDURE Power*(base: Number; exponent: INTEGER; VAR result: Number);
+VAR new, square: Number;
+BEGIN
+  FromInteger(1, new); square := base;
+  WHILE exponent > 0 DO
+    IF ODD(exponent) THEN Multiply(new, square, new) END; exponent := exponent DIV 2; IF exponent > 0 THEN Multiply(square, square, square) END
+  END;
+  result := new
+END Power;
+
+PROCEDURE Bits*(a: Number): INTEGER;
+VAR x: B.Integer;
+BEGIN ToBig(a, x)
+RETURN B.BitLength(x)
+END Bits;
+END Numbers.Internal.Cell.

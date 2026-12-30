@@ -1,0 +1,15 @@
+[package]
+name = "@oberon/math"
+version = "1.0.0"
+dialect = "oberon/07z"
+encoding = "source/utf8"
+description = "Mathematics with stated, measured accuracy: special functions, statistics, distributions, tests, number theory, matrices, sparse systems, transforms, integrals, fits and differential equations; exact and discrete: graphs, SAT with proofs, integer programs, polynomials, formulas and Groebner bases."
+keywords = ["oberon", "oberon-07z", "math", "statistics", "linear-algebra", "numerics", "algebra", "graphs", "sat"]
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+files = ["src/**", "docs/**", "README.md", "CHANGELOG.md", "TODO.md", "LIMITS.md", "LICENSE"]
+
+[dependencies]
+"@oberon/bignum" = "^1.0.1"
+"@oberon/stdlib" = "^1.0.0"

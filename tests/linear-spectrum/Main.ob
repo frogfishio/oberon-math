@@ -1,0 +1,263 @@
+MODULE Main;
+(* Eigenvalues and singular values by what defines them. Residuals are formed
+   with about 32 digits and compared with u * n * the size of the matrix, for
+   u = 2^-53. *)
+IMPORT SYSTEM, Grid := Numbers.Internal.Grid, Words := Numbers.Text, M := Numbers.Matrix, S := Numbers.Spectrum, Check := Numbers.Internal.Check, Math, Text, IO, C := IO.Console, Store := Numbers.Internal.Store;
+
+CONST
+  Unit = 1.1102230246251565E-16;
+  Infinity = SYSTEM.VAL(REAL, SYSTEM.VAL(UINT64, 7FF0000000000000H));
+  Pi = 3.141592653589793;
+
+VAR errorAt: INTEGER; seed: INTEGER; worst: ARRAY 6 OF REAL;     (* symmetric, its vectors, SVD, its vectors, general, inverse *)
+
+PROCEDURE Uniform(): REAL;                      (* from -1 to 1 *)
+BEGIN seed := (seed * 1103515245 + 12345) MOD 2147483648
+RETURN FLT(seed) / 1073741824.0 - 1.0
+END Uniform;
+
+PROCEDURE Note(k: INTEGER; x, limit: REAL);
+BEGIN IF ~(x <= worst[k]) THEN worst[k] := x END; ASSERT(x <= limit) END Note;
+
+(* The largest element of |a * x - y * diag(d) - z * diag(e)|, over u * n * size. *)
+PROCEDURE Residual(a, x, y, d, z, e: M.Matrix; size: REAL): REAL;
+VAR g, h, p, q: Grid.Grid; i, j: INTEGER; hi, lo, most: REAL;
+BEGIN
+  Store.Load(a, FALSE, g); DEFER Grid.Close(g); Store.Load(x, TRUE, h); DEFER Grid.Close(h);
+  Store.Load(y, FALSE, p); DEFER Grid.Close(p); Store.Load(z, FALSE, q); DEFER Grid.Close(q); most := 0.0;
+  FOR i := 0 TO g.lines - 1 DO
+    FOR j := 0 TO h.lines - 1 DO
+      hi := 0.0; lo := 0.0; Grid.AddProduct(-Grid.Get(p, i, j), M.Item(d, j), hi, lo); Grid.AddProduct(-Grid.Get(q, i, j), M.Item(e, j), hi, lo);
+      Grid.WideDot(g, i, h, j, hi, lo); hi := ABS(hi + lo); IF ~(hi <= most) THEN most := hi END
+    END
+  END;
+  IF most # 0.0 THEN most := most / size / Unit / FLT(Math.Max(1, Math.Max(g.lines, g.size))) END
+RETURN most
+END Residual;
+
+(* How far the columns of q are from orthonormal. *)
+PROCEDURE Skew(q: M.Matrix): REAL;
+VAR t, one, d, zero: M.Matrix;
+BEGIN
+  M.Transpose(q, t); M.Identity(M.Columns(q), one); M.Zero(M.Columns(q), 1, zero); M.Diagonal(one, d)
+RETURN Residual(t, q, one, d, one, zero, 1.0)
+END Skew;
+
+PROCEDURE Even(VAR a: M.Matrix);
+VAR t: M.Matrix;
+BEGIN M.Transpose(a, t); M.Add(a, t, a) END Even;
+
+PROCEDURE CheckSymmetric(a: M.Matrix; VAR w: M.Matrix);
+VAR v, zero: M.Matrix; i, n: INTEGER;
+BEGIN
+  n := M.Rows(a); ASSERT(S.Symmetric(a, w, v) = S.Ok); M.Zero(n, 1, zero);
+  ASSERT((M.Rows(w) = n) & (M.Columns(w) = 1) & (M.Rows(v) = n) & (M.Columns(v) = n));
+  Note(0, Residual(a, v, v, w, v, zero, M.Largest(a)), 4.0); Note(1, Skew(v), 4.0);
+  FOR i := 1 TO n - 1 DO ASSERT(M.Item(w, i - 1) <= M.Item(w, i)) END
+END CheckSymmetric;
+
+PROCEDURE CheckSVD(a: M.Matrix; VAR s: M.Matrix);
+VAR u, v, t, zero: M.Matrix; i, k: INTEGER;
+BEGIN
+  ASSERT(S.SVD(a, u, s, v) = S.Ok); k := Math.Min(M.Rows(a), M.Columns(a)); M.Zero(k, 1, zero);
+  ASSERT((M.Rows(s) = k) & (M.Rows(u) = M.Rows(a)) & (M.Columns(u) = k) & (M.Rows(v) = M.Columns(a)) & (M.Columns(v) = k));
+  Note(3, Skew(u), 4.0); Note(3, Skew(v), 4.0);
+  (* With square orthogonal v, a * v = u * s says that a = u * s * v'. Otherwise use the other side as well. *)
+  Note(2, Residual(a, v, u, s, u, zero, M.Largest(a)), 8.0);
+  M.Transpose(a, t); Note(2, Residual(t, u, v, s, v, zero, M.Largest(a)), 8.0);
+  FOR i := 0 TO k - 1 DO ASSERT((M.Item(s, i) >= 0.0) & ((i = 0) OR (M.Item(s, i) <= M.Item(s, Math.Max(i - 1, 0))))) END
+END CheckSVD;
+
+PROCEDURE CheckGeneral(a: M.Matrix; VAR w: M.Matrix);
+VAR re, im, x, y, alone, minus: M.Matrix; i, j, n: INTEGER; sum, size, most: REAL; found: BOOLEAN;
+BEGIN
+  n := M.Rows(a); ASSERT(S.Values(a, alone) = S.Ok); ASSERT(S.General(a, w, re, im) = S.Ok); ASSERT(M.Equal(w, alone)); ASSERT((M.Rows(w) = n) & (M.Columns(w) = 2));
+  M.Column(w, 0, x); M.Column(w, 1, y); M.Scale(-1.0, y, minus);
+  (* a * (re + i im) = (re + i im) * (x + i y) *)
+  Note(4, Residual(a, re, re, x, im, minus, M.Largest(a)), 8.0); Note(4, Residual(a, im, re, y, im, x, M.Largest(a)), 8.0);
+  FOR j := 0 TO n - 1 DO
+    sum := 0.0; most := 0.0;
+    FOR i := 0 TO n - 1 DO size := M.Get(re, i, j) * M.Get(re, i, j) + M.Get(im, i, j) * M.Get(im, i, j); sum := sum + size; IF size > most THEN most := size END END;
+    ASSERT(ABS(sum - 1.0) < 1.0E-14);
+    i := 0; found := FALSE;                             (* a largest element is real and positive *)
+    WHILE (i < n) & ~found DO size := M.Get(re, i, j); found := (M.Get(im, i, j) = 0.0) & (size > 0.0) & (size * size > 0.99999 * most); INC(i) END;
+    ASSERT(found);
+    IF j > 0 THEN ASSERT((M.Item(x, j - 1) < M.Item(x, j)) OR (M.Item(x, j - 1) = M.Item(x, j)) & (M.Item(y, j - 1) <= M.Item(y, j))) END;
+    IF M.Item(y, j) = 0.0 THEN FOR i := 0 TO n - 1 DO ASSERT(M.Get(im, i, j) = 0.0) END
+    ELSE                                                (* the conjugate is there, to the last bit *)
+      i := 0; WHILE (i < n) & ~((M.Item(x, Math.Min(i, n - 1)) = M.Item(x, j)) & (M.Item(y, Math.Min(i, n - 1)) = -M.Item(y, j))) DO INC(i) END; ASSERT(i < n)
+    END
+  END
+END CheckGeneral;
+
+(* The four properties of Penrose, for the given limit relative to the condition. *)
+PROCEDURE CheckInverse(a: M.Matrix; rank: INTEGER);
+VAR x, p, q, t: M.Matrix; k: INTEGER; size: REAL;
+
+  PROCEDURE Near(p, q: M.Matrix; size: REAL);
+  VAR d: M.Matrix; e: REAL;
+  BEGIN
+    M.Subtract(p, q, d); e := M.Largest(d);
+    IF e # 0.0 THEN e := e / (size * Unit * FLT(Math.Max(M.Rows(a), M.Columns(a)))) END; Note(5, e, 8.0)
+  END Near;
+
+BEGIN
+  ASSERT(S.Rank(a, k) = S.Ok); ASSERT(k = rank); ASSERT(S.PseudoInverse(a, x) = S.Ok); ASSERT((M.Rows(x) = M.Columns(a)) & (M.Columns(x) = M.Rows(a)));
+  size := M.Norm(a) * M.Norm(x);
+  M.Multiply(a, x, p); M.Transpose(p, t); Near(t, p, size); M.Multiply(p, a, q); Near(q, a, size * M.Norm(a));
+  M.Multiply(x, a, p); M.Transpose(p, t); Near(t, p, size); M.Multiply(p, x, q); Near(q, x, size * M.Norm(x))
+END CheckInverse;
+
+(* kind 0 uniform, 1 of rank 1, 2 graded, 3 Hilbert, 4 whole numbers with many equal, 5 zero, 6 ones on the first superdiagonal *)
+PROCEDURE Make(m, n, kind: INTEGER; VAR a: M.Matrix);
+VAR i, j: INTEGER; x: REAL;
+BEGIN
+  M.Zero(m, n, a);
+  FOR i := 0 TO m - 1 DO
+    FOR j := 0 TO n - 1 DO
+      x := Uniform();
+      IF kind = 1 THEN x := FLT(i + 1) * FLT(j + 2)
+      ELSIF kind = 2 THEN PACK(x, -7 * Math.Max(i, j))
+      ELSIF kind = 3 THEN x := 1.0 / FLT(i + j + 1)
+      ELSIF kind = 4 THEN x := FLT(FLOOR(2.0 * x))
+      ELSIF kind = 5 THEN x := 0.0
+      ELSIF kind = 6 THEN IF j = i + 1 THEN x := 1.0 ELSE x := 0.0 END
+      END;
+      M.Set(a, i, j, x)
+    END
+  END
+END Make;
+
+PROCEDURE Families;
+VAR kind, k: INTEGER; a, b, w: M.Matrix; m, n: ARRAY 9 OF INTEGER;
+BEGIN
+  m[0] := 0; n[0] := 0; m[1] := 1; n[1] := 1; m[2] := 2; n[2] := 2; m[3] := 3; n[3] := 3; m[4] := 9; n[4] := 9; m[5] := 24; n[5] := 24;
+  m[6] := 9; n[6] := 4; m[7] := 3; n[7] := 11; m[8] := 0; n[8] := 3;
+  FOR kind := 0 TO 6 DO
+    FOR k := 0 TO 8 DO
+      Make(m[k], n[k], kind, a); CheckSVD(a, w);
+      IF m[k] = n[k] THEN CheckGeneral(a, w); Even(a); CheckSymmetric(a, w); CheckGeneral(a, w) END
+    END;
+    Make(5, 5, kind, a); M.Scale(1.0E+290, a, b); CheckSVD(b, w); CheckGeneral(b, w); M.Scale(1.0E-290, a, b); CheckSVD(b, w); CheckGeneral(b, w);
+    Even(b); CheckSymmetric(b, w)
+  END;
+  FOR k := 1 TO 8 DO                                    (* of rank k and 12 by 9, and the other way round *)
+    Make(12, k, 0, a); Make(k, 9, 0, b); M.Multiply(a, b, a); CheckInverse(a, k); M.Transpose(a, a); CheckInverse(a, k)
+  END;
+  Make(4, 7, 5, a); CheckInverse(a, 0); Make(0, 3, 0, a); CheckInverse(a, 0); Make(30, 1, 0, a); CheckInverse(a, 1); Make(20, 20, 0, a); CheckInverse(a, 20);
+  ASSERT(M.Parse("1 1; 1 1.0000000000000002", a, errorAt) = M.Ok); ASSERT((S.Rank(a, k) = S.Ok) & (k = 1));
+  ASSERT(M.Parse("1 1; 1 1.00000000000001", a, errorAt) = M.Ok); ASSERT((S.Rank(a, k) = S.Ok) & (k = 2))
+END Families;
+
+PROCEDURE Within(x, want, limit: REAL);
+BEGIN ASSERT(ABS(x - want) <= limit) END Within;
+
+(* Eigenvalues with a closed form, up to 120 rows. *)
+PROCEDURE Known;
+VAR a, w, u, v: M.Matrix; i, n: INTEGER; x: REAL;
+BEGIN
+  n := 120; M.Zero(n, n, a);                            (* second differences: 4 sin^2 *)
+  FOR i := 0 TO n - 1 DO M.Set(a, i, i, 2.0); IF i > 0 THEN M.Set(a, i, i - 1, -1.0); M.Set(a, i - 1, i, -1.0) END END;
+  CheckSymmetric(a, w);
+  FOR i := 0 TO n - 1 DO x := Math.Sin(Pi * FLT(i + 1) / FLT(2 * n + 2)); Within(M.Item(w, i), 4.0 * x * x, 2.0E-15) END;
+  CheckSVD(a, u); FOR i := 0 TO n - 1 DO Within(M.Item(u, i), M.Item(w, n - 1 - i), 2.0E-15) END;
+  n := 60; M.Zero(n, n, a); FOR i := 0 TO n - 1 DO M.Set(a, i, (i + 1) MOD n, 1.0) END;         (* a cycle: the roots of 1, where the plain shifts stand still *)
+  CheckGeneral(a, w); Within(M.Get(w, 0, 0), -1.0, 1.0E-14); Within(M.Get(w, n - 1, 0), 1.0, 1.0E-14);
+  FOR i := 0 TO n - 1 DO Within(M.Get(w, i, 0) * M.Get(w, i, 0) + M.Get(w, i, 1) * M.Get(w, i, 1), 1.0, 1.0E-13) END;
+  Make(100, 100, 0, a); CheckGeneral(a, w); x := 0.0; FOR i := 0 TO 99 DO x := x + (M.Get(w, i, 0) - M.Get(a, i, i)) END; Within(x, 0.0, 1.0E-12);
+  (* A rotation cycle of three: the shifts of Francis alone never settle on it. *)
+  ASSERT(M.Parse("0 0 1; 1 0 0; 0 1 0", a, errorAt) = M.Ok); CheckGeneral(a, w); Within(M.Get(w, 0, 0), -0.5, 1.0E-15); Within(M.Get(w, 1, 1), 0.8660254037844386, 1.0E-15);
+  ASSERT(M.Parse("5 0 1; 1 5 0; 0 1 5", a, errorAt) = M.Ok); CheckGeneral(a, w); Within(M.Get(w, 0, 0), 4.5, 4.0E-15); Within(M.Get(w, 2, 0), 6.0, 4.0E-15);
+  (* A Jordan block: the values are off by the fourth root of the rounding at most. *)
+  ASSERT(M.Parse("3 1 0 0; 0 3 1 0; 0 0 3 1; 1e-18 0 0 3", a, errorAt) = M.Ok); CheckGeneral(a, w); FOR i := 0 TO 3 DO Within(M.Get(w, i, 0), 3.0, 4.0E-4); Within(M.Get(w, i, 1), 0.0, 4.0E-4) END;
+  ASSERT(M.Parse("2 0 0; 0 -1 0; 0 0 0", a, errorAt) = M.Ok); ASSERT(S.Symmetric(a, w, v) = S.Ok); ASSERT((M.Format(w) = "-1.0; 0.0; 2.0") & (M.Format(v) = "0.0 0.0 1.0; 1.0 0.0 0.0; 0.0 1.0 0.0"));
+  (* Here the residual passes 4 n u by a little *)
+  ASSERT(M.Parse("1 2; 2.0000000000000004 2", a, errorAt) = M.Ok); CheckSVD(a, w); ASSERT(M.Parse("0 2 2; 1 1 2; 2.0000000000000018 0 2", a, errorAt) = M.Ok); CheckSVD(a, w);
+  ASSERT(M.Parse("0 1 1 2 0; 0 2 2 2 0; 1.0000000000009094947017729282379150390625 1 2 1 1; 1 1 2 1 1; 1 2 0 1 0", a, errorAt) = M.Ok); CheckSVD(a, w); M.Transpose(a, a); CheckSVD(a, w);
+  ASSERT(M.Parse("3 0; 0 -4; 0 0", a, errorAt) = M.Ok); ASSERT((S.SpectralNorm(a, x) = S.Ok) & (x = 4.0)); ASSERT(S.SVD(a, u, w, v) = S.Ok); ASSERT(M.Format(w) = "4.0; 3.0");
+  ASSERT(M.Parse("0 1; -1 0", a, errorAt) = M.Ok); ASSERT(S.Values(a, w) = S.Ok); ASSERT(M.Format(w) = "0.0 -1.0; 0.0 1.0")
+END Known;
+
+PROCEDURE Exponentials;
+VAR a, b, e, f, one: M.Matrix; i, j, n: INTEGER; x: REAL;
+BEGIN
+  n := 9; Make(n, n, 6, a); ASSERT(S.Exponential(a, e) = S.Ok); x := 1.0;              (* 1 / k! on the diagonals *)
+  FOR j := 0 TO n - 1 DO IF j > 0 THEN x := x * FLT(j) END; FOR i := 0 TO n - 1 - j DO ASSERT(M.Get(e, i, i + j) = 1.0 / x) END END;
+  FOR i := 1 TO n - 1 DO FOR j := 0 TO i - 1 DO ASSERT(M.Get(e, i, j) = 0.0) END END;
+  n := 40; Make(n, n, 0, a); M.Scale(0.2, a, a); M.Scale(-1.0, a, b); ASSERT((S.Exponential(a, e) = S.Ok) & (S.Exponential(b, f) = S.Ok));
+  M.Multiply(e, f, e); M.Identity(n, one); M.Subtract(e, one, e); Within(M.Largest(e), 0.0, 1.0E-13);
+  M.Zero(0, 0, a); ASSERT(S.Exponential(a, e) = S.Ok); ASSERT(M.Rows(e) = 0); M.Zero(2, 2, a); ASSERT(S.Exponential(a, e) = S.Ok); ASSERT(M.Format(e) = "1.0 0.0; 0.0 1.0");
+  ASSERT(M.Parse("709 0; 0 -745", a, errorAt) = M.Ok); ASSERT(S.Exponential(a, e) = S.Ok); ASSERT((ABS(M.Get(e, 0, 0) / 8.218407461554972E+307 - 1.0) < 3.0E-16) & (M.Get(e, 1, 1) >= 0.0) & (M.Get(e, 1, 1) < 1.0E-300));
+  f := e; ASSERT(M.Parse("710", a, errorAt) = M.Ok); ASSERT(S.Exponential(a, e) = S.TooLarge); ASSERT(M.Parse("-1e14", a, errorAt) = M.Ok); ASSERT((S.Exponential(a, e) = S.TooLarge) & M.Equal(e, f));
+  ASSERT(M.Parse("-1e13", a, errorAt) = M.Ok); ASSERT(S.Exponential(a, e) = S.Ok); ASSERT(M.Item(e, 0) = 0.0)
+END Exponentials;
+
+PROCEDURE Statuses;
+VAR a, b, keep, p, q, r: M.Matrix; x, y: REAL; bad, k: INTEGER;
+BEGIN
+  ASSERT(M.Parse("7 8; 9 10", keep, errorAt) = M.Ok); p := keep; q := keep; r := keep; y := 77.0; k := 77; M.Identity(3, b);
+  FOR bad := 0 TO 2 DO
+    M.Identity(3, a); x := Infinity; IF bad = 1 THEN x := -x ELSIF bad = 2 THEN x := x - x END; M.Set(a, 1, 1, x);
+    ASSERT((S.Symmetric(a, p, q) = S.NotFinite) & (S.SVD(a, p, q, r) = S.NotFinite) & (S.General(a, p, q, r) = S.NotFinite) & (S.Values(a, p) = S.NotFinite));
+    ASSERT((S.Exponential(a, p) = S.NotFinite) & (S.PseudoInverse(a, p) = S.NotFinite) & (S.MinimumNorm(a, b, p) = S.NotFinite) & (S.MinimumNorm(b, a, p) = S.NotFinite));
+    ASSERT((S.Rank(a, k) = S.NotFinite) & (S.SpectralNorm(a, y) = S.NotFinite))
+  END;
+  ASSERT(M.Parse("1 2; 2.0000000000000004 5", a, errorAt) = M.Ok); ASSERT(S.Symmetric(a, p, q) = S.NotSymmetric);
+  Make(3, 3, 1, a); M.Scale(1.4E+307, a, a); ASSERT(M.IsFinite(a)); ASSERT((S.SVD(a, p, q, r) = S.TooLarge) & (S.SpectralNorm(a, y) = S.TooLarge) & (S.Values(a, p) = S.TooLarge) & (S.General(a, p, q, r) = S.TooLarge));
+  M.Zero(3, 3, a); FOR bad := 0 TO 8 DO M.Set(a, bad DIV 3, bad MOD 3, 1.7E+308) END; ASSERT(S.Symmetric(a, p, q) = S.TooLarge);
+  ASSERT(M.Parse("1e-310", a, errorAt) = M.Ok); ASSERT(S.PseudoInverse(a, p) = S.TooLarge);
+  ASSERT(M.Equal(p, keep) & M.Equal(q, keep) & M.Equal(r, keep) & (y = 77.0) & (k = 77));
+  ASSERT(Words.Describe(S.NotSettled) = "The iteration did not settle.")
+END Statuses;
+
+(* General makes a vector anew that is not accurate, which takes long. Where equal values make the
+   pivots 0 the first vectors must be good already: none is made anew here, and with a wrong pivot
+   nearly all of them. *)
+PROCEDURE Repairs;
+VAR a, b, w, re, im: M.Matrix; i, j, before: INTEGER;
+BEGIN
+  M.Zero(50, 50, a); M.Zero(40, 40, b);
+  FOR i := 0 TO 49 DO M.Set(a, i, i, 3.0); IF i > 0 THEN M.Set(a, i - 1, i, 1.0) END END;       (* one Jordan block *)
+  FOR i := 0 TO 39 DO
+    FOR j := 0 TO 39 DO
+      IF i DIV 2 = j DIV 2 THEN IF i = j THEN M.Set(b, i, j, 1.0) ELSIF i < j THEN M.Set(b, i, j, 2.0) ELSE M.Set(b, i, j, -2.0) END
+      ELSIF i < j THEN M.Set(b, i, j, Uniform())        (* twenty times the values 1 + 2i and 1 - 2i *)
+      END
+    END
+  END;
+  before := Check.repairs; ASSERT(S.General(a, w, re, im) = S.Ok); ASSERT(S.General(b, w, re, im) = S.Ok);
+  ASSERT(Check.repairs = before);
+  ASSERT(M.Parse("0 1 1; 1 0 1; 1 1 1", a, errorAt) = M.Ok); ASSERT(S.General(a, w, re, im) = S.Ok); ASSERT(Check.repairs = before + 1)     (* and this one needs it *)
+END Repairs;
+
+(* A vector that misses its promise by a tenth and more, for which the ordinary sum of every row says that it is
+   within half of it: each element of a row is the one of 200 whose addition loses most. No matrix is known for
+   which the library finds such a vector. *)
+PROCEDURE Hidden;
+CONST Lines = 300;
+VAR a, v, s, none: Grid.Grid; i, j, k: INTEGER; w, sum, x, y, best, take, limit, hi, lo: REAL;
+BEGIN
+  Grid.Open(a, Lines, Lines); DEFER Grid.Close(a); Grid.Open(v, 1, Lines); DEFER Grid.Close(v);
+  Grid.Open(s, 1, 1); DEFER Grid.Close(s); Grid.Open(none, 1, Lines); DEFER Grid.Close(none);
+  w := 1.0 / Math.Sqrt(FLT(Lines)); sum := 0.0; limit := 8.0 * FLT(Lines) * Unit;
+  FOR j := 0 TO Lines - 1 DO
+    best := -1.0; take := 1.0;
+    FOR k := 0 TO 199 DO
+      x := 1.0 - FLT(k) * 0.000473; hi := sum; lo := 0.0; Grid.AddProduct(x, w, hi, lo); y := (hi - (sum + x * w)) + lo;
+      IF y > best THEN best := y; take := x END
+    END;
+    FOR i := 0 TO Lines - 1 DO Grid.Put(a, i, j, take) END; Grid.Put(v, 0, j, w); sum := sum + take * w
+  END;
+  x := (sum - 0.49 * limit) / w; Grid.Put(s, 0, 0, x); ASSERT(ABS(Grid.Dot(a, 0, v, 0, 0, Lines) - x * w) <= 0.5 * limit);
+  ASSERT(~Check.Fits(a, v, v, s, limit)); ASSERT(Check.Fits(a, v, v, s, 2.0 * limit));
+  ASSERT(~Check.Holds(a, v, none, 0, x, 0.0, 1.0)); ASSERT(Check.Holds(a, v, none, 0, x, 0.0, 2.0))
+END Hidden;
+
+PROCEDURE main(): INTEGER;
+VAR line: STRING; k: INTEGER;
+BEGIN
+  seed := 7; Families; Known; Exponentials; Statuses; Repairs; Hidden; line := "largest residuals over u * n:";
+  FOR k := 0 TO 5 DO line := line + (" " + Text.FromReal(worst[k])) END; ASSERT(C.PrintLine(line) = IO.Ok)
+RETURN 0
+END main;
+END Main.

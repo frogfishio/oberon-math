@@ -1,0 +1,242 @@
+(** Covariance, correlation and the least-squares line of pairs (x, y) that arrive
+   one by one and are not kept. Like a Running.Summary, a Summary is a plain value,
+   a new one is empty, and two of them merge. The statuses are the same too. *)
+MODULE Numbers.Pairs;
+IMPORT Math, N := Numbers, W := Numbers.Internal.Wide;
+
+TYPE
+  (** What is known of the pairs added so far. Its size does not grow with them. A new one is empty. *)
+  Summary* = RECORD
+    count, px, py: INTEGER;            (* x and y are scaled by 2^-px and 2^-py *)
+    broken, someX, someY: BOOLEAN;     (* some x, some y was not 0 *)
+    firstX, firstY: REAL;
+    mx, my: W.Real;                    (* the means less the first pair, for more digits *)
+    sxx, sxy, syy: W.Real;             (* sums of products about the means *)
+    rest: W.Real                       (* squares about the best line, kept apart: the
+                                          difference syy - sxy^2 / sxx has no digits left
+                                          when the pairs are nearly on a line *)
+  END;
+
+  (** The line y = intercept + slope * x with the least sum of squared errors in y, from count pairs.
+     slopeError and interceptError are the standard errors of both, NaN for two pairs. residual is
+     the standard deviation of the points about the line, over count - 2. fit is r squared, the
+     share of the variance of y that the line explains, from 0 to 1, and NaN if every y is the same. *)
+  Line* = RECORD
+    count*: INTEGER;
+    slope*, intercept*: REAL;
+    slopeError*, interceptError*: REAL;
+    residual*: REAL;
+    fit*: REAL
+  END;
+
+(** Make s empty again. *)
+PROCEDURE Reset*(VAR s: Summary);
+VAR empty: Summary;
+BEGIN s := empty END Reset;
+
+(* Change the scale of x. Values below 2^-400 of the new ones all count as one
+   point then, or sxx would underflow before sxy does. With no slope to explain
+   them, all squares of y are about the line. *)
+PROCEDURE FitX(VAR s: Summary; power: INTEGER);
+VAR d: INTEGER;
+BEGIN
+  d := s.px - power; s.px := power; W.Scale(s.mx, d);
+  IF d < -400 THEN W.Set(0.0, 0.0, s.sxx); s.sxy := s.sxx; s.rest := s.syy
+  ELSE W.Scale(s.sxy, d); W.Scale(s.sxx, 2 * d)
+  END
+END FitX;
+
+PROCEDURE FitY(VAR s: Summary; power: INTEGER);
+VAR d: INTEGER;
+BEGIN
+  d := s.py - power; s.py := power; W.Scale(s.my, d);
+  IF d < -400 THEN W.Set(0.0, 0.0, s.sxy); s.syy := s.sxy; s.rest := s.sxy
+  ELSE W.Scale(s.sxy, d); W.Scale(s.syy, 2 * d); W.Scale(s.rest, 2 * d)
+  END
+END FitY;
+
+(* The power of two just above |x|, for x # 0. *)
+PROCEDURE PowerAbove(x: REAL): INTEGER;
+VAR n: INTEGER;
+BEGIN UNPK(x, n) RETURN n + 1 END PowerAbove;
+
+(* Join a group at distance (dx, dy) from the means, which adds k dx^2, k dx dy
+   and k dy^2 to the sums. The squares about the line grow by
+   k (dy - b dx)^2 sxx / (sxx + k dx^2), with b the slope before. *)
+PROCEDURE Join(VAR s: Summary; dx, dy, k: W.Real);
+VAR t, u, v, sxx: W.Real;
+BEGIN
+  W.Multiply(dx, dx, t); W.Multiply(t, k, t); W.Add(s.sxx, t, sxx);
+  IF s.sxx.hi > 0.0 THEN
+    W.Divide(s.sxy, s.sxx, u); W.Multiply(u, dx, u); W.Subtract(dy, u, u);
+    W.Multiply(u, u, u); W.Multiply(u, k, u);
+    W.Multiply(u, s.sxx, u); W.Divide(u, sxx, u); W.Add(s.rest, u, s.rest)
+  ELSIF sxx.hi = 0.0 THEN
+    W.Multiply(dy, dy, u); W.Multiply(u, k, u); W.Add(s.rest, u, s.rest)
+  END;
+  s.sxx := sxx;
+  W.Multiply(dx, dy, u); W.Multiply(u, k, u); W.Add(s.sxy, u, s.sxy);
+  W.Multiply(dy, dy, v); W.Multiply(v, k, v); W.Add(s.syy, v, s.syy)
+END Join;
+
+(* x - first * 2^-power, for an x that is scaled already. *)
+PROCEDURE Less(x, first: REAL; power: INTEGER; VAR d: W.Real);
+BEGIN PACK(first, -power); W.Sum(x, -first, d) END Less;
+
+(** Add the pair (x, y). A NaN or an infinity is counted, and every result is NotFinite from then on. *)
+PROCEDURE Add*(VAR s: Summary; x, y: REAL);
+VAR dx, dy, k, t: W.Real; n: INTEGER;
+BEGIN
+  INC(s.count);
+  IF ~Math.IsFinite(x) OR ~Math.IsFinite(y) THEN s.broken := TRUE
+  ELSE
+    IF s.count = 1 THEN s.firstX := x; s.firstY := y END;
+    IF x # 0.0 THEN
+      n := PowerAbove(x);
+      IF ~s.someX THEN s.px := n; s.someX := TRUE ELSIF n > s.px THEN FitX(s, n) END;
+      PACK(x, -s.px)
+    END;
+    IF y # 0.0 THEN
+      n := PowerAbove(y);
+      IF ~s.someY THEN s.py := n; s.someY := TRUE ELSIF n > s.py THEN FitY(s, n) END;
+      PACK(y, -s.py)
+    END;
+    Less(x, s.firstX, s.px, dx); W.Subtract(dx, s.mx, dx);
+    Less(y, s.firstY, s.py, dy); W.Subtract(dy, s.my, dy);
+    W.Ratio(FLT(s.count - 1), FLT(s.count), k); Join(s, dx, dy, k);
+    W.DivideReal(dx, FLT(s.count), t); W.Add(s.mx, t, s.mx);
+    W.DivideReal(dy, FLT(s.count), t); W.Add(s.my, t, s.my)
+  END
+END Add;
+
+(* offset + (from - to) * 2^-power *)
+PROCEDURE Shift(from, to: REAL; power: INTEGER; offset: W.Real; VAR d: W.Real);
+BEGIN PACK(from, -power); Less(from, to, power, d); W.Add(d, offset, d) END Shift;
+
+(** Add everything that t holds. t keeps its value and may be s itself. *)
+PROCEDURE Merge*(VAR s: Summary; t: Summary);
+VAR a, b: Summary; dx, dy, k, u, v: W.Real; px, py: INTEGER;
+BEGIN
+  IF t.count > 0 THEN
+    IF s.count = 0 THEN s := t
+    ELSE
+      a := s; b := t;
+      px := Math.Max(a.px, b.px); py := Math.Max(a.py, b.py);
+      IF ~a.someX THEN px := b.px ELSIF ~b.someX THEN px := a.px END;
+      IF ~a.someY THEN py := b.py ELSIF ~b.someY THEN py := a.py END;
+      FitX(a, px); FitX(b, px); FitY(a, py); FitY(b, py);
+      s := a; s.count := a.count + b.count; s.broken := a.broken OR b.broken;
+      s.someX := a.someX OR b.someX; s.someY := a.someY OR b.someY;
+      (* First a common slope: (b1 - b2)^2 s1 s2 / (s1 + s2) is lost by it. *)
+      W.Add(a.rest, b.rest, s.rest);
+      IF (a.sxx.hi > 0.0) & (b.sxx.hi > 0.0) THEN
+        W.Divide(a.sxy, a.sxx, u); W.Divide(b.sxy, b.sxx, v); W.Subtract(u, v, u); W.Multiply(u, u, u);
+        W.Add(a.sxx, b.sxx, v); W.Divide(a.sxx, v, v); W.Multiply(v, b.sxx, v);
+        W.Multiply(u, v, u); W.Add(s.rest, u, s.rest)
+      END;
+      W.Add(a.sxx, b.sxx, s.sxx); W.Add(a.sxy, b.sxy, s.sxy); W.Add(a.syy, b.syy, s.syy);
+      (* Then a common level. *)
+      Shift(b.firstX, a.firstX, a.px, b.mx, dx); W.Subtract(dx, a.mx, dx);
+      Shift(b.firstY, a.firstY, a.py, b.my, dy); W.Subtract(dy, a.my, dy);
+      W.Ratio(FLT(b.count), FLT(s.count), v); W.MultiplyReal(v, FLT(a.count), k);
+      Join(s, dx, dy, k);
+      W.Multiply(dx, v, u); W.Add(a.mx, u, s.mx); W.Multiply(dy, v, u); W.Add(a.my, u, s.my)
+    END
+  END
+END Merge;
+
+(* ---- Results ---- *)
+
+(** How many pairs were added. *)
+PROCEDURE Count*(s: Summary): INTEGER;
+BEGIN RETURN s.count END Count;
+
+PROCEDURE Check(s: Summary; needed: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := N.Ok;
+  IF s.count < needed THEN status := N.TooFew ELSIF s.broken THEN status := N.NotFinite END
+RETURN status
+END Check;
+
+PROCEDURE Spread(s: Summary; needed, divisor: INTEGER; VAR result: REAL): INTEGER;
+VAR status: INTEGER; r: W.Real; x: REAL;
+BEGIN
+  status := Check(s, needed);
+  IF status = N.Ok THEN
+    W.DivideReal(s.sxy, FLT(divisor), r); x := W.Round(r, s.px + s.py);
+    IF Math.IsFinite(x) THEN result := x ELSE status := N.TooLarge END
+  END
+RETURN status
+END Spread;
+
+(** The sum of (x - mean x) (y - mean y), over count - 1. Needs two pairs. *)
+PROCEDURE SampleCovariance*(s: Summary; VAR covariance: REAL): INTEGER;
+BEGIN RETURN Spread(s, 2, s.count - 1, covariance) END SampleCovariance;
+
+(** The sum of (x - mean x) (y - mean y), over count: the pairs are the whole population. *)
+PROCEDURE PopulationCovariance*(s: Summary; VAR covariance: REAL): INTEGER;
+BEGIN RETURN Spread(s, 1, s.count, covariance) END PopulationCovariance;
+
+(** Pearson's r, from -1 to 1. Undefined when all x or all y are equal. *)
+PROCEDURE Correlation*(s: Summary; VAR r: REAL): INTEGER;
+VAR status: INTEGER; t, u: W.Real;
+BEGIN
+  status := Check(s, 2);
+  IF (status = N.Ok) & ((s.sxx.hi <= 0.0) OR (s.syy.hi <= 0.0)) THEN status := N.Undefined END;
+  IF status = N.Ok THEN
+    W.Sqrt(s.sxx, t); W.Sqrt(s.syy, u); W.Divide(s.sxy, t, t); W.Divide(t, u, t);
+    r := W.Round(t, 0);
+    IF r > 1.0 THEN r := 1.0 ELSIF r < -1.0 THEN r := -1.0 END
+  END
+RETURN status
+END Correlation;
+
+(** The best line. Needs two pairs with different x: with equal ones it is Undefined. The
+   intercept is good to 1e-30 of the spread of y, times 1 + |mean of x| / spread of x: one that
+   should be 0 comes out that small, not as 0. So does the residual, to 1e-30 of the spread of y. *)
+PROCEDURE Fit*(s: Summary; VAR line: Line): INTEGER;
+VAR status: INTEGER; b, t, u, v, mx, my: W.Real; l: Line;
+BEGIN
+  status := Check(s, 2);
+  IF (status = N.Ok) & (s.sxx.hi <= 0.0) THEN status := N.Undefined END;
+  IF status = N.Ok THEN
+    l.count := s.count;
+    W.Divide(s.sxy, s.sxx, b); l.slope := W.Round(b, s.py - s.px);
+    Shift(s.firstX, 0.0, s.px, s.mx, mx); Shift(s.firstY, 0.0, s.py, s.my, my);
+    W.Multiply(b, mx, t); W.Subtract(my, t, t); l.intercept := W.Round(t, s.py);
+    l.slopeError := N.NaN; l.interceptError := N.NaN; l.residual := N.NaN; l.fit := N.NaN;
+    IF s.syy.hi > 0.0 THEN
+      W.Divide(s.rest, s.syy, t); W.Negate(t, t); W.AddReal(t, 1.0, t); l.fit := W.Round(t, 0);
+      IF l.fit < 0.5 THEN  (* LIMITS.md#changes-of-formula *)
+        W.Multiply(b, s.sxy, t); W.Divide(t, s.syy, t); l.fit := W.Round(t, 0)
+      END
+    END;
+    IF s.count > 2 THEN  (* LIMITS.md#fewest-values *)
+      W.DivideReal(s.rest, FLT(s.count - 2), t); W.Sqrt(t, u); l.residual := W.Round(u, s.py);
+      W.Divide(t, s.sxx, v); W.Sqrt(v, u); l.slopeError := W.Round(u, s.py - s.px);
+      (* residual^2 (1/n + mean^2 / sxx) *)
+      W.Multiply(mx, mx, u); W.Divide(u, s.sxx, u);
+      W.Ratio(1.0, FLT(s.count), v); W.Add(u, v, u); W.Multiply(u, t, u); W.Sqrt(u, u);
+      l.interceptError := W.Round(u, s.py)
+    END;
+    IF N.IsInfinite(l.slope) OR N.IsInfinite(l.intercept) OR N.IsInfinite(l.slopeError) OR
+       N.IsInfinite(l.interceptError) OR N.IsInfinite(l.residual) THEN status := N.TooLarge
+    ELSE line := l
+    END
+  END
+RETURN status
+END Fit;
+
+(** intercept + slope * x, rounded once. *)
+PROCEDURE At*(line: Line; x: REAL): REAL;
+VAR a: W.Real; y: REAL;
+BEGIN
+  y := line.intercept + line.slope * x;
+  IF Math.IsFinite(y) & (ABS(x) < 1.0E+100) & (ABS(line.slope) < 1.0E+100) THEN  (* LIMITS.md#staying-inside-the-reals *)
+    W.Product(line.slope, x, a); W.AddReal(a, line.intercept, a); y := W.Round(a, 0)
+  END
+RETURN y
+END At;
+
+END Numbers.Pairs.

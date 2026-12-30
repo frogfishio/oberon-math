@@ -1,0 +1,210 @@
+MODULE Main;
+(* The true solutions were computed once with Taylor series of order 40 and 60 digits, a
+   method that has nothing in common with the one in the source. Each path was followed
+   twice with different steps, and the two agreed in 30 digits. They are recorded here. *)
+IMPORT Numbers, Math, F := Numbers.Functions, E := Numbers.Differential, M := Numbers.Matrix, Text, IO, C := IO.Console;
+
+CONST Pi = 3.141592653589793;
+
+TYPE Problem = RECORD (F.Context) kind, calls: INTEGER; at: REAL END;
+
+VAR errorAt: INTEGER; closest: REAL; most: INTEGER;       (* the largest true error in units of the estimate, and the most steps *)
+  limits: E.Limits;                     (* what Follow allows *)
+
+PROCEDURE Rates(t: REAL; y: ARRAY OF REAL; VAR dy: ARRAY OF REAL; VAR c: F.Context);
+VAR k, i: INTEGER; r, p: REAL;
+BEGIN
+  k := c(Problem).kind; p := c(Problem).at; INC(c(Problem).calls);
+  (* compared with a series *)
+  IF k = 0 THEN dy[0] := 10.0 * (y[1] - y[0]); dy[1] := y[0] * (28.0 - y[2]) - y[1]; dy[2] := y[0] * y[1] - 8.0 / 3.0 * y[2]
+  ELSIF k = 1 THEN r := y[0] * y[0] + y[1] * y[1]; r := r * Math.Sqrt(r); dy[0] := y[2]; dy[1] := y[3]; dy[2] := -y[0] / r; dy[3] := -y[1] / r
+  ELSIF k = 2 THEN dy[0] := y[1]; dy[1] := 5.0 * (1.0 - y[0] * y[0]) * y[1] - y[0]
+  ELSIF k = 3 THEN dy[0] := y[0] - y[0] * y[1]; dy[1] := y[0] * y[1] - y[1]
+  (* with a known solution *)
+  ELSIF k = 10 THEN dy[0] := -y[0] ELSIF k = 11 THEN dy[0] := y[1]; dy[1] := -y[0] ELSIF k = 12 THEN dy[0] := -2.0 * t * y[0] ELSIF k = 13 THEN dy[0] := y[0] * (1.0 - y[0])
+  ELSIF k = 14 THEN dy[0] := Math.Cos(t) ELSIF k = 15 THEN dy[0] := ABS(t - 0.3) ELSIF k = 16 THEN dy[0] := FLT(ORD(t >= 0.3)) ELSIF k = 17 THEN dy[0] := -100.0 * (y[0] - Math.Cos(t)) - Math.Sin(t)
+  (* a kink, a jump, a root and a change of the law at p, and what follows from them *)
+  ELSIF k = 22 THEN dy[0] := ABS(t - p); dy[1] := y[0] ELSIF k = 23 THEN dy[0] := FLT(ORD(t >= p)); dy[1] := y[0] ELSIF k = 24 THEN dy[0] := Math.Sqrt(ABS(t - p)); dy[1] := 1.0
+  ELSIF k = 25 THEN dy[0] := 1.0; dy[1] := FLT(ORD(y[0] >= p)) * (y[0] - p)
+  ELSIF k = 18 THEN dy[0] := 1.0; IF y[0] >= 0.5 THEN dy[0] := 0.25 END            (* slower from 0.5 on *)
+  ELSIF k = 19 THEN dy[0] := Math.Exp(-(t - p) * (t - p) * 1.0E+4) ELSIF k = 20 THEN dy[0] := 0.0; dy[1] := 1.0E+7 * y[2]; dy[2] := -1.0E-7 * y[1]
+  ELSIF k = 21 THEN dy[0] := y[1]; dy[1] := -y[0]; dy[2] := y[3]; dy[3] := -y[2]; dy[4] := y[0] - y[2]
+  ELSIF (k = 38) OR (k = 39) THEN dy[0] := Math.Exp(-(t - p) * (t - p) * 0.5E+6) * 1.0E+3 / Math.Sqrt(2.0 * Pi); IF k = 38 THEN dy[0] := dy[0] + Math.Cos(t) ELSE dy[0] := dy[0] + Math.Exp(t) END
+  (* without one *)
+  ELSIF k = 30 THEN dy[0] := y[0] * y[0] ELSIF k = 31 THEN dy[0] := -1.0E+7 * (y[0] - Math.Cos(t)) ELSIF k = 32 THEN dy[0] := -0.5 / Math.Sqrt(1.0 - t)
+  ELSIF k = 33 THEN dy[0] := 1.0 ELSIF k = 34 THEN dy[0] := Math.Exp(-(t - p) * (t - p) * 1.0E+14) ELSIF k = 35 THEN dy[0] := y[1] ELSIF k = 36 THEN dy[0] := Math.Sqrt(-1.0 - t * t)
+  ELSIF k = 37 THEN dy[0] := 1.0 / (t - 0.5)
+  ELSIF k = 40 THEN FOR i := 0 TO 255 DO dy[i] := -FLT(i) / 255.0 * y[i] END
+  END
+END Rates;
+
+PROCEDURE Exact(k: INTEGER; t: REAL; i: INTEGER): REAL;
+VAR y: REAL;
+BEGIN
+  IF k = 10 THEN y := Math.Exp(-t) ELSIF k = 11 THEN y := Math.Cos(t); IF i = 1 THEN y := -Math.Sin(t) END ELSIF k = 12 THEN y := Math.Exp(-t * t) ELSIF k = 13 THEN y := 1.0 / (1.0 + 9.0 * Math.Exp(-t))
+  ELSIF k = 14 THEN y := Math.Sin(t) ELSIF k = 15 THEN y := 0.045 + 0.5 * (t - 0.3) * ABS(t - 0.3) ELSIF k = 16 THEN y := 0.5 * (t - 0.3 + ABS(t - 0.3)) ELSIF k = 17 THEN y := Math.Cos(t)
+  ELSIF k = 18 THEN y := t; IF t > 0.5 THEN y := 0.5 + 0.25 * (t - 0.5) END
+  ELSIF k = 20 THEN y := 0.0; IF i = 1 THEN y := 1.0E+7 * Math.Sin(t) ELSIF i = 2 THEN y := Math.Cos(t) END
+  ELSIF k = 21 THEN y := Math.Cos(t); IF ODD(i) THEN y := -Math.Sin(t) ELSIF i = 4 THEN y := 0.0 END
+  ELSE y := Math.Exp(-FLT(i) / 255.0 * t)
+  END
+RETURN y
+END Exact;
+
+PROCEDURE Begin(text: STRING; t, tolerance: REAL; VAR p: E.Path);
+VAR y: M.Matrix;
+BEGIN ASSERT(M.Parse(text, y, errorAt) = M.Ok); p.tolerance := tolerance; ASSERT(E.Start(t, y, p) = E.Ok) END Begin;
+
+PROCEDURE Follow(kind: INTEGER; at, end: REAL; VAR p: E.Path): INTEGER;
+VAR c: Problem; status: INTEGER;
+BEGIN
+  c.kind := kind; c.at := at; c.calls := 0; status := E.SolveWithin(p, Rates, c, end, limits); ASSERT(c.calls <= 20 * 3 * limits.steps); IF status = E.Ok THEN ASSERT(p.calls = c.calls) END
+RETURN status
+END Follow;
+
+PROCEDURE Near(p: E.Path; t: REAL; i: INTEGER; want: REAL);
+VAR e: REAL;
+BEGIN
+  e := ABS(E.At(p, t, i) - want); ASSERT(e <= E.Error(p, i) + 2.3E-16 * ABS(want)); ASSERT(E.Error(p, i) <= p.error);
+  IF (p.tolerance > 1.0E-11) & (e > closest * E.Error(p, i)) & (E.Error(p, i) > 0.0) THEN closest := e / E.Error(p, i) END; IF p.steps > most THEN most := p.steps END
+END Near;
+
+(* The state at the end against a series with 60 digits *)
+PROCEDURE Known(kind: INTEGER; first: STRING; end: REAL; want: STRING);
+VAR p: E.Path; w, s: M.Matrix; tolerance: REAL; k, i: INTEGER;
+BEGIN
+  ASSERT(M.Parse(want, w, errorAt) = M.Ok); tolerance := 1.0E-3;
+  FOR k := 1 TO 4 DO
+    Begin(first, 0.0, tolerance, p); ASSERT(Follow(kind, 0.0, end, p) = E.Ok); FOR i := 0 TO M.Rows(w) - 1 DO Near(p, end, i, M.Item(w, i)) END;
+    ASSERT(E.State(p, end, s) = E.Ok); FOR i := 0 TO M.Rows(w) - 1 DO ASSERT(M.Item(s, i) = E.At(p, end, i)) END; tolerance := tolerance / 100.0
+  END
+END Known;
+
+(* The whole path against a known solution, also between the steps *)
+PROCEDURE Along(kind: INTEGER; from, to: REAL);
+VAR p: E.Path; y: M.Matrix; tolerance, t, size: REAL; k, i, j, n: INTEGER;
+BEGIN
+  n := 1; IF kind = 11 THEN n := 2 ELSIF kind = 20 THEN n := 3 ELSIF kind = 21 THEN n := 5 ELSIF kind = 40 THEN n := 256 END;
+  M.Zero(n, 1, y); FOR i := 0 TO n - 1 DO M.SetItem(y, i, Exact(kind, from, i)) END; tolerance := 1.0E-2;
+  FOR k := 1 TO 5 DO
+    p.tolerance := tolerance; ASSERT(E.Start(from, y, p) = E.Ok); ASSERT((E.At(p, from, 0) = M.Item(y, 0)) & (E.Equations(p) = n)); ASSERT(Follow(kind, 0.0, to, p) = E.Ok);
+    FOR i := 0 TO n - 1 DO
+      size := 0.0; FOR j := 0 TO 300 DIV n DO t := from + (to - from) * (FLT(j) / FLT(300 DIV n)); Near(p, t, i, Exact(kind, t, i)); IF ABS(E.At(p, t, i)) > size THEN size := ABS(E.At(p, t, i)) END END;
+      IF size > 1.0E-8 THEN ASSERT(E.Error(p, i) <= 1.05 * tolerance * size) END
+    END;
+    ASSERT((E.Time(p, 0) = from) & (E.Time(p, p.steps) = to)); FOR j := 1 TO p.steps DO ASSERT((E.Time(p, j) > E.Time(p, j - 1)) = (to > from)) END;
+    ASSERT(E.At(p, to + (to - from) * 1.0E-9, 0) # E.At(p, to + (to - from) * 1.0E-9, 0)); ASSERT(E.At(p, from - (to - from) * 1.0E-9, 0) # E.At(p, from - (to - from) * 1.0E-9, 0)); tolerance := tolerance / 100.0
+  END
+END Along;
+
+PROCEDURE All;
+BEGIN
+  Along(10, 0.0, 5.0); Along(10, 1.0, -4.0); Along(11, 0.0, 50.0); Along(11, 3.0, -20.0); Along(12, 0.0, 4.0); Along(12, -3.0, 3.0); Along(13, 0.0, 20.0); Along(14, 0.0, 30.0);
+  Along(15, 0.0, 1.0); Along(16, 0.0, 1.0); Along(17, 0.0, 3.0); Along(18, 0.0, 2.0); Along(20, 0.0, 10.0); Along(21, 0.0, 20.0); Along(40, 0.0, 2.0);
+  Known(0, "1.0; 1.0; 1.0", 0.5, "1.1982729680495448; -8.86719772973715; 32.454740211503754");
+  Known(0, "1.0; 1.0; 1.0", 2.0, "-8.17349993224225; -9.562023686798799; 24.620702049679664");
+  Known(0, "1.0; 1.0; 1.0", 5.0, "-6.512113699419599; -6.974042788417076; 23.92412957210337");
+  Known(0, "1.0; 1.0; 1.0", 12.0, "-3.343290842539638; -1.9821067363931963; 23.596180908830547");
+  Known(1, "0.5; 0.0; 0.0; 1.7320508075688772", 1.0, "-0.4279672455611136; 0.8637757010451035; -1.0346672323734563; 0.06471292019329508");
+  Known(1, "0.5; 0.0; 0.0; 1.7320508075688772", 3.0, "-1.4955436794937; 0.08166753740077956; -0.06296122473548874; -0.5756324789524013");
+  Known(1, "0.5; 0.0; 0.0; 1.7320508075688772", 7.0, "-0.11806737640949276; 0.8003721654817549; -1.1423383029158365; 0.40883755446251685");
+  Known(1, "0.5; 0.0; 0.0; 1.7320508075688772", 20.0, "-0.5780432953035456; 0.8633840009194184; -0.9595083730380676; -0.06504915126712882");
+  Known(2, "2.0; 0.0", 1.0, "1.8694388533931283; -0.1482358753771369");
+  Known(2, "2.0; 0.0", 4.0, "1.2352815521938199; -0.3640868892542225");
+  Known(2, "2.0; 0.0", 10.0, "-1.1587012660309908; 0.4304698089791424");
+  Known(2, "2.0; 0.0", 25.0, "1.74756100696118; -0.1672703722779");
+  Known(3, "3.0; 0.5", 1.0, "1.5927846325808261; 3.0979864546878586");
+  Known(3, "3.0; 0.5", 5.0, "0.4125208025296954; 0.20325588913929646");
+  Known(3, "3.0; 0.5", 10.0, "0.15454359481703278; 1.4312846147018106");
+  Known(3, "3.0; 0.5", 30.0, "3.1371573436019613; 0.6157013033009197")
+END All;
+
+(* An estimate that is too low counts, and even then the error is a small part of the tolerance. *)
+PROCEDURE Judge(p: E.Path; i: INTEGER; want: REAL; VAR low: INTEGER);
+VAR e: REAL;
+BEGIN e := ABS(E.At(p, 1.0, i) - want); IF e > E.Error(p, i) + 1.0E-15 THEN INC(low); ASSERT(e <= 0.01 * p.tolerance * ABS(want)) END END Judge;
+
+(* Kinks and jumps at 150 places each, where the two paths can agree by chance *)
+PROCEDURE Broken;
+VAR p: E.Path; k, kind, low, all: INTEGER; at, q, a, b, tolerance: REAL;
+BEGIN
+  low := 0; all := 0;
+  FOR kind := 22 TO 25 DO
+    tolerance := 1.0E-2;
+    FOR k := 0 TO 149 DO
+      at := FLT(k * 7919 MOD 150) / 150.0 + 1.0 / 1234.5; q := 1.0 - at; b := 1.0;
+      IF kind = 22 THEN a := 0.5 * (at * at + q * q); b := at * at * at / 3.0 + 0.5 * at * at * q + q * q * q / 6.0
+      ELSIF kind = 23 THEN a := q; b := 0.5 * q * q ELSIF kind = 24 THEN a := 2.0 / 3.0 * (at * Math.Sqrt(at) + q * Math.Sqrt(q)) ELSE a := 1.0; b := 0.5 * q * q END;
+      Begin("0; 0", 0.0, tolerance, p); ASSERT(Follow(kind, at, 1.0, p) = E.Ok); INC(all, 2);
+      Judge(p, 0, a, low); Judge(p, 1, b, low);
+      tolerance := tolerance / 10.0; IF tolerance < 1.0E-10 THEN tolerance := 1.0E-2 END
+    END
+  END;
+  ASSERT(C.PrintLine("estimates too low: " + Text.FromInt(low) + " of " + Text.FromInt(all)) = IO.Ok); ASSERT(low * 200 <= all)
+END Broken;
+
+PROCEDURE Refusals;
+VAR p, q: E.Path; y: M.Matrix; k: INTEGER; nan: REAL;
+BEGIN
+  nan := Numbers.Infinity - Numbers.Infinity; Begin("1", 0.0, 0.0, p); ASSERT(Follow(10, 0.0, 1.0, p) = E.Ok); ASSERT((p.error <= 1.0E-8) & (p.steps > 10));
+  ASSERT(E.State(p, 1.5, y) = E.InvalidRange); ASSERT(E.State(p, -0.1, y) = E.InvalidRange); ASSERT(E.State(p, nan, y) = E.InvalidRange); ASSERT(E.At(p, 1.5, 0) # E.At(p, 1.5, 0));
+  (* To infinity at 1, stiff, chaotic, over the edge of a root, a tolerance out of reach *)
+  FOR k := 0 TO 6 DO
+    q := p;
+    IF k = 0 THEN ASSERT(Follow(30, 0.0, 2.0, q) = E.NotFinite) ELSIF k = 1 THEN ASSERT(Follow(31, 0.0, 1.0, q) = E.Unfinished) ELSIF k = 2 THEN ASSERT(Follow(32, 0.0, 2.0, q) = E.NotFinite)
+    ELSIF k = 3 THEN ASSERT(Follow(36, 0.0, 1.0, q) = E.NotFinite) ELSIF k = 4 THEN ASSERT(Follow(10, 0.0, nan, q) = E.NotFinite) ELSIF k = 5 THEN ASSERT(Follow(10, 0.0, Numbers.Infinity, q) = E.NotFinite)
+    ELSE ASSERT(Follow(37, 0.0, 1.0, q) # E.Ok) END;
+    ASSERT((q.steps = p.steps) & (q.error = p.error) & (E.At(q, 0.5, 0) = E.At(p, 0.5, 0)))
+  END;
+  q := p; ASSERT(Follow(32, 0.0, 1.0, q) = E.NotFinite); ASSERT(q.steps = p.steps);         (* infinite only at the very end *)
+  Begin("1; 1; 1", 0.0, 1.0E-6, p); ASSERT(Follow(0, 0.0, 100.0, p) = E.Unfinished); ASSERT(p.steps = 0);
+  Begin("1", 0.0, 1.0E-17, p); ASSERT(Follow(10, 0.0, 1.0, p) = E.NotSettled); Begin("1", 0.0, -1.0, p); ASSERT(Follow(10, 0.0, 1.0, p) = E.InvalidRange); Begin("1", 0.0, nan, p); ASSERT(Follow(10, 0.0, 1.0, p) = E.InvalidRange);
+  Begin("1; 2", 0.0, 0.0, p); ASSERT(Follow(33, 0.0, 1.0, p) = E.NotFinite);                 (* dy[1] was not set *)
+  M.Zero(0, 1, y); ASSERT(E.Start(0.0, y, p) = E.TooFew); M.Zero(257, 1, y); ASSERT(E.Start(0.0, y, p) = E.TooLarge); M.Zero(2, 1, y); ASSERT(E.Start(nan, y, p) = E.NotFinite);
+  M.SetItem(y, 1, Numbers.Infinity); ASSERT(E.Start(0.0, y, p) = E.NotFinite);
+  Begin("3", 2.0, 0.0, p); ASSERT(Follow(10, 0.0, 2.0, p) = E.Ok); ASSERT((E.At(p, 2.0, 0) = 3.0) & (p.steps = 0) & (E.Time(p, 0) = 2.0));
+  (* 100 short pushes at different times are all noticed. *)
+  FOR k := 0 TO 99 DO Begin("0", 0.0, 1.0E-6, p); ASSERT(Follow(19, 0.1 + FLT(k) / 125.0, 1.0, p) = E.Ok); Near(p, 1.0, 0, 0.01 * Math.Sqrt(Pi)) END;
+  (* An estimate is not a proof: this one, a thousandth as long, is not. *)
+  Begin("0", 0.0, 1.0E-6, p); ASSERT(Follow(34, 0.4321, 1.0, p) = E.Ok); ASSERT((E.At(p, 1.0, 0) < 1.0E-20) & (p.error < 1.0E-20))
+END Refusals;
+
+(* Pushes of the area 1 and the deviation 1/1000 of the way, beside a slope that would allow long steps *)
+PROCEDURE Pushes;
+VAR p: E.Path; k: INTEGER;
+BEGIN
+  FOR k := 0 TO 99 DO
+    Begin("0", 0.0, 0.0, p); ASSERT(Follow(38, 0.1 + FLT(k) / 125.0, 1.0, p) = E.Ok); ASSERT(ABS(E.At(p, 1.0, 0) - 1.8414709848078965) <= p.error);
+    Begin("0", 0.0, 0.0, p); ASSERT(Follow(39, 0.1 + FLT(k) / 125.0, 1.0, p) = E.Ok); ASSERT(ABS(E.At(p, 1.0, 0) - 2.718281828459045) <= p.error)
+  END
+END Pushes;
+
+PROCEDURE Fall(t: REAL; y: ARRAY OF REAL; VAR dy: ARRAY OF REAL);
+BEGIN dy[0] := y[1]; dy[1] := -9.81 END Fall;
+
+PROCEDURE Round(t: REAL; y: ARRAY OF REAL; VAR dy: ARRAY OF REAL);
+BEGIN dy[0] := y[1]; dy[1] := -y[0] END Round;
+
+PROCEDURE Circle(t: REAL; y: ARRAY OF REAL; VAR dy: ARRAY OF REAL; VAR c: F.Context);
+BEGIN INC(c(Problem).calls); Round(t, y, dy) END Circle;
+
+(* The caller says how many steps are allowed. *)
+PROCEDURE Limits;
+VAR p: E.Path; c: Problem; l: E.Limits; steps: INTEGER;
+BEGIN
+  Begin("1; 0", 0.0, 0.0, p); ASSERT(E.Solve(p, Round, 100.0) = E.Ok); steps := p.steps; ASSERT(steps > 1000);
+  l.steps := steps - 1; ASSERT(E.SolveWithin(p, Circle, c, 100.0, l) = E.Unfinished); ASSERT(p.steps = steps); l.steps := 100; ASSERT(E.SolveWithin(p, Circle, c, 100.0, l) = E.Unfinished); ASSERT(p.steps = steps);
+  l.steps := 0; c.calls := 0; ASSERT(E.SolveWithin(p, Circle, c, 1.0, l) = E.Unfinished); ASSERT(c.calls = 0); ASSERT(E.SolveWithin(p, Circle, c, 0.0, l) = E.Ok); ASSERT(p.steps = 0);
+  l.steps := -1; ASSERT(E.SolveWithin(p, Circle, c, 1.0, l) = E.Unfinished); ASSERT(E.Solve(p, Round, 1700.0) = E.Unfinished); ASSERT(Text.Find(E.Describe(E.Unfinished), "limits.steps") > 0);
+  E.Defaults(l); steps := l.steps; l.steps := 2 * steps; ASSERT(E.SolveWithin(p, Circle, c, 1700.0, l) = E.Ok); ASSERT((p.steps > steps) & (p.steps <= 2 * steps)); ASSERT(ABS(E.At(p, 1700.0, 0) - Math.Cos(1700.0)) <= E.Error(p, 0))
+END Limits;
+
+PROCEDURE main(): INTEGER;
+VAR p: E.Path;
+BEGIN
+  E.Defaults(limits); closest := 0.0; most := 0; Begin("100; 0", 0.0, 0.0, p); ASSERT(E.Solve(p, Fall, 2.0) = E.Ok); ASSERT((ABS(E.At(p, 2.0, 0) - 80.38) <= E.Error(p, 0)) & (ABS(E.At(p, 1.0, 1) + 9.81) <= E.Error(p, 1)));
+  ASSERT(E.Solve(p, Fall, 3.0) = E.Ok); ASSERT(ABS(E.At(p, 3.0, 0) - 55.855) <= E.Error(p, 0));
+  Broken; All; Limits; Refusals; Pushes; ASSERT(C.PrintLine("largest true error " + Text.FromReal(closest) + " of the estimate, most steps " + Text.FromInt(most)) = IO.Ok)
+RETURN 0
+END main;
+END Main.

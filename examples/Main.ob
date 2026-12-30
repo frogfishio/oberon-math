@@ -1,0 +1,47 @@
+MODULE Main;
+(* A thermometer drifts over a day. Summarize the readings, fit the drift, ask how
+   likely a far deviation is, and compare two thermometers. *)
+IMPORT N := Numbers, F := Numbers.Special, S := Numbers.Statistics, P := Numbers.Pairs, H := Numbers.Tests, T := Numbers.Text,
+  Text, IO, C := IO.Console;
+
+PROCEDURE Show(name: STRING; status: INTEGER; value: REAL);
+VAR line: STRING;
+BEGIN
+  IF status = N.Ok THEN line := name + " " + Text.FromReal(value) ELSE line := name + ": " + T.Describe(status) END;
+  ASSERT(C.PrintLine(line) = IO.Ok)
+END Show;
+
+PROCEDURE main(): INTEGER;
+VAR hours, degrees, others: ARRAY 24 OF REAL; count, i, status: INTEGER; x, low, high: REAL; line: P.Line; r: H.Result;
+
+  PROCEDURE Read(hour, degree: REAL);
+  BEGIN hours[count] := hour; degrees[count] := degree; INC(count) END Read;
+
+BEGIN
+  count := 0;
+  Read(0.0, 20.1); Read(3.0, 20.4); Read(6.0, 20.2); Read(9.0, 20.9); Read(12.0, 21.0); Read(15.0, 21.4);
+
+  status := S.Mean(degrees, count, x); Show("mean", status, x);
+  status := S.Median(degrees, count, x); Show("median", status, x);
+  status := S.SampleDeviation(degrees, count, x); Show("deviation", status, x);
+
+  status := S.FitLine(hours, degrees, count, line);
+  Show("drift per hour", status, line.slope);
+  Show("  its error", status, line.slopeError);
+  Show("expected at 24", status, P.At(line, 24.0));
+
+  (* The chance that a normal value is more than 6 deviations off. 1 - Erf is 0 by then
+     in fewer digits; Erfc keeps them all. *)
+  Show("beyond 6 sigma", N.Ok, F.Erfc(6.0 / N.Hypot(1.0, 1.0)));
+
+  (* A second thermometer beside the first. Is its mean another one? *)
+  FOR i := 0 TO count - 1 DO others[i] := degrees[i] + 0.1 * FLT(1 + i MOD 3) END;
+  status := H.Paired(others, degrees, count, r); Show("by chance alone", status, r.p);
+  IF status = N.Ok THEN status := H.Interval(r, 0.95, low, high) END;
+  Show("higher by at least", status, low); Show("and at most", status, high);
+
+  (* No values, no mean: the status says so and x stays as it was. *)
+  status := S.Mean(degrees, 0, x); Show("no readings", status, x)
+RETURN 0
+END main;
+END Main.

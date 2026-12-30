@@ -1,0 +1,132 @@
+(* Groebner bases: published ones, and for random equations with solutions that
+   were put in, everything that a basis promises. The random steps are seeded. *)
+MODULE Main;
+IMPORT Algebra := Numbers.Algebra, Groebner := Numbers.Groebner, Random, Text;
+
+VAR seed: Random.State;
+
+PROCEDURE Below(bound: INTEGER): INTEGER;
+VAR value: INTEGER;
+BEGIN ASSERT(Random.Below(seed, bound, value))
+RETURN value
+END Below;
+
+PROCEDURE Read(text: STRING; VAR p: Algebra.Polynomial);
+VAR at: INTEGER;
+BEGIN ASSERT(Algebra.Parse(text, p, at) = Algebra.Ok)
+END Read;
+
+(* Polynomials with "; " between them. *)
+PROCEDURE ReadList(text: STRING; VAR list: Algebra.List);
+VAR scan: Text.Scanner; part: STRING; p: Algebra.Polynomial;
+BEGIN Algebra.Clear(list); IF Text.Fields(text, ";", scan) THEN WHILE Text.NextField(scan, part) DO Read(part, p); Algebra.AddTo(list, p) END END
+END ReadList;
+
+PROCEDURE Equal(a, b: Algebra.List): BOOLEAN;
+VAR i: INTEGER; p, q: Algebra.Polynomial; same: BOOLEAN;
+BEGIN same := Algebra.Count(a) = Algebra.Count(b); i := 0; WHILE same & (i < Algebra.Count(a)) DO Algebra.Get(a, i, p); Algebra.Get(b, i, q); same := Algebra.Equal(p, q); INC(i) END
+RETURN same
+END Equal;
+
+PROCEDURE Is(equations, names: STRING; order: INTEGER; want: STRING);
+VAR given, basis, again, cofactors, wanted: Algebra.List;
+BEGIN
+  ReadList(equations, given); ReadList(want, wanted); ASSERT(Groebner.Basis(given, names, order, basis) = Groebner.Ok); ASSERT(Equal(basis, wanted));
+  ASSERT(Groebner.BasisWithCofactors(given, names, order, again, cofactors) = Groebner.Ok); ASSERT(Equal(basis, again)); ASSERT(Groebner.Check(given, basis, cofactors, names, order) = Groebner.Ok)
+END Is;
+
+PROCEDURE Size(equations, names: STRING; order, want: INTEGER);
+VAR given, basis: Algebra.List;
+BEGIN ReadList(equations, given); ASSERT(Groebner.Basis(given, names, order, basis) = Groebner.Ok); ASSERT(Algebra.Count(basis) = want)
+END Size;
+
+PROCEDURE Published;
+BEGIN
+  (* Cox, Little, O'Shea: Ideals, Varieties, and Algorithms, sections 2.7 and 2.8 *)
+  Is("x^3 - 2 x y; x^2 y - 2 y^2 + x", "x y", Groebner.GradedReverse, "2 y^2 - x; x y; x^2");
+  Is("x^2 + y^2 + z^2 - 1; x^2 + z^2 - y; x - z", "x y z", Groebner.Lexicographic, "4 z^4 + 2 z^2 - 1; y - 2 z^2; x - z");
+  Is("x^2 + y + z - 1; x + y^2 + z - 1; x + y + z^2 - 1", "x y z", Groebner.Lexicographic, "z^6 - 4 z^4 + 4 z^3 - z^2; 2 y z^2 + z^4 - z^2; y^2 - y - z^2 + z; x + y + z^2 - 1");
+  Is("x + y - 3; x - y - 1", "x y", Groebner.Lexicographic, "y - 1; x - 2");                                      (* a linear system *)
+  Is("x^2 + 1; x - 1", "x", Groebner.Lexicographic, "1"); Is("x^4 - 1; x^6 - 1", "x", Groebner.Lexicographic, "x^2 - 1");
+  (* the cyclic roots: 7 polynomials for 4 variables, 20 for 5 *)
+  Size("a + b + c + d; a b + b c + c d + d a; a b c + b c d + c d a + d a b; a b c d - 1", "a b c d", Groebner.GradedReverse, 7);
+  Size("a + b + c + d + e; a b + b c + c d + d e + e a; a b c + b c d + c d e + d e a + e a b; a b c d + b c d e + c d e a + d e a b + e a b c; a b c d e - 1", "a b c d e", Groebner.GradedReverse, 20)
+END Published;
+
+(* Value of p at a point with whole coordinates. *)
+PROCEDURE At(p: Algebra.Polynomial; x, y, z: INTEGER; VAR value: Algebra.Polynomial);
+VAR n: Algebra.Polynomial;
+BEGIN Read(Text.FromInt(x), n); ASSERT(Algebra.Substitute(p, "x", n, value) = Algebra.Ok); Read(Text.FromInt(y), n); ASSERT(Algebra.Substitute(value, "y", n, value) = Algebra.Ok); Read(Text.FromInt(z), n); ASSERT(Algebra.Substitute(value, "z", n, value) = Algebra.Ok)
+END At;
+
+PROCEDURE Make(VAR p: Algebra.Polynomial);
+VAR text: STRING; k: INTEGER;
+BEGIN text := "1"; FOR k := 0 TO 2 DO text := text + " + (" + Text.FromInt(Below(9) - 4) + ") x^" + Text.FromInt(Below(3)) + " y^" + Text.FromInt(Below(3)) + " z^" + Text.FromInt(Below(3)) END; Read(text, p)
+END Make;
+
+PROCEDURE RandomOnes;
+VAR i, j, k, n, x, y, z, order, done: INTEGER; limits: Algebra.Limits; given, basis, cofactors, other, unused: Algebra.List; p, q, r, s: Algebra.Polynomial; text: STRING;
+BEGIN
+  done := 0; Algebra.Defaults(limits); limits.steps := 100000;                (* some of them have a basis that is far too large *)
+  FOR i := 1 TO 50 DO
+    x := Below(7) - 3; y := Below(7) - 3; z := Below(5) - 2; n := 2 + Below(2); Algebra.Clear(given); order := i MOD 2;
+    FOR j := 1 TO n DO
+      text := "0"; FOR k := 0 TO 1 + Below(3) DO text := text + " + (" + Text.FromInt(Below(9) - 4) + "/" + Text.FromInt(1 + Below(3)) + ") x^" + Text.FromInt(Below(3)) + " y^" + Text.FromInt(Below(3)) + " z^" + Text.FromInt(Below(2)) END;
+      Read(text, p); At(p, x, y, z, q); ASSERT(Algebra.Subtract(p, q, p) = Algebra.Ok); Algebra.AddTo(given, p)                 (* 0 at the point *)
+    END;
+    k := Groebner.BasisWithin(given, "x y z", order, limits, unused); ASSERT((k = Groebner.Ok) OR (k = Groebner.Unfinished));
+    IF k = Groebner.Ok THEN
+    INC(done); ASSERT(Groebner.BasisWithCofactors(given, "x y z", order, basis, cofactors) = Groebner.Ok); ASSERT(Equal(basis, unused)); ASSERT(Groebner.Check(given, basis, cofactors, "x y z", order) = Groebner.Ok);
+    FOR j := 0 TO Algebra.Count(basis) - 1 DO Algebra.Get(basis, j, p); At(p, x, y, z, q); ASSERT(Algebra.IsZero(q)); ASSERT(Algebra.TotalDegree(p) > 0) END;     (* the solution is still one *)
+    Read("0", s); FOR j := 0 TO n - 1 DO Algebra.Get(given, j, p); Make(q); ASSERT(Algebra.Multiply(p, q, p) = Algebra.Ok); ASSERT(Algebra.Add(s, p, s) = Algebra.Ok) END;
+    ASSERT(Groebner.Reduce(s, basis, "x y z", order, r) = Groebner.Ok); ASSERT(Algebra.IsZero(r));                                       (* a combination comes to 0 *)
+    Make(q); ASSERT(Algebra.Add(s, q, s) = Algebra.Ok); ASSERT(Groebner.Reduce(s, basis, "x y z", order, r) = Groebner.Ok); ASSERT(Groebner.Reduce(q, basis, "x y z", order, s) = Groebner.Ok); ASSERT(Algebra.Equal(r, s));
+    At(q, x, y, z, p); At(s, x, y, z, r); ASSERT(Algebra.Equal(p, r));                                                                 (* the remainder has the same value at the solution *)
+    Algebra.Clear(other); FOR j := n - 1 TO 0 BY -1 DO Algebra.Get(given, j, p); Algebra.AddTo(other, p) END; Algebra.Get(basis, 0, p); Algebra.AddTo(other, p);
+    ASSERT(Groebner.Basis(other, "x y z", order, unused) = Groebner.Ok); ASSERT(Equal(basis, unused))                                         (* the same basis from the same equations in other words *)
+    END
+  END;
+  ASSERT(done >= 30)
+END RandomOnes;
+
+PROCEDURE Is5(p: Algebra.Polynomial): BOOLEAN;
+RETURN Algebra.Format(p) = "5"
+END Is5;
+
+PROCEDURE Change(list: Algebra.List; index: INTEGER; VAR new: Algebra.List);
+VAR i: INTEGER; p, one: Algebra.Polynomial;
+BEGIN Read("1", one); FOR i := 0 TO Algebra.Count(list) - 1 DO Algebra.Get(list, i, p); IF i = index THEN ASSERT(Algebra.Add(p, one, p) = Algebra.Ok) END; Algebra.AddTo(new, p) END
+END Change;
+
+PROCEDURE Refusals;
+VAR given, basis, cofactors, wrong, none: Algebra.List; p, q: Algebra.Polynomial; limits: Algebra.Limits; i: INTEGER;
+BEGIN
+  ReadList("x^2 + y^2 + z^2 - 1; x^2 + z^2 - y; x - z", given); ASSERT(Groebner.BasisWithCofactors(given, "x y z", Groebner.Lexicographic, basis, cofactors) = Groebner.Ok);
+  FOR i := 0 TO 8 DO                                   (* one cofactor changed *)
+    Algebra.Clear(wrong); Change(cofactors, i, wrong); ASSERT(Groebner.Check(given, basis, wrong, "x y z", Groebner.Lexicographic) = Groebner.Refused)
+  END;
+  ASSERT(Groebner.Check(given, basis, given, "x y z", Groebner.Lexicographic) = Groebner.Refused);
+  ReadList("x^3 - 2 x y; x^2 y - 2 y^2 + x", none); ReadList("1; 0; 0; 1", wrong); ASSERT(Groebner.Check(none, none, wrong, "x y", Groebner.GradedReverse) = Groebner.Refused);          (* right cofactors, but no Groebner basis *)
+  (* All couples have the same common multiple, x y z: each could lean on the two others, but not all of them at once. *)
+  ReadList("x y + z; y z + x; x z + y", none); ReadList("1; 0; 0; 0; 1; 0; 0; 0; 1", wrong); ASSERT(Groebner.Check(none, none, wrong, "x y z", Groebner.GradedReverse) = Groebner.Refused);
+  ReadList("x - z", basis); ReadList("0; 0; 1", wrong); ASSERT(Groebner.Check(given, basis, wrong, "x y z", Groebner.Lexicographic) = Groebner.Refused);  (* a Groebner basis, but of less *)
+  Read("x + w", p); Read("5", q); ASSERT(Groebner.Reduce(p, basis, "x y z", Groebner.Lexicographic, q) = Groebner.WrongVariables); ASSERT(Is5(q)); ASSERT(Groebner.Reduce(p, basis, "x x", Groebner.Lexicographic, q) = Groebner.Syntax); ASSERT(Groebner.Reduce(p, basis, "x 2", Groebner.Lexicographic, q) = Groebner.Syntax);
+  ReadList("x^5 + y^4 + z^3 - 1; x^3 + y^3 + z^2 - 1; x^4 + y^2 z^2 - z", given); limits.steps := 20000; limits.terms := 100000; ASSERT(Groebner.BasisWithin(given, "x y z", Groebner.Lexicographic, limits, basis) = Groebner.Unfinished); ASSERT(Algebra.Count(basis) = 1)
+END Refusals;
+
+(* More polynomials than fitted into one array before. All couples at once would be 2.2 million. *)
+PROCEDURE Many;
+CONST Count = 2100;
+VAR i: INTEGER; p, q: Algebra.Polynomial; given, basis: Algebra.List;
+BEGIN
+  FOR i := 0 TO Count DO Read("x^" + Text.FromInt(i) + " y^" + Text.FromInt(Count - i), p); Algebra.AddTo(given, p) END;
+  Read("x^" + Text.FromInt(Count + 1) + " + x^3 y^4", p); Algebra.AddTo(given, p);        (* leaves x^3 y^4, which divides nearly all *)
+  ASSERT(Groebner.Basis(given, "x y", Groebner.GradedReverse, basis) = Groebner.Ok); ASSERT(Algebra.Count(basis) = 8);
+  Algebra.Get(basis, 0, q); ASSERT(Algebra.Format(q) = "x^3 y^4")
+END Many;
+
+PROCEDURE main(): INTEGER;
+BEGIN Random.Seed(seed, 3); Published; RandomOnes; Many; Refusals
+RETURN 0
+END main;
+END Main.

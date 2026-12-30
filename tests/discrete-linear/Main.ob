@@ -1,0 +1,847 @@
+(* Linear programs against exact answers from elimination, every
+   certificate checked, and certificates that were changed refused. *)
+MODULE Main;
+IMPORT Program := Numbers.Program, Optimum := Numbers.Optimum, Certificate := Numbers.Certificate, Rational := Numbers.Rational,
+  Rationals := Numbers.Rationals, List := Numbers.List, Text;
+
+CONST Cases = (* generated *) """
+  optimal -1/3 | variables x; minimize -1/3 x; -6/7 x <= 0; -12/7 x <= 0; 1 x >= 0; 1 x <= 1
+  optimal 0 | variables x y z; 2 x + 1 y - 2 z >= -1; 1 x + 1 z = -1; -2 x + 1 y + 2 z <= 1
+  optimal 9/2 | variables x y; minimize -4 y; 4 x - 2/3 y >= -3/7; 7/5 x + 2 y <= 7/2; -2 x - 4 y >= -1/4; 3/2 x + 1/2 y >= 3
+  optimal 0 | variables x y z u; -2 x + 1 y - 2 z - 1 u <= 1; 1 x >= 0; 1 x <= 3; 1 y >= 0; 1 y <= 2; 1 z >= 0; 1 z <= 4; 1 u >= 0; 1 u <= 3
+  unbounded 0 | variables x y z; maximize -7 x + 5 y - 5 z; 9 y - 6 z <= -2
+  infeasible 0 | variables x; maximize -2 x; 8 x = -4; 4 x <= -1; -2 x <= 0; 0 x <= 7; -5 x >= 1; -9 x <= -4; 0 x <= 14
+  infeasible 0 | variables x; minimize 0 x; 0 x >= 0; 1 x <= -1; -2 x = 1; 2 x <= 2; 1 x >= 0; 1 x <= 1
+  optimal 0 | variables x y z u; 1 x + 5/3 y + 8/3 z + 3/2 u >= 0; -4/3 x - 6/5 y + 5/3 z + 3/2 u <= 0
+  unbounded 0 | variables x y z; maximize 3 x + 2/7 y + 1 z; -4/3 x - 3/2 y = -9/5
+  optimal 0 | variables x y z u; 1 x - 1 y - 2 z + 2 u = -1; 1 x + 2 y - 2 u <= -2; 2 x + 2 y - 1 z - 2 u <= 0; 1 x >= 0; 1 x <= 3; 1 y >= 0; 1 y <= 1; 1 z >= 0; 1 z <= 5; 1 u >= 0; 1 u <= 5
+  infeasible 0 | variables x; maximize 8 x; 2 x <= 8; 4 x <= 0; -3 x <= -3; -8 x >= 2; -6 x <= -6
+  unbounded 0 | variables x y z; minimize 2 x - 8 y - 8 z
+  infeasible 0 | variables x y; maximize -2 x - 5 y; -7 x + 4 y <= -1; -9 x - 7 y <= 9; 5 x + 8 y >= 9; -2 x - 1 y = -9; 1 x >= 0; 1 x <= 3; 1 y >= 0; 1 y <= 1
+  unbounded 0 | variables x; maximize 7/2 x; 1/6 x >= -2/7; -3/2 x <= -2
+  optimal 0 | variables x; 1 x = 0; 1/5 x = 0
+  infeasible 0 | variables x y; minimize -9 x - 3 y; 7 x - 7 y <= -9; -4 x >= -6; 14 x - 14 y <= -18; 1 x >= 0; 1 x <= 5; 1 y >= 0; 1 y <= 1
+  infeasible 0 | variables x y; minimize -4 x + 7 y; -8 x - 5 y = -9; 3 x - 7 y >= 0; -6 x + 3 y >= 6
+  unbounded 0 | variables x y; maximize 7/2 x + 7/5 y; 7/6 x + 4/5 y >= 5; -2/3 x - 7 y = -1
+  optimal 0 | variables x; 0 x >= -2; 1 x >= -2; -2 x = -2; 1 x >= 0; 1 x <= 3
+  infeasible 0 | variables x y; minimize -5 x - 1 y; 9 x - 8 y <= -5; 8 x + 8 y <= 1; -1 x - 1 y <= -9; -6 x - 7 y >= 9
+  optimal 0 | variables x
+  optimal 0 | variables x y; 2 x + 4 y <= 0; -7 x - 8 y <= 0; -5 x - 6 y <= 0; 1 x >= 0; 1 x <= 1; 1 y >= 0; 1 y <= 3
+  optimal -2688747/3562280 | variables x y z u; minimize 1 x + 5/2 y + 1/5 z - 1 u; 2 x + 2/7 y + 3 z + 5/3 u = -3/5; 7 x - 8/5 y + 9/5 z + 3 u = -9/4; -2 x - 1/2 y + 4/5 z - 9/2 u = -3/4; 3/2 x - 3/7 y - 4/3 z - 1 u <= -2/3; -9/2 x - 1/2 y - 1/2 z - 3/2 u = 3/2
+  optimal 0 | variables x; -2 x >= 0
+  optimal 0 | variables x y z; 0 x >= 0; -1 y <= 0; 2 x - 2 y - 2 z <= -1; 1 z = 2; 1 x >= 0; 1 x <= 2; 1 y >= 0; 1 y <= 1; 1 z >= 0; 1 z <= 2
+  infeasible 0 | variables x; -5 x = 8; -1 x = -3; -8 x <= -8; 9 x >= -4; 2 x <= 2; -16 x <= -16
+  unbounded 0 | variables x y z u; maximize -1 x + 5/6 y + 2/5 z + 5/2 u; 9/4 x + 8/3 y + 6/5 z - 2 u <= 3/4
+  optimal 0 | variables x; maximize 2 x; 1 x <= 0; -1 x <= 0; 1 x <= 1; 1 x >= 0; 1 x <= 3
+  unbounded 0 | variables x y z u; maximize 1 x - 1 y - 2 z - 2 u
+  unbounded 0 | variables x y z u; maximize 1 x - 2 u
+  infeasible 0 | variables x y; minimize -9 x - 3 y; 4 x + 5 y <= 9; -6 x + 5 y = 1; 8 x - 2 y = 2; -2 x - 5 y >= -3; -4 x - 2 y <= -5; -2 x - 5 y <= -4; -8 x - 4 y <= -10; 1 x >= 0; 1 x <= 5; 1 y >= 0; 1 y <= 3
+  optimal 20/17 | variables x y z; minimize 2 x - 2 y + 2 z; 1 x - 2 y = 0; -2 x - 1 y + 2 z >= 2; 1 x <= 1; 2 x + 2 y + 1 z = 0; -1 x - 2 y + 1 z >= 1
+  unbounded 0 | variables x y z u; maximize 2/7 x - 3/7 y + 1/3 u; -1/5 x + 4/7 y - 4/3 z - 7/6 u <= 3/4; 1/7 y + 4/3 z - 3 u <= 1; -7/3 x + 9/7 y + 7/6 z - 5/3 u <= 7/4
+  infeasible 0 | variables x; 2 x >= 2; -1 x <= -2; 0 x = 0; -1 x <= -2; 2 x <= -2; 1 x >= 0; 1 x <= 4
+  optimal 8/3 | variables x y; minimize -2 x; -2 x - 1 y = 2; -2 x + 2 y >= 0; 1 x + 2 y >= 0
+  optimal 0 | variables x; maximize 4/3 x; 7/6 x >= 0; 6/5 x <= 0; 3/2 x <= 0; 6 x <= 0; -9/2 x >= 0; 7/3 x >= 0
+  infeasible 0 | variables x; -2 x = -7; -6 x >= -9; 1 x >= -7; -6 x >= -5; 1 x >= 0; 1 x <= 1
+  optimal 4/3 | variables x y z u; maximize -2 x - 2 y - 2 u; -1 x - 1 z <= -2; 1 x + 2 y + 1 u >= 0; 1 x - 1 y + 2 z + 1 u >= 0; -2 x - 1 y - 2 u <= 2; -1 y + 1 z - 2 u <= -2
+  unbounded 0 | variables x y z; maximize -7 x - 9 y + 7 z; 1 x - 4 y + 5 z <= -2; -1 x + 8 y + 9 z <= 0; -7 x + 9 y - 7 z >= -2
+  infeasible 0 | variables x y z u; -1 x - 1 y + 1 z - 1 u <= 0; -2 y - 1 z - 1 u = 1; -2 x - 1 y - 2 z + 2 u >= -2; -2 x - 2 z - 2 u <= -2; 1 x >= 0; 1 x <= 2; 1 y >= 0; 1 y <= 3; 1 z >= 0; 1 z <= 4; 1 u >= 0; 1 u <= 4
+  unbounded 0 | variables x y z u; maximize 2 x - 2 y + 1 u
+  unbounded 0 | variables x y z; maximize 1 x - 5 y - 9 z
+  optimal -1 | variables x y z u; minimize 6 x - 4 y + 5/6 z + 1/3 u; 1 x + 1/6 y - 5 u <= 0; 6 x - 1/3 y + 4 z + 4 u >= 0; 5/6 x - 2/3 y - 6/7 z - 1/2 u <= 0; -9/5 x + 8/3 y - 5/2 z + 3 u >= 0; 5/2 x - 4/3 y - 3 z + 1/6 u = 0; 1 x >= 0; 1 x <= 2; 1 y >= 0; 1 y <= 1; 1 z >= 0; 1 z <= 2; 1 u >= 0; 1 u <= 3
+  infeasible 0 | variables x y; minimize -1/6 x - 1 y; -3/4 x - 4/5 y = 7/4; -3/2 x + 1 y >= -4/5; -1 x + 9/2 y <= -7; -3/2 x - 4/5 y = 2
+  unbounded 0 | variables x y z; minimize -9 x - 7 y - 7 z
+  optimal -27 | variables x y z u; minimize 3 x + 5 y - 9 z + 8 u; 7 y - 6 u >= -4; -7 x + 9 y - 4 z <= 8; 5 x - 6 y - 8 z - 9 u <= 6; 14 y - 12 u >= -8; 1 x >= 0; 1 x <= 5; 1 y >= 0; 1 y <= 4; 1 z >= 0; 1 z <= 3; 1 u >= 0; 1 u <= 3
+  unbounded 0 | variables x y z u; minimize -2 x - 2 y - 2 u; -1 x - 1 y - 1 z + 2 u = 2; 2 x - 1 y - 2 z + 1 u >= 0; 1 x + 2 y <= 0
+  optimal 0 | variables x y z u; 7 x - 9 y - 5 z + 1 u >= 7
+  optimal -381/5 | variables x y z u; minimize -9 x - 9 y - 5 z - 6 u; -7 y + 6 z + 1 u >= -2; -3 x - 5 y + 6 z - 8 u = -8; 1 x >= 0; 1 x <= 4; 1 y >= 0; 1 y <= 3; 1 z >= 0; 1 z <= 3; 1 u >= 0; 1 u <= 5
+  optimal 0 | variables x y; minimize -2 x + 5 y; 7 x - 5 y <= 0; -1 x - 2 y <= 0; 2 y >= 0
+  unbounded 0 | variables x y z u; maximize 1 x + 2 y + 7 z + 9 u; -5 x + 1 y + 9 z + 7 u <= 1; 1 x + 1 y - 6 z - 6 u = -3; -1 x + 3 y - 7 u >= 5; -3 x + 1 y + 7 z - 9 u >= -9; 2 x + 2 y - 12 z - 12 u = -6
+  infeasible 0 | variables x; maximize 6 x; -1 x <= -7; 0 x <= 4; 1 x >= 0; 1 x <= 5
+  optimal 0 | variables x y z u; -2/3 x - 3 y + 1 z + 3 u <= 2; -4 x + 1/5 y - 2 z + 1 u <= -9/7; 5/2 x + 4 y - 9/4 z - 1 u = 5/2; 1/2 x + 3 y + 1/2 z - 2 u = -7/4; -1/3 x + 3 z - 3/5 u <= 1; 3/4 x + 2/7 y - 6 z + 6/7 u = 0
+  infeasible 0 | variables x; minimize 3 x; 9 x = -8; 1 x = -4
+  optimal 54 | variables x y z u; maximize 8 x - 8 y + 8 z + 3 u; 1 x >= 0; 1 x <= 4; 1 y >= 0; 1 y <= 1; 1 z >= 0; 1 z <= 2; 1 u >= 0; 1 u <= 2
+  infeasible 0 | variables x y; minimize -1 x + 2 y; 1 x + 1 y <= -2; 2 x + 1 y <= 0; 0 x = 2; 1 x = -2; 2 x = -4
+  optimal 0 | variables x
+  optimal 0 | variables x; maximize 0 x; 1 x >= 0; 1 x <= 3
+  infeasible 0 | variables x y z u; maximize -5/3 x - 1 y - 5/4 z - 1 u; -2/3 x - 4 y + 8/5 z + 3/2 u <= -1; -9 x + 7/4 y - 1 z + 3 u <= 3; 7/2 x - 1/3 y - 2/5 z - 2 u <= -3/5; 7 x - 3/2 y + 2/3 z + 5/6 u = -5/2; -7/4 x - 9/5 y - 3/2 u = 7/5; 3 x + 1 y - 1 z + 4/3 u <= 2
+  infeasible 0 | variables x; minimize -1 x; 1 x <= -2; 0 x = -2; 2 x <= -1
+  optimal 0 | variables x y z u; maximize -2 x + 2 z - 2 u; -1 x + 2 y + 1 z + 2 u >= -1; 1 y - 2 z + 1 u >= 0; 1 x - 1 z + 2 u >= 2; 2 x - 2 z + 4 u >= 4; 1 x >= 0; 1 x <= 3; 1 y >= 0; 1 y <= 4; 1 z >= 0; 1 z <= 2; 1 u >= 0; 1 u <= 5
+  unbounded 0 | variables x y z u; maximize 3 x - 7 y - 9 z - 6 u; 3 x + 8 y + 2 u <= -1; -2 x + 8 y + 9 z + 7 u >= 3; 3 x - 1 y - 9 z - 1 u <= 8
+  unbounded 0 | variables x y z u; maximize -4 x - 2 y + 2 z + 2 u; -3 x - 9 y + 4 z - 1 u >= -8; 7 x - 7 y + 4 z - 1 u = 9; -2 x + 6 y + 8 z - 6 u <= -1
+  optimal 0 | variables x y z u; maximize -3 x - 2 y; -5 x + 1 y + 7 z <= 0; 1 x >= 0; 1 x <= 3; 1 y >= 0; 1 y <= 2; 1 z >= 0; 1 z <= 4; 1 u >= 0; 1 u <= 5
+  unbounded 0 | variables x y z u; minimize -1 y - 2 z - 2 u; 2 x - 2 y + 2 z + 2 u >= 2; 1 x - 1 y + 2 z + 1 u <= 1; -1 x - 2 y + 1 z - 2 u <= -1; -2 x - 2 y + 1 z + 2 u = 0
+  infeasible 0 | variables x y z; minimize 6 x + 1 z; -7 x + 4 y - 8 z >= 2; -2 x - 9 y + 6 z = 0; -9 x - 9 y - 9 z <= -4; -9 x + 7 y + 3 z = 4; 8 x - 2 y + 7 z <= 9; 4 x + 6 y - 3 z <= -2; 8 x + 12 y - 6 z <= -4
+  infeasible 0 | variables x y z u; minimize -1/2 x + 4 y - 4 z - 6/5 u; -2/7 x + 7/5 y - 1/2 z + 5/6 u <= 1/6; 9/5 x + 2/5 y + 1/2 z + 4 u = -5; -5/7 x + 5/4 y - 6/7 z + 3/2 u = -1/4; -3 x - 7/6 y - 9/7 z - 2/7 u = 7/3; 9/4 x - 3 y - 7 z + 2/5 u <= -4/7; 1 x >= 0; 1 x <= 2; 1 y >= 0; 1 y <= 2; 1 z >= 0; 1 z <= 2; 1 u >= 0; 1 u <= 1
+  optimal -50/27 | variables x; minimize -4 x; 9/5 x = 5/6
+  optimal 0 | variables x y z u; -2 x - 2 y = 0; -1 x - 1 u <= 2; -2 x + 2 y + 1 z + 2 u = -2; 1 x - 2 y + 2 z - 1 u = 0
+  infeasible 0 | variables x y; minimize -4/3 x - 1/5 y; 7/6 x - 1/2 y >= -1; -4 x - 4/3 y <= -2/3; -8/5 x + 6/5 y = 1/3; 5/7 x - 2 y = -5/6; -2 x + 8/5 y <= 5/2; -5/7 x - 5/4 y <= -4; -9 y <= 5/4; 1 x >= 0; 1 x <= 4; 1 y >= 0; 1 y <= 5
+  optimal 0 | variables x y; minimize -5/3 x + 2/3 y; 1 x + 2/5 y = 0; 4/5 x - 8 y = 0; 2 x + 4/5 y = 0
+  infeasible 0 | variables x y; maximize -1 y; -2 x - 2 y >= 0; -2 x - 2 y <= -1; 1 x + 1 y <= -1; -1 y = 2
+  infeasible 0 | variables x y z; 7 x + 3 y <= -6; 5 x + 4 y - 6 z <= -3; 2 x - 6 y - 1 z <= 5; 1 x >= 0; 1 x <= 4; 1 y >= 0; 1 y <= 2; 1 z >= 0; 1 z <= 3
+  optimal -8/3 | variables x y; maximize -2 x - 4 y; 6 x - 6 y >= 9; 2 x - 2 y = 5; -8 x - 3 y <= -1; 3 x + 6 y >= 4
+  infeasible 0 | variables x; maximize 0 x; 1 x <= -1; 1 x >= -1; 2 x = -1; 2 x <= 1
+  optimal 0 | variables x y z; -5 x + 5 y + 6 z <= -4; -6 x - 4 y - 6 z <= 1; -12 x - 8 y - 12 z <= 2; 1 x >= 0; 1 x <= 5; 1 y >= 0; 1 y <= 5; 1 z >= 0; 1 z <= 5
+  unbounded 0 | variables x y z u; minimize 1 y + 1 z; -2 x - 1 y + 1 z + 2 u >= -1; 1 x - 2 y - 1 z - 2 u <= -1; -2 x + 1 y + 1 z + 1 u >= 2; 1 x + 1 y <= 1
+  unbounded 0 | variables x y z u; maximize -2 y + 1 z - 1 u; -2 x - 1 y + 1 u >= 0; 2 x - 2 z + 2 u = 0; -1 x - 2 y + 1 z + 2 u <= 0
+  infeasible 0 | variables x y z; maximize -5/2 y - 1/4 z; -9/4 x + 3/2 y - 5/7 z <= -9/5; 2/7 x + 5/3 y - 7/5 z <= 1/2; 5 x + 8 y + 2 z >= -5/6; -1/7 x + 9 y + 1/2 z = 1/5; 4 x + 1 y - 5/7 z <= 1/3; -4/5 x + 8/3 y + 7/4 z <= 6/5; 1 x >= 0; 1 x <= 1; 1 y >= 0; 1 y <= 2; 1 z >= 0; 1 z <= 3
+  optimal 0 | variables x
+  unbounded 0 | variables x; maximize -2 x
+  optimal -3 | variables x y z; minimize 2 x - 1 y; 1 x - 2 z <= 2; -1 y - 1 z <= -1; 1 x >= 0; 1 x <= 4; 1 y >= 0; 1 y <= 3; 1 z >= 0; 1 z <= 3
+  unbounded 0 | variables x y z; maximize 2 x - 1 y - 1 z; -1 x - 1 z <= 1; 2 x - 1 y + 2 z >= 2
+  optimal 0 | variables x y z; 2 y + 1 z >= 2; -1 x - 2 y <= -1; -2 x - 1 y + 1 z >= 1; 1 x - 1 y + 2 z <= -1
+  optimal 0 | variables x y z u; maximize 8/7 x - 7/5 y - 8/3 z + 1/6 u; -2/5 x - 8/7 y + 5/6 z - 1/6 u = 0; 2 x - 1/3 y + 9/5 z + 8/7 u <= 0; -4/7 x - 1 y - 4 z + 7/5 u <= 0; 1 x - 8/7 y + 5/4 z - 7/4 u = 0; 6 x - 1 z + 7/6 u >= 0; 1 x >= 0; 1 x <= 4; 1 y >= 0; 1 y <= 1; 1 z >= 0; 1 z <= 5; 1 u >= 0; 1 u <= 3
+  unbounded 0 | variables x y z; minimize 8 x + 5 y - 6 z; -3 x + 6 y + 7 z <= -1; -8 x + 2 y - 4 z <= -4; 3 y - 1 z <= -1; -16 x + 4 y - 8 z <= -8
+  unbounded 0 | variables x y z u; minimize -5/7 x + 1 z + 6/5 u
+  infeasible 0 | variables x; maximize 1 x; -2 x >= -2; -2 x = 2; 0 x <= 0; 1 x <= -2; -2 x = -2; 1 x >= 0; 1 x <= 2
+  optimal 0 | variables x; 8 x <= -4/3; 3 x <= -1/2
+  optimal 0 | variables x y z u; -8 x + 8 y - 6 z >= 1
+  optimal 541/258 | variables x y z; maximize -5 x - 1/3 y + 8/3 z; 5/7 x + 3/2 y - 9/5 z >= -7/6; 5/3 x - 8/3 y + 1/3 z = -1/4; 10/3 x - 16/3 y + 2/3 z = -1/2; 1 x >= 0; 1 x <= 4; 1 y >= 0; 1 y <= 3; 1 z >= 0; 1 z <= 3
+  optimal 0 | variables x; maximize 4 x; -1 x = 0; -1 x <= 0; 4 x <= 0; 2 x <= 0; -1 x <= 0; -9 x <= 0; -2 x >= 0
+  infeasible 0 | variables x; minimize 3 x; -2 x <= -1; -4/3 x <= 9/7; -2 x >= -5/4; 1 x <= 1; 1 x >= 5; -7/5 x <= 7/3
+  optimal 6 | variables x y; maximize -2 x + 2 y; 2 x + 1 y >= 0; 1 x >= 0; 1 x <= 5; 1 y >= 0; 1 y <= 3
+  unbounded 0 | variables x y z; maximize 6 x - 4 y + 7 z; -6 x + 3 y - 7 z <= 1; -1 x - 2 y + 6 z >= 4; 4 x - 5 y + 3 z >= -3; 5 x + 7 y - 3 z <= 0; 8 x - 5 y - 3 z <= -1; 4 x - 2 y - 4 z <= -6
+  unbounded 0 | variables x y z; maximize -2 x - 2 y - 1 z
+  infeasible 0 | variables x y; maximize -9 x - 8 y; 2 x + 4 y >= -9; 8 x - 4 y >= -7; -8 x - 1 y >= 4; 6 x + 6 y <= -5; -2 x + 7 y <= 2; -1 x - 9 y <= 0; -9 x - 3 y = 9; 1 x >= 0; 1 x <= 3; 1 y >= 0; 1 y <= 1
+  unbounded 0 | variables x y z; minimize 5/2 x + 6/7 z; -3 x - 6/7 y - 8/7 z = 1/7
+  optimal 0 | variables x; -6/7 x <= 0; -8/7 x = 0; -1/6 x = 0; -7/3 x <= 0; -3/5 x = 0; -4/7 x >= 0; 1/3 x <= 0
+  optimal -1 | variables x y; minimize 2 x - 2 y; 1 x + 2 y <= 1; 1 x >= 0; 1 x <= 1; 1 y >= 0; 1 y <= 4
+  unbounded 0 | variables x y z u; minimize -1/3 x - 6/7 y + 1 z + 3/2 u; -1/2 x - 5/3 y - 7/5 z - 9 u = -6; 4 x - 3/5 y + 2/3 z - 4/5 u = 7/6; -1 x - 10/3 y - 14/5 z - 18 u = -12
+  unbounded 0 | variables x y z u; maximize -2 x + 1 y - 1 z; -2 x + 1 y + 2 u >= 0; 1 z + 2 u <= 0; -2 x - 2 y - 1 u <= -2; -2 x - 2 y + 2 z - 2 u = 2
+  infeasible 0 | variables x y; 8 x - 8 y <= -8; -1 x + 7 y <= -1; 1 x + 6 y >= 7; 7 x + 9 y <= -1; 9 x + 1 y = 5; 5 y <= 0; 8 x - 7 y <= -5; 1 x >= 0; 1 x <= 3; 1 y >= 0; 1 y <= 1
+  optimal 0 | variables x y z; 1/3 x - 1 y - 5/3 z <= 7/5; -2 x + 3/2 y - 1 z <= 5/3; -1/2 x + 5 y - 1 z <= 1; 4/3 x - 7 y - 7/4 z <= -1/2; 3/4 x >= 8/3
+  optimal -1/2 | variables x; minimize 1 x; 3 x <= 7; 9 x <= 0; -6 x = 3
+  optimal 0 | variables x; -9 x <= 0; -18 x <= 0; 1 x >= 0; 1 x <= 5
+  optimal 9 | variables x; maximize 9 x; 8 x = 8; 8 x >= -7; -3 x <= -3
+  unbounded 0 | variables x y z u; maximize -2 y - 9 z - 7 u; 9 y + 1 z + 5 u <= 9
+  infeasible 0 | variables x y z; maximize -1/3 x - 1/2 y + 9/5 z; 6/7 y + 2/3 z <= -1/2; 1 x >= 0; 1 x <= 1; 1 y >= 0; 1 y <= 1; 1 z >= 0; 1 z <= 3
+  infeasible 0 | variables x; minimize 0 x; -3/4 x >= 4/3; -2/3 x <= 9/4; 1 x = 4/5; 3/4 x <= 4/3
+  unbounded 0 | variables x y z; maximize -8 x + 4 y + 6 z; 9 x + 2 y - 8 z <= -3; -8 z >= 5; 4 x - 5 y + 2 z >= 8; 5 x + 2 y - 3 z <= -4; -4 x + 5 y + 7 z <= 7; 8 x - 10 y + 4 z >= 16
+  infeasible 0 | variables x; -3 x <= 2; 7 x = -1; 0 x <= -1; 1 x >= 0; 1 x <= 3
+  optimal 0 | variables x; minimize -1 x; 1/2 x <= 0; 5/4 x = 0; -1 x <= 0; -1/2 x <= 0; 9/4 x = 0
+  unbounded 0 | variables x y; minimize 9 x - 1 y
+  optimal 0 | variables x y z; 5/2 x - 9/4 y + 9/5 z = 4; 4/5 x - 2/5 y - 3 z = 8/7; 1 x >= 0; 1 x <= 5; 1 y >= 0; 1 y <= 5; 1 z >= 0; 1 z <= 3
+  unbounded 0 | variables x y z u; minimize -1 x + 2 y - 5 z + 5 u; 9 y - 7 z - 2 u >= -8; 3 x - 9 y - 9 z - 5 u <= -5; 18 y - 14 z - 4 u >= -16
+  infeasible 0 | variables x y; minimize -2 x - 7/2 y; -3/4 x >= 9/7; -7/4 x + 1 y <= 3/4; 1 x + 7 y >= -7/4; 1 x - 8/3 y <= 4; 8/3 x - 1 y <= 1; 1/3 x + 2/3 y = 2/5
+  infeasible 0 | variables x y z; maximize 2 x + 2 y - 1 z; -2 x = -1; -1 x - 2 y >= 2; -2 x - 1 y + 2 z >= 1; -2 x + 1 z <= 0; -1 x - 2 z <= -1; -2 x + 2 y - 2 z <= -2; 1 x >= 0; 1 x <= 5; 1 y >= 0; 1 y <= 3; 1 z >= 0; 1 z <= 3
+  optimal 0 | variables x y; -4 y <= 0; -7 x - 1 y = -7; -9 x + 8 y <= -5
+  optimal 0 | variables x y z u; 2 x - 6/5 y - 1 z - 2 u <= 0; 2/7 x + 9 y + 9 z - 1 u <= 0; 1/6 x + 5/6 y - 6/7 z = 0; 6/7 x + 5/7 y - 4 z + 1 u <= 0; -4/3 x + 9/2 y - 7/6 z + 9/7 u = 0; -1/4 x + 9/4 y + 2 z - 9/5 u = 0
+  optimal -4 | variables x y z u; maximize -2 x - 2 z; -1 z - 1 u <= -2; 2 x + 2 y - 2 z + 1 u <= -2; 1 x - 1 y - 1 z - 2 u <= 2; 2 x - 1 u <= -2; 4 x + 4 y - 4 z + 2 u <= -4; 1 x >= 0; 1 x <= 1; 1 y >= 0; 1 y <= 1; 1 z >= 0; 1 z <= 5; 1 u >= 0; 1 u <= 4
+  unbounded 0 | variables x y; minimize -2 x + 6 y
+  unbounded 0 | variables x y z u; maximize 6 x + 7 y + 5 z - 6 u; -6 x - 6 y - 1 z + 3 u = 6
+  infeasible 0 | variables x; maximize 4 x; -1 x <= 1/3; 9/5 x = 6/5; 1 x <= -3; 1 x >= 0; 0 x = -8/5; -3 x <= 1/5; 1 x >= 0; 1 x <= 4
+  optimal -24/5 | variables x; minimize 9/5 x; 1 x = -8/3
+  unbounded 0 | variables x y z u; minimize 9 x - 4 y - 2 z - 3 u; -7 x - 4 y + 6 z + 4 u = 8; -3 x - 8 y - 2 z - 9 u <= -1; -14 x - 8 y + 12 z + 8 u = 16
+  optimal 0 | variables x y z u; minimize 1 x + 1 y - 2 u; 1 y + 1 z = 0; 2 x + 2 y + 2 z + 1 u >= 0; -1 y + 2 z - 1 u = 0; -1 x + 1 y - 1 z - 2 u <= 0; -2 x - 1 y - 1 z <= 0; -1 x - 2 y + 1 z + 2 u = 0; 1 x >= 0; 1 x <= 2; 1 y >= 0; 1 y <= 5; 1 z >= 0; 1 z <= 2; 1 u >= 0; 1 u <= 4
+  unbounded 0 | variables x; minimize -1 x; 2 x >= -2; -1 x <= -2
+  optimal 91366/15885 | variables x y z; maximize -7/6 x - 1/2 y - 8/3 z; -9/2 x + 6/5 y + 3/4 z = 8/3; -1 x + 2 y - 7/3 z <= 3/5; 3/2 x + 2/7 z <= 8/3; -7/3 x - 3 y + 1/3 z <= 8; -2 x >= 4/3
+  infeasible 0 | variables x y z; maximize -4 x - 4 y - 9 z; -4 x - 3 y + 3 z <= -4; -9 x + 8 y - 7 z >= 8; -1 z >= 1; 7 x - 1 y - 3 z <= -1; -8 x + 5 y + 6 z = -4; -7 x + 4 y - 4 z <= 5; 1 x >= 0; 1 x <= 4; 1 y >= 0; 1 y <= 4; 1 z >= 0; 1 z <= 2
+  unbounded 0 | variables x y z; minimize -1/3 x + 1/2 y - 3/4 z
+  infeasible 0 | variables x; 1/2 x = -2; -9/5 x = -5/4; -9/4 x <= -6; 1/6 x = 0; -4/3 x >= 0; -5 x >= 0
+  infeasible 0 | variables x; minimize 2 x; -3/2 x = 8/7; -2/5 x <= 1; 1 x <= -1; 6 x <= -1; 2 x <= 2/3; 2/5 x = 0; 1 x >= 0; 1 x <= 4
+  optimal 0 | variables x y; minimize -4 x - 2/3 y; -3 x - 4/3 y >= 0; -6 x - 3/2 y >= 0; 1/2 x + 1 y = 0
+  infeasible 0 | variables x y; minimize 4 x + 8 y; 5 x - 5 y >= -6; 5 x = -7; 6 x - 9 y = -5; -4 y <= 4; -2 x - 5 y <= -5
+  optimal 0 | variables x y; maximize -1 x; 1 x >= 0; 1 x <= 3; 1 y >= 0; 1 y <= 5
+  optimal 0 | variables x y z
+  unbounded 0 | variables x y z; minimize 7/2 x + 2 y + 1 z; 3/4 x - 1 y + 2 z >= 8/3
+  infeasible 0 | variables x; minimize 1 x; 0 x <= 2; 0 x <= -1; -1 x >= 1; -2 x >= -2; 0 x <= 0; 2 x >= 0; 0 x >= 2; 1 x >= 0; 1 x <= 3
+  unbounded 0 | variables x y z u; minimize 8 x + 2 y + 1 z - 8 u; -8 x - 1 z + 6 u >= -6; -5 x + 5 y + 1 z + 2 u <= 9; -8 x - 7 y + 6 z - 4 u = 2; 6 x - 6 y + 7 z - 5 u = 2
+  optimal 0 | variables x; maximize -1 x; -2 x <= 0; 1 x <= 0; 2 x >= 0; 2 x <= 0
+  optimal 16 | variables x y z u; maximize 1 x + 1 y + 2 z + 2 u; 1 x >= 0; 1 x <= 5; 1 y >= 0; 1 y <= 3; 1 z >= 0; 1 z <= 1; 1 u >= 0; 1 u <= 3
+  optimal 0 | variables x y z; 5 x - 6 y - 9 z >= 5; -1 x + 9 y - 4 z <= -7; -1 x + 5 y + 4 z <= 0; -8 x - 1 y - 8 z <= 5; 2 x - 4 y + 8 z = 8
+  infeasible 0 | variables x; 1 x <= -4; 7/3 x >= -3/2; -8/5 x <= -3; 5/2 x <= -3/7; -1 x >= 4
+  optimal -12/5 | variables x; minimize -3/5 x; 1 x >= 0; 1 x <= 4
+  optimal 134988359/13091610 | variables x y z u; minimize 5/3 x + 1/5 y + 1 z - 5/3 u; -1/2 x - 1/2 y + 6 z + 4 u = 4/7; -5/7 x + 6 y - 5 z + 1/2 u <= -4/5; 3/2 x - 6/5 y - 1 z - 4 u <= 3/7; -1/5 x - 7/4 y - 2/3 z - 3/4 u = -3; -7/3 x - 7/6 y - 3/2 z + 2/5 u <= -8/7; 3 x - 12/5 y - 2 z - 8 u <= 6/7
+  infeasible 0 | variables x y z; 5 x - 7 y + 6 z = 9; -7 x + 5 y - 7 z >= -2; 5 x - 9 y + 6 z = 7; -7 x - 2 y - 6 z >= 9; 1 y + 3 z = 2
+  optimal 0 | variables x y z; minimize 1 x + 2 y + 1 z; -2 y >= 0; 1 x >= 0; 1 x <= 4; 1 y >= 0; 1 y <= 3; 1 z >= 0; 1 z <= 4
+  optimal 15759/1205 | variables x y z u; minimize -7 x + 8 y - 9 z + 8 u; -6 x + 7 y - 4 z - 8 u >= -5; 8 x - 7 y - 5 z + 2 u <= -6; -7 x + 3 y + 6 z - 5 u >= -6; 1 x + 1 y - 3 z - 7 u <= -4; 4 x + 9 y - 1 z + 6 u >= 8; -3 y - 8 z + 4 u >= 1
+  infeasible 0 | variables x; minimize -4 x; -1 x >= 5; -8 x <= -3; -2 x >= -2
+  infeasible 0 | variables x y z; minimize 2 x + 1 y - 1 z; 2 x + 1 y + 2 z <= 1; 1 x - 1 y + 1 z <= -2; -2 x - 1 y + 1 z = 0; 4 x + 2 y + 4 z <= 2; 1 x >= 0; 1 x <= 2; 1 y >= 0; 1 y <= 5; 1 z >= 0; 1 z <= 3
+  unbounded 0 | variables x y z u; maximize -2 x - 2 z - 1 u; 2 y - 2 z - 2 u = -1; 1 x - 2 z + 1 u <= -1; -1 x - 2 y + 2 u <= -2
+  unbounded 0 | variables x y z; maximize -3 x + 1 y + 3/2 z
+  optimal 0 | variables x y z u; 1 x >= 0; 1 x <= 4; 1 y >= 0; 1 y <= 3; 1 z >= 0; 1 z <= 5; 1 u >= 0; 1 u <= 3
+  unbounded 0 | variables x; minimize 8/5 x
+  optimal 0 | variables x y z; 4 x - 1 y - 8/3 z >= -1/7; -4 x + 1 y - 7/5 z <= -5/4; -3/5 x - 1/6 y + 7 z = 2; 1/7 x + 7/3 y + 6/5 z = 0; 8 x - 2 y - 16/3 z >= -2/7
+  infeasible 0 | variables x y z u; 3 x + 5 y - 7 z - 2 u <= 9; -5 x + 9 y - 3 z - 2 u >= -1; 6 x - 5 y - 5 z - 5 u = 9; 1 x >= 0; 1 x <= 5; 1 y >= 0; 1 y <= 3; 1 z >= 0; 1 z <= 5; 1 u >= 0; 1 u <= 5
+  optimal 4 | variables x; maximize -2 x; -1 x <= 2
+  infeasible 0 | variables x; minimize -5 x; 0 x <= -7; 9 x <= -5
+  optimal 0 | variables x y z; minimize 2 y + 1 z; -1 x - 2 y - 2 z <= 1; 1 x - 1 y - 2 z = 2; 1 x >= 0; 1 x <= 5; 1 y >= 0; 1 y <= 2; 1 z >= 0; 1 z <= 2
+  optimal 0 | variables x y z; -2 x - 2 y + 1 z = 2; 2 z = -2; -2 x + 2 z <= -2; -2 x - 1 y + 1 z >= -2; 2 x >= 2; -1 x <= -1; -4 x + 4 z <= -4
+  optimal 0 | variables x y z; maximize 1 x - 1 y; 2 x - 1 y - 2 z >= 0; -1 z >= 0; -2 x - 1 y + 1 z <= 0; 2 x - 2 y - 1 z <= 0
+  optimal 0 | variables x; 9/5 x >= 3; 1 x >= 0; 1 x <= 2
+  optimal 0 | variables x y z; 1/5 x - 1/2 y - 1/5 z = -7/6; 1/3 x + 6/7 y + 3 z <= -2/3; -2 x + 7/5 y + 7/6 z <= -2/7
+  infeasible 0 | variables x; 0 x <= 2; 7 x = 9; -4 x = -3; -5 x >= -1; 2 x <= 0; 6 x >= 1; 9 x <= -9
+  infeasible 0 | variables x y z; 4/3 x + 6 y - 1/2 z <= 1; 6/5 x + 1/3 y - 2/3 z <= 1; -7/2 y + 5/6 z >= 2/3; -1/2 y - 8 z = 2/3; -4/5 x - 1 y - 1 z >= 1/6; 7 x - 4 y - 2/5 z = 3/5; 8/3 x + 12 y - 1 z <= 2; 1 x >= 0; 1 x <= 4; 1 y >= 0; 1 y <= 4; 1 z >= 0; 1 z <= 5
+  unbounded 0 | variables x y z; maximize -1 x - 2/7 y - 5 z; -2/3 x - 3/2 y + 2/3 z = -3; -7/4 x - 5/4 y + 2 z <= -2/3
+  infeasible 0 | variables x; maximize -2 x; 1 x <= 0; -2 x = 1; 2 x >= 2
+  optimal 0 | variables x y z u; 1 x - 2 y + 2 u <= 0; 1 x - 1 z = 0; -1 x + 1 y - 1 z >= 0; -2 x - 2 y - 2 z = 0; 1 y + 1 z + 2 u <= 0; 1 x >= 0; 1 x <= 2; 1 y >= 0; 1 y <= 4; 1 z >= 0; 1 z <= 4; 1 u >= 0; 1 u <= 2
+  optimal 16/7 | variables x; maximize -1 x; 7/4 x <= 3; -4/3 x >= -4/3; 7/2 x = -8
+  optimal 0 | variables x y; 2 x - 2 y >= 2; -2 x - 2 y = 1; -4 x - 4 y = 2
+  optimal 7/3 | variables x y z; maximize -1/3 x + 7/6 y - 7 z; -8 x + 4/3 y + 8/7 z <= 5; 8 x + 8/7 y + 9 z >= 3/2; 1 x >= 0; 1 x <= 1; 1 y >= 0; 1 y <= 2; 1 z >= 0; 1 z <= 5
+  unbounded 0 | variables x y z; minimize -1 x - 5 y - 2 z; 9 x - 2 y - 4 z <= -2; 7 x + 4 y - 7 z = 4
+  optimal 0 | variables x y z; 1 x + 5 y + 2 z >= 9
+  infeasible 0 | variables x y; maximize -1 x + 1 y; -8 x - 5 y >= 0; -4 x - 8 y <= -3; -6 x + 1 y <= -3; -1 x + 5 y <= -8; 1 x >= 0; 1 x <= 5; 1 y >= 0; 1 y <= 1
+  optimal 0 | variables x; minimize 2 x; -1 x = 0; 0 x <= 0; 0 x <= 0; 2 x <= 0; -2 x = 0
+  infeasible 0 | variables x; 1 x = -2; -2 x <= 1; -1 x >= 1; 2 x <= 2; -2 x <= -1
+  infeasible 0 | variables x; -4 x >= -1; -8 x >= 7; -3 x <= 9; 1 x >= 0; 1 x <= 1
+  infeasible 0 | variables x y; minimize -4 x + 3/7 y; -5/6 x - 1/2 y = -1/7; 3/2 x + 7 y = -8/7; -7/3 x + 2/3 y <= -9; -3 x - 3 y <= -1
+  unbounded 0 | variables x y; minimize 2 x - 1 y; -2 x - 2 y <= -1
+  infeasible 0 | variables x y; maximize 1 x - 1 y; -2 x <= -2; -2 y <= 2; -2 x - 2 y >= -2; -1 y <= 0; 1 x - 1 y = 0; -2 x = -2; -1 x - 2 y <= -2; -4 x = -4; 1 x >= 0; 1 x <= 4; 1 y >= 0; 1 y <= 2
+  infeasible 0 | variables x y z u; minimize 2 z; 1 x - 2 y + 2 u = 1; -2 x + 1 y + 1 z >= 1; 1 y + 2 z <= 1; 2 x + 1 y - 2 z + 1 u >= 0; 2 x + 1 y + 2 z + 2 u >= -2; -2 x + 1 y + 2 u <= 2
+  unbounded 0 | variables x y z u; maximize -5 y - 1 z - 8 u; -9 x + 3 y + 3 z + 1 u >= 0
+  infeasible 0 | variables x y; minimize -4 x + 7 y; -6 x + 8 y = -1; -5 x + 6 y >= 0; 1 x >= 0; 1 x <= 5; 1 y >= 0; 1 y <= 3
+  unbounded 0 | variables x y z u; maximize 8/3 x + 3 y - 1 z + 3/4 u; 9/5 x + 1/6 y + 2 z + 9 u <= 0; -4 x - 2/7 y - 1/3 z + 5/4 u <= 3/7; -3/2 x - 4/3 y + 8/7 z + 2/3 u <= 0; -4 x + 1 y + 1/2 z + 3 u >= -5/7; -1/7 x - 4/7 y + 5/7 z + 2/5 u >= -2/5
+  infeasible 0 | variables x; minimize -1 x; -7 x <= -1; -2/3 x >= 3/4; 0 x <= 4; 0 x <= 8
+  infeasible 0 | variables x y z; 1 y + 1 z <= -1; -2 x + 2 y + 1 z <= 0; 1 x >= 0; 1 x <= 5; 1 y >= 0; 1 y <= 5; 1 z >= 0; 1 z <= 5
+  optimal -21/2 | variables x; maximize -7 x; 4 x >= -9; 1 x >= -8; -4 x <= -6
+  unbounded 0 | variables x y z; maximize 1 x + 1 y - 1 z; 2 x - 1 y = -2; -1 x + 1 y + 1 z <= -2
+  optimal 0 | variables x; minimize 6 x; -7 x <= 0; 0 x <= 0; -7 x <= 0; 1 x >= 0; 1 x <= 1
+  infeasible 0 | variables x y; minimize 7 x + 9 y; 3 x - 8 y <= -4; -7 x + 4 y >= 4; 5 x + 1 y >= -5; -6 x - 4 y >= -2; 9 x + 7 y = 1; 3 x <= -8; -14 x + 8 y >= 8
+  unbounded 0 | variables x y z u; maximize -4/5 x + 8/5 y + 1/4 z - 1/4 u; -8/3 z + 7/5 u <= -4
+  infeasible 0 | variables x y z; minimize -2 x + 1 y - 2 z; 1 x - 1 y = 0; -1 x + 1 y - 1 z <= -2; 1 x - 1 y + 1 z = 2; -2 x <= -2; -2 x - 1 y >= -1; 1 x >= 0; 1 x <= 4; 1 y >= 0; 1 y <= 5; 1 z >= 0; 1 z <= 5
+  unbounded 0 | variables x y z u; maximize -1 x + 1 z + 1 u; 1 y - 2 u <= 0; 2 x - 2 z - 2 u <= 2; -2 y + 2 z + 2 u >= 1; 1 y + 2 u <= 2
+  unbounded 0 | variables x y; minimize -5 x + 9 y; 3 x + 5 y <= 7; 3 x - 5 y >= 3; 4 y <= 7; -4 x - 3 y = 3
+  infeasible 0 | variables x y z u; minimize -3/4 x + 3/2 y + 3/2 z + 3 u; -2/3 x + 3/2 y - 2/7 z - 5/4 u <= -1/2; 7/6 x + 8/3 y + 1/7 z - 4/7 u = 1/3; 2/3 x + 1 y + 4/5 z + 9/4 u <= 7/5; -4/3 x + 5/4 y - 7 z + 1 u = -2/3; 7/2 y + 9 z + 3/2 u = 8/3; -3/2 z + 4 u <= -2/7; -4/3 x + 3 y - 4/7 z - 5/2 u <= -1; 1 x >= 0; 1 x <= 1; 1 y >= 0; 1 y <= 3; 1 z >= 0; 1 z <= 3; 1 u >= 0; 1 u <= 1
+  optimal 0 | variables x; minimize 3 x; 6 x >= 0; 3 x >= 0; -6 x <= 0; 6 x >= 0; -8 x <= 0
+  unbounded 0 | variables x; maximize 8 x
+  optimal -39 | variables x y z u; minimize -2 x - 8 y + 4 z - 1 u; 1 x >= 0; 1 x <= 1; 1 y >= 0; 1 y <= 4; 1 z >= 0; 1 z <= 2; 1 u >= 0; 1 u <= 5
+  infeasible 0 | variables x; maximize -1/3 x; 4/3 x <= 4; -2 x = -2; 1/6 x = 7/4; 2/3 x >= 2/3; 7/6 x = 1/3
+  unbounded 0 | variables x y z u; maximize 2 x + 4 y + 7 z - 1 u; -9 x + 6 y - 1 z + 7 u = -8; 3 x - 3 y - 6 z + 2 u = 7; -18 x + 12 y - 2 z + 14 u = -16
+  infeasible 0 | variables x y; minimize -4/7 x - 2/7 y; -9/5 x - 1 y >= -9/4; 1 x + 1 y = -1; 1 x >= 0; 1 x <= 4; 1 y >= 0; 1 y <= 2
+  unbounded 0 | variables x y z u; maximize 7 y - 6 z - 3 u; 7 x + 4 y - 3 z + 2 u <= -5
+  optimal 0 | variables x y z u; -7/5 x - 6/5 y - 6/5 z + 2 u >= 0; 3/2 x - 9/7 y + 1 z + 3/5 u >= 0; -4/5 x + 1 y - 3/5 z - 8/5 u <= 0
+  infeasible 0 | variables x y; maximize -9 x - 9 y; -4 x + 6 y = 5; 6 x + 6 y <= -7; 6 x - 7 y <= 8; 1 x - 7 y >= 0; 7 x + 1 y <= 3; 1 x >= 0; 1 x <= 2; 1 y >= 0; 1 y <= 4
+  infeasible 0 | variables x; maximize 3/5 x; 1/6 x <= 3/5; -1/3 x = 2; -1 x = 3/2; 3 x <= 0; -2 x >= -3/5; -5/6 x = -8/3; 1/2 x = -5/7; -4 x >= -6/5
+  unbounded 0 | variables x y; maximize 1/2 x + 3 y; -5/2 x <= -7/5; -5/7 x + 4 y = -1/2
+  infeasible 0 | variables x y; minimize -6/5 x - 5 y; 5/2 x + 2/7 y >= 4/5; -1 x + 4/5 y >= -2/5; 2/7 x + 4 y <= -5/2; -7/3 x + 7/6 y <= 1; 1/6 x - 1/2 y >= -9/5; 1 x >= 0; 1 x <= 4; 1 y >= 0; 1 y <= 2
+  optimal 59337/1960 | variables x y; minimize -1/5 x + 3 y; 9/7 x + 4/7 y >= 1/2; -2/3 x + 2/5 y = 3/4; -7 x + 7/2 y <= 4/7
+  optimal 0 | variables x y z; -3/4 x + 4 y - 1/5 z <= 2; -2/3 x - 2/3 z = -1/2; -2/3 x + 4 y - 6/7 z = 5/7
+  optimal 0 | variables x; 2 x <= 0; 6 x <= 0; 4 x <= 0; 1 x >= 0; 1 x <= 1
+  infeasible 0 | variables x; minimize -9 x; 6 x <= 2; 9 x = -2; 6 x = -7; 9 x <= 7; -3 x <= 4; -5 x <= 4
+  optimal 12433/14416 | variables x y z; minimize -7/4 x - 3/2 y + 4 z; 1 x + 1/7 y - 5/3 z >= -1/2; -3 x + 7/5 y + 9/2 z >= -5; 4 x + 3 y - 8 z <= -7/4; 1/4 x - 2 y - 1/7 z >= -6; -9 x - 9/7 y - 8/3 z <= -2/3
+  infeasible 0 | variables x y; 2 x + 1 y <= 1; 1 x - 2 y <= 0; 2 x <= -1; 1 x - 2 y >= -1; -2 x <= 1; 1 x + 2 y <= 0; 1 x - 1 y <= 0; 1 x >= 0; 1 x <= 3; 1 y >= 0; 1 y <= 3
+  optimal 0 | variables x; 0 x <= 1
+  unbounded 0 | variables x y z; maximize 6 x + 3 y + 8 z; 6 x + 1 y - 9 z = -2; 12 x + 2 y - 18 z = -4
+  optimal 0 | variables x y z u; -1 y - 2 z + 1 u <= 0; 1 x >= 0; 1 x <= 5; 1 y >= 0; 1 y <= 4; 1 z >= 0; 1 z <= 1; 1 u >= 0; 1 u <= 1
+  optimal 0 | variables x y z u; minimize -7 x - 1 y + 6 z + 5 u; 3 x + 5 y + 7 z - 3 u >= 0; 4 x + 2 y - 3 z + 7 u >= 0; 4 x + 8 y - 9 u <= 0; 9 x - 3 y + 7 z + 8 u = 0; -9 x - 3 y + 7 z - 1 u >= 0; 3 x - 2 y + 3 z + 5 u = 0
+  infeasible 0 | variables x; maximize 3 x; -2 x = 2; 3 x <= -6; -6 x = -6; 2 x <= 9; 0 x >= -6; 9 x <= 6; -7 x <= -4
+  optimal 0 | variables x; 1 x >= 0; 1 x <= 2
+  unbounded 0 | variables x; minimize 1/2 x
+  unbounded 0 | variables x y z; maximize 1 x - 4/3 y + 1/2 z
+  infeasible 0 | variables x y; minimize -4/3 x + 7/5 y; -4/3 x + 1 y = 3/7; 1/3 x - 6/5 y <= -1/2; -1/2 x - 3 y = 9/4; 2/5 x - 8/5 y = 7/5; 1 x >= 0; 1 x <= 4; 1 y >= 0; 1 y <= 1
+  optimal 4 | variables x y; maximize -2 x; -1 x - 1 y <= 2; 2 x + 2 y <= -1; -1 x <= 2; -1 x + 1 y >= -2
+  optimal 0 | variables x; maximize 0 x
+  infeasible 0 | variables x y z; maximize 6 x + 4 y - 2 z; 2 y + 1 z = 0; -7 x - 1 y - 5 z <= -9; -1 x + 2 y + 7 z >= 8; -2 x + 4 y + 14 z >= 16; 1 x >= 0; 1 x <= 2; 1 y >= 0; 1 y <= 5; 1 z >= 0; 1 z <= 1
+  infeasible 0 | variables x y; maximize -1 x - 1 y; 1 x - 1 y = -2; -1 y >= 2; -2 x - 2 y = 1; 1 x - 1 y = -1; 1 x <= 0; -1 x - 2 y <= 2
+  infeasible 0 | variables x y; maximize -2 x + 1 y; 2 x + 2 y <= -1; 2 x + 1 y >= -1; -2 x = -1; -1 x - 2 y >= 0; 1 x + 2 y >= 1
+  infeasible 0 | variables x; maximize -5 x; 4 x <= 5; -9 x <= 2; 9 x <= -9; 6 x <= 6; 7 x >= 6; 4 x >= -6; -9 x <= -8; 1 x >= 0; 1 x <= 3
+  unbounded 0 | variables x y z; minimize -2 x - 1 z; 1 y + 1 z <= 1; -1 z >= 2
+  unbounded 0 | variables x y z u; maximize 2 x - 1 y + 2 z - 2 u; 1 x - 1 y + 2 z - 1 u <= 2; 1 y + 1 z + 1 u <= -2; -2 x - 2 y + 1 z + 1 u <= -2; 2 x - 2 y + 4 z - 2 u <= 4
+  optimal 0 | variables x y; 2 x - 3 y <= 0; 4 x - 3 y = 0; 1/5 x + 1/2 y <= 0; 1 x >= 0; 1 x <= 5; 1 y >= 0; 1 y <= 5
+  optimal -9/2 | variables x y z; maximize -2 x + 2 y + 1 z; 2 x + 2 y - 2 z >= -2; -2 x - 1 y - 2 z = -2; 2 y = -2; -1 x + 2 z = -1
+  unbounded 0 | variables x y z u; minimize 9/2 x - 1/2 y + 1 z - 5 u; -7/2 x - 7/2 y - 2/5 z + 5/3 u >= -4/7; 2/5 x - 1 y - 7/4 z - 4/3 u <= 5/3; -5/2 x + 2/7 y + 3/4 z + 2 u <= 0; -3/2 x - 1/5 y + 9/5 z - 1 u <= 0; -7/5 x - 1 y + 9 z - 1 u = -7/4
+  infeasible 0 | variables x y; maximize -3/7 x + 7 y; -3 x + 1/2 y <= 1/7; 1/2 x + 3/4 y >= 3/4; 8/7 x - 3/2 y >= -7/4; 1/7 x + 8/7 y <= 6; 3/2 x - 5/7 y <= -2/5; -5/4 x + 6/7 y <= 1/2; -1/3 x = 8/7; 1 x >= 0; 1 x <= 2; 1 y >= 0; 1 y <= 4
+  unbounded 0 | variables x y z u; maximize -4 x - 1 y - 4 z - 9 u; 1 x - 6 y - 6 z + 4 u >= 9; -3 x - 4 y - 3 u <= 3; -1 x - 7 y - 2 z - 2 u >= -3; -4 x - 8 y + 8 z <= 0; -2 x - 14 y - 4 z - 4 u >= -6
+  unbounded 0 | variables x y z; minimize 2 x + 2 z; 1 x - 1 y - 1 z = 2; 1 x - 2 y >= 1
+  infeasible 0 | variables x y z; minimize 2 y - 2 z; 2 y + 1 z = 1; -1 x - 2 z <= 1; 0 x <= -1; 1 x - 1 y + 2 z <= -1; 1 x <= -1; 1 x >= 0; 1 x <= 4; 1 y >= 0; 1 y <= 3; 1 z >= 0; 1 z <= 1
+  unbounded 0 | variables x y z u; minimize -8/7 x - 5/4 y - 4 z - 1/3 u; 1 x + 1/5 y - 3 z - 9/5 u >= 0; -4 x - 8 y - 6/7 z + 2 u <= 0; 2/3 x + 5/7 y - 4/3 z + 2/3 u >= 0; -1/7 x - 7/2 y - 1 z - 1/6 u <= 0
+  optimal -5065/22638 | variables x y; maximize 5/6 x + 5/6 y; -4/5 x - 9/5 y >= 0; 7/5 x + 7 y <= -5/7; 5 x - 2/3 y <= -1
+  optimal -24/7 | variables x y z; maximize -4 x - 4 z; 2 x - 9 y + 6 z <= 3; 1 y + 7 z = 7; -2 x + 8 y + 7 z >= -4; -4 x + 16 y + 14 z >= -8; 1 x >= 0; 1 x <= 5; 1 y >= 0; 1 y <= 1; 1 z >= 0; 1 z <= 1
+  unbounded 0 | variables x y z; minimize 1 y + 1 z; 2 x - 2 y - 1 z <= 0; 2 x - 1 y + 2 z <= 2
+  infeasible 0 | variables x; minimize 0 x; 1 x <= 2; 2 x >= 0; -2 x >= 1
+  optimal 2/3 | variables x; maximize 1/6 x; 3/2 x >= 3/5; 1 x >= 0; 1 x <= 4
+  unbounded 0 | variables x; minimize -1 x
+  optimal 0 | variables x y z
+  optimal 10 | variables x y; maximize -5/7 x + 5/2 y; -5/7 x + 1 y >= -5/6; 1 x >= 0; 1 x <= 4; 1 y >= 0; 1 y <= 4
+  infeasible 0 | variables x; minimize 2 x; -1 x <= 2; 0 x <= 1; -2 x = -1; 0 x <= -1
+  optimal 0 | variables x
+  optimal 0 | variables x y z u; maximize 0 x; -1 y + 2 z + 2 u = 2; -2 x + 1 y - 1 z + 2 u <= 1; -1 y - 2 z - 1 u = -1; 1 x >= 0; 1 x <= 4; 1 y >= 0; 1 y <= 1; 1 z >= 0; 1 z <= 4; 1 u >= 0; 1 u <= 1
+  infeasible 0 | variables x; minimize -3 x; 1 x = 1; 7 x <= 6; 2 x = 2
+  unbounded 0 | variables x y; minimize 7/3 x + 1/2 y; -2/5 x + 2 y <= 2; -3/7 x + 3/2 y = 8; 7/6 x - 5/6 y <= 8
+  optimal 0 | variables x y z; 2 x - 1/7 y - 1/7 z <= 0; 1 x >= 0; 1 x <= 2; 1 y >= 0; 1 y <= 1; 1 z >= 0; 1 z <= 4
+  infeasible 0 | variables x; minimize 6 x; 0 x >= -3; 4 x <= 8; 4 x >= 8; 7 x <= -4
+  infeasible 0 | variables x y z; maximize -1 x + 1 y + 1 z; -1 x - 1 y <= -1; -2 z <= 0; -2 x - 1 z = 2; -1 y - 2 z <= 2; -1 y >= 1
+  optimal 0 | variables x y z; 2 y - 2 z = 0; 1 x + 2 z >= -2; 4 y - 4 z = 0; 1 x >= 0; 1 x <= 5; 1 y >= 0; 1 y <= 5; 1 z >= 0; 1 z <= 3
+  unbounded 0 | variables x y z; maximize -1 x - 2 y
+  unbounded 0 | variables x; minimize 1 x; 1 x <= 2
+  infeasible 0 | variables x y z; -1/4 x + 7/4 y + 3/2 z = -1; 2/5 y + 1 z <= 7/5; -5/6 x - 1 y + 2 z <= 1; 4/3 x - 3/2 y + 2 z <= 3/2; 3/5 x - 2/3 y + 1/5 z = -5/7; 8/7 x + 1/5 y + 1/5 z <= 1/2; 1 x >= 0; 1 x <= 4; 1 y >= 0; 1 y <= 2; 1 z >= 0; 1 z <= 4
+  unbounded 0 | variables x y z u; maximize 2 x - 2 y + 1 z + 2 u; -1 y - 1 z - 2 u >= 0; -2 x >= 0; -2 y - 2 z - 1 u >= 0; 1 y - 2 z - 1 u >= 0; 2 y - 1 z + 2 u = 0
+  unbounded 0 | variables x y z; minimize -1 x - 1 y + 2 z; 1 x - 1 z >= -1; 2 x - 2 z >= -2
+  infeasible 0 | variables x y z u; minimize 9 x + 7 y + 7 z - 9 u; -8 x + 6 y - 7 z - 7 u <= 9; 7 x + 8 y - 4 z - 5 u = -1; -7 y + 1 u >= 3; 4 x - 9 y - 1 z + 6 u = 6; -4 x - 3 y + 1 z - 1 u <= 7; 1 x >= 0; 1 x <= 5; 1 y >= 0; 1 y <= 3; 1 z >= 0; 1 z <= 4; 1 u >= 0; 1 u <= 4
+  infeasible 0 | variables x y; minimize -7 x + 2/7 y; 9/7 x + 1 y = -2/3; -8/3 x - 4/5 y >= -6/7; -6/7 x + 9/7 y >= 7/4; 6 x + 3/2 y = 1/7; 6/5 x + 1 y >= 0; -5 x - 8/3 y = -3/2
+  infeasible 0 | variables x y; minimize 1/5 x - 1 y; -3 x <= 9; -3 x + 1/5 y <= 9/7; 3 x - 1 y <= -7/3; -2 x + 8/5 y <= -2; -7 x - 9/7 y <= -2; -1/2 x + 1 y = 1/4; -1/4 x + 1/5 y <= 1/5
+  infeasible 0 | variables x y; minimize -1 x; -1 x <= -2; 2 y = -2; 1 x - 2 y <= -1; 1 x >= 0; 1 x <= 4; 1 y >= 0; 1 y <= 2
+  infeasible 0 | variables x y; 1 x + 1 y <= -2; -1 x >= -2; -1 x <= 2; 2 x + 2 y >= 0; -1 x <= 1; 2 x - 1 y >= -1; -2 x - 1 y <= -1; -2 x <= 2
+  optimal 0 | variables x; minimize 1 x; 8 x >= 0; -8 x <= 0; -3 x <= 0; -4 x >= 0; 0 x <= 0; -9 x = 0
+  optimal 5 | variables x y; minimize 8 x + 2 y; 5 x - 9 y <= -5; -8 x - 3 y <= -6; -7 x - 4 y <= 3; 1 x >= 0; 1 x <= 1; 1 y >= 0; 1 y <= 1
+  infeasible 0 | variables x; 7 x = 8; 4 x >= 0; -3 x <= -1; -4 x <= -3; -2 x = -4; 5 x <= -2; -8 x <= 9
+  unbounded 0 | variables x y z; maximize 4 x - 1 y - 9 z
+  optimal -1/2 | variables x y; minimize -1/4 x + 5/3 y; 3/4 x + 4/5 y >= -2; -9/5 x - 3/2 y <= -5/2; 3/2 x + 8/5 y >= -4; 1 x >= 0; 1 x <= 2; 1 y >= 0; 1 y <= 5
+  unbounded 0 | variables x y z; minimize -8 x + 2 y + 2 z; 1 x + 9 y + 9 z >= -9; 8 x + 8 y - 5 z <= 5; -8 x - 5 y >= -3; -4 x - 7 y - 3 z <= 4; 4 x + 1 y + 1 z >= -1; -8 x - 7 y - 2 z <= -6
+  infeasible 0 | variables x y z; maximize 2 x + 2 y; 2 x - 2 z >= -1; -2 x - 2 y + 1 z >= 2; -1 x - 2 y = 0
+  optimal 0 | variables x y z u; -7 x - 5 y - 8 z - 8 u <= 0; 1 x + 7 y + 3 z - 3 u >= 0; 1 x >= 0; 1 x <= 4; 1 y >= 0; 1 y <= 3; 1 z >= 0; 1 z <= 3; 1 u >= 0; 1 u <= 3
+  optimal -5/8 | variables x; minimize -5 x; 8 x <= 1; -9 x <= 1; 2 x >= -1
+  infeasible 0 | variables x y; minimize 2 x - 2 y; -1 x <= 2; 2 x - 1 y <= -2; 1 x - 1 y <= 0; -2 x + 1 y <= 0; -1 x - 2 y = -1; -2 x - 1 y <= 1; -2 x <= 4
+  optimal 58/3 | variables x y; maximize 6 x + 4 y; -2 x + 6 y <= -4; 1 x >= 0; 1 x <= 3; 1 y >= 0; 1 y <= 1
+  infeasible 0 | variables x; maximize 5 x; -5 x = 3; 7 x <= 4; -1 x <= 9; -2 x <= -9; 5 x <= 5; -5 x <= 6
+  unbounded 0 | variables x y z u; maximize 1/7 x + 7/6 y - 7/6 z + 2/5 u; 1 x + 2/7 y + 4/5 z - 3 u = -1/5; -5/7 x + 9/4 y - 9/2 z + 3/2 u <= -2/7
+  infeasible 0 | variables x y; maximize -9/7 x - 1 y; 5 x + 3/2 y <= 7/3; -4 x + 1/3 y <= 5/6; 3 x + 2/5 y <= -1; 1 x >= 0; 1 x <= 1; 1 y >= 0; 1 y <= 3
+  unbounded 0 | variables x y; minimize -5/3 x + 4/7 y; -1/2 x - 6 y >= 0; -3/4 x - 9/2 y <= 0; -3/2 x - 9 y <= 0
+  infeasible 0 | variables x y z; minimize 5 x - 4 y + 2 z; -1 x + 6 y - 6 z = 5; -9 x + 5 y + 6 z <= -3; 4 x + 4 y + 2 z <= -8; 1 x - 2 y - 2 z = 1
+  optimal 2 | variables x; maximize 2 x; -2 x >= -2; 2 x = 2; -2 x <= 0; -1 x >= -2; 1 x >= 0; 1 x <= 5
+  unbounded 0 | variables x y z u; minimize 7 x - 9/7 y + 1 z + 3/2 u; 1/2 x + 7/2 y - 4 z + 7/4 u = 4/3; 6/7 x - 9/4 y + 1/3 z + 5/2 u >= 1/2; 7/6 x + 9 y - 3 z - 1/2 u >= 2/7; 1 x - 3/4 y + 3 z - 7/6 u = -8/3; 2/3 x + 7 y - 5 z + 1/7 u <= 8/5
+  infeasible 0 | variables x; maximize 2 x; -1 x <= -2; 1 x >= -1; -1 x = -2; 1 x >= 1; -1 x = 1
+  infeasible 0 | variables x y; minimize 3 x - 5 y; -3 x - 4 y >= -8; -2 x - 1 y <= 1; -8 x - 6 y = 9; -9 x + 4 y <= 8; 1 x + 1 y >= 5; 5 x + 6 y >= 1; -18 x + 8 y <= 16; 1 x >= 0; 1 x <= 4; 1 y >= 0; 1 y <= 4
+  infeasible 0 | variables x; maximize 1 x; 2 x = 1; 0 x >= -2; -1 x <= 1; 0 x <= 0; -1 x >= 1; -1 x >= 1; -2 x <= -1
+  unbounded 0 | variables x y z; maximize -9/7 x + 1 y + 2 z; -7/2 x - 4/7 y - 9/2 z <= 0; 3/7 x - 1/6 y - 7/4 z <= 0; -4/7 x + 3 y + 4/3 z <= 0
+  optimal 59/4 | variables x y z u; maximize 9 x - 9 y + 4 z - 2 u; -6 x - 9 y - 5 z + 5 u <= -6; 8 x - 9 y + 1 z - 8 u <= -8; 9 x - 4 y + 4 z - 5 u >= 2; 5 x - 5 y + 2 z - 9 u <= -3; 1 x >= 0; 1 x <= 3; 1 y >= 0; 1 y <= 1; 1 z >= 0; 1 z <= 3; 1 u >= 0; 1 u <= 2
+  unbounded 0 | variables x; maximize 6 x
+  optimal 0 | variables x y z
+  infeasible 0 | variables x y z u; minimize -3 x - 9/2 y + 7/3 z + 5/2 u; 1/2 x - 7/2 y + 4/5 z - 4/5 u <= 8/7; -2 x - 6 y + 7/5 u >= 7; 7 x + 5 y - 5/3 z <= 7/6; 1 x >= 0; 1 x <= 4; 1 y >= 0; 1 y <= 1; 1 z >= 0; 1 z <= 1; 1 u >= 0; 1 u <= 1
+  unbounded 0 | variables x y z u; minimize -4 x + 1 y + 5 z - 7 u
+  infeasible 0 | variables x; minimize 1 x; -1 x = -1; 1 x = 1; 1 x >= -1; -2 x >= 1; 2 x >= 0; -1 x <= 1
+  optimal 0 | variables x y z; minimize 6 x - 9 y - 5 z; 1 x - 4 z = 0; -2 x - 2 y - 4 z >= 0; 6 x - 2 y + 7 z >= 0; -5 x + 6 y + 4 z = 0; 8 x + 9 z = 0; -9 x + 9 y + 9 z <= 0; 1 x >= 0; 1 x <= 3; 1 y >= 0; 1 y <= 1; 1 z >= 0; 1 z <= 2
+  infeasible 0 | variables x y; maximize -1 x + 2 y; -2 y <= -1; 2 x <= -2; -2 x = 1; -4 x = 2
+  unbounded 0 | variables x y z u; maximize -8 x - 3 y - 5 z - 1 u; 4 x - 9 y - 8 z - 2 u = -3; 8 x - 9 y + 6 z - 2 u <= -1; -9 x + 6 y + 7 z + 7 u >= 5; 1 x - 3 y - 7 z - 6 u = -8; -9 x - 2 y - 2 z - 9 u >= -1
+  infeasible 0 | variables x y; maximize 1 x + 8 y; 1 x - 3 y <= -2; 9/7 x + 9 y <= -4; 7/4 x - 1 y <= 8; 9/7 x - 1/6 y >= 3; -1 x + 8 y = -1/3; 1 x >= 0; 1 x <= 5; 1 y >= 0; 1 y <= 1
+  optimal -22/3 | variables x y z u; maximize 2 y + 2 z + 2 u; 1 y + 2 z - 2 u = -2; 1 x - 1 y >= -1; 1 x + 1 y + 1 z <= 0; 2 x - 1 y - 1 z - 1 u = 1; -2 x + 2 z >= 1; -1 x - 1 y + 2 z + 2 u = 0
+  unbounded 0 | variables x y z; maximize 1 x - 2 y - 1 z; -2 x + 2 z <= -2; 2 x = -2
+  optimal -161/5 | variables x y z u; minimize -3 y - 7 z; -3 x - 6 y - 5 z + 5 u = -3; -6 x - 12 y - 10 z + 10 u = -6; 1 x >= 0; 1 x <= 1; 1 y >= 0; 1 y <= 5; 1 z >= 0; 1 z <= 5; 1 u >= 0; 1 u <= 4
+  unbounded 0 | variables x y z u; maximize -5/4 x + 2/3 y + 7/5 z; -3/2 x + 3/7 y - 5/7 z - 8 u <= 0
+  infeasible 0 | variables x; maximize 3/2 x; -5/6 x <= -9/7; 0 x >= 5/4; 1/4 x >= -4/5
+  optimal 0 | variables x; maximize -8 x; -5 x >= -8; -6 x <= 1; -5 x <= 0; 1 x >= 0; 1 x <= 2
+  unbounded 0 | variables x y z u; maximize -2 x + 2 y - 2 z
+  optimal 0 | variables x; maximize 0 x
+  optimal -22/15 | variables x y z; maximize -4 x + 7 y + 1 z; 6 x + 3 y + 4 z <= 4; -7 x + 9 y + 8 z <= -3; 1 x >= 0; 1 x <= 1; 1 y >= 0; 1 y <= 5; 1 z >= 0; 1 z <= 1
+  infeasible 0 | variables x; 9 x <= -5; 2 x = 3; 9 x >= 7; -1 x >= -9; -5 x <= 3; 7 x = 6; 5 x = 9
+  unbounded 0 | variables x y z u; minimize -2 x - 6/7 y + 1 z + 3/4 u; 4/3 x - 5/2 y + 4/5 z - 5/6 u <= 0; -3/2 x + 4/3 y - 1 z + 2/7 u >= 0; -1/4 x - 5/6 y - 2 z - 2/7 u = 0; -1/2 x + 7/6 y - 1 z - 9/2 u = 0
+  optimal 0 | variables x; maximize -4/5 x; -7/3 x <= 4/7; 3 x <= 2; 2/3 x >= -1/3; 1 x >= 0; 1 x <= 1
+  unbounded 0 | variables x y z u; maximize -9/4 x - 2 y + 6 z + 2 u; 5/6 x - 7/4 y - 1 z + 1/7 u <= 8/5; 9/2 x - 6 y - 9/2 z - 1/2 u <= 0; 1 y + 1 z - 1/3 u <= -5/7; 2 y + 2 z - 2/3 u <= -10/7
+  infeasible 0 | variables x; maximize 2 x; 0 x >= 1; 2 x <= 0; -1 x <= -2; 1 x >= -1; -2 x >= 1; -1 x <= -1; 0 x = -2
+  optimal -13/6 | variables x y; maximize 2 x - 3 y; 2 x - 5 y = -5; -4 x - 2 y = -7; -4 x - 9 y <= 0; 1 x >= 0; 1 x <= 4; 1 y >= 0; 1 y <= 3
+  infeasible 0 | variables x y; minimize 1 x + 8/5 y; -1 x + 5/6 y = -8/7; -7 x + 7/2 y <= -1; -1/5 x + 3 y <= 2/5; -7/4 x + 7/4 y >= -5/6
+  infeasible 0 | variables x y; minimize -2 x - 2 y; 2 x + 2 y = -1; 1 x + 1 y <= 0; 1 x = 1; -1 x + 1 y = -2; 2 x - 1 y >= 2
+  optimal 0 | variables x y z u; 2 z + 1 u <= 0; 1 x - 1 y - 1 z + 1 u >= 0; -2 x - 2 y - 1 z + 1 u <= 0; -4 x - 4 y - 2 z + 2 u <= 0; 1 x >= 0; 1 x <= 1; 1 y >= 0; 1 y <= 4; 1 z >= 0; 1 z <= 2; 1 u >= 0; 1 u <= 1
+  infeasible 0 | variables x y; minimize -1 x - 7 y; -5 x - 1 y = 4; 6 x - 1 y <= 1; -4 x - 3 y <= -8; -4 x + 7 y <= 0; 6 x + 8 y <= 6; -1 x - 8 y <= 2; 4 x - 5 y = 5
+  unbounded 0 | variables x y z u; maximize 2/7 x + 5 y + 3/4 z - 1/3 u; 3 x - 7 y - 1/3 z + 9/5 u >= -4; 6/7 x + 5/6 y + 5/2 z - 6/5 u <= -3; -2/5 x + 7/2 y + 4/7 z + 3/2 u >= -9; 3/5 x - 2 y - 9/7 z - 4 u <= -1/2; 9/7 x + 3/4 y - 3/5 z - 9/7 u >= 3/7; 6 x - 7/4 y + 9/5 z - 5/6 u >= -5/6
+  infeasible 0 | variables x y z u; maximize -4/5 x + 2/3 y - 3/4 z + 3/4 u; -1/3 x + 1/6 y + 3 z + 3 u <= -2; 1 x >= 0; 1 x <= 5; 1 y >= 0; 1 y <= 3; 1 z >= 0; 1 z <= 4; 1 u >= 0; 1 u <= 1
+  unbounded 0 | variables x y z u; minimize -2 x + 2 y - 2 z - 1 u; -1 y - 1 u <= 0; -1 x + 2 y - 1 z - 2 u <= 0; -2 x + 1 y - 1 z + 2 u <= 0; -2 x - 1 y - 1 z - 2 u <= -2
+  optimal 2 | variables x y z u; minimize 2 x + 2 y - 2 z + 2 u; 2 x - 1 y + 2 z - 1 u = 0; -1 y + 1 z - 1 u <= 0; 2 x - 1 y + 1 z + 1 u = 0; 1 y + 1 z - 1 u <= -2; 4 x - 2 y + 2 z + 2 u = 0
+  optimal -2 | variables x; minimize -2 x; 2 x >= 2; -2 x <= 1; -2 x <= -2; -2 x = -2; 2 x >= 0; -2 x <= -2; -1 x <= 1; 1 x >= 0; 1 x <= 3
+  unbounded 0 | variables x y z u; minimize -1 x - 1 y - 1 z; 2 x + 2 z <= 0; -1 x + 1 y - 1 z + 1 u <= 0; 2 x - 2 y + 1 u <= 0; 1 x + 2 y - 1 z - 1 u >= 0; 1 x - 1 y - 2 z <= 0
+  infeasible 0 | variables x y z; minimize 5/3 x + 3/4 y + 2 z; 8 x - 1/2 y - 6/5 z <= -1; -1 x - 7/2 y + 5/7 z >= -9/2; 7/5 x - 2/3 y - 8/3 z >= -9/2; -2/7 x - 4/3 y - 5/7 z = 0; -7/4 x - 4 y + 3/5 z = 5/6; 2/3 x + 3/2 y + 3/2 z <= -9
+  infeasible 0 | variables x y z; maximize -1 x + 1 y - 2 z; 1 x + 2 z = 2; 1 y - 1 z <= 0; 1 x + 1 y + 1 z <= -2; -2 x - 2 z = 1; -1 x - 1 y - 2 z <= -2; 1 x >= 0; 1 x <= 3; 1 y >= 0; 1 y <= 5; 1 z >= 0; 1 z <= 5
+  infeasible 0 | variables x y; minimize 5 x - 9 y; 4 x + 6 y = -8; 7 x - 2 y = 8; -1 x + 8 y <= 9; 8 x + 4 y >= 0; -4 x - 3 y <= 0; 14 x - 4 y = 16
+  infeasible 0 | variables x y z; 1 x - 2 y <= 0; 1 y <= -2; -1 x - 2 z <= -2; 2 x + 2 y = 0; 1 x + 1 y <= -1; -2 z = -2
+  optimal 0 | variables x y z u; minimize 1/2 y - 1/6 z + 2/3 u; 1/2 x + 1 y + 6/5 z + 4/7 u = 0; 1 x >= 0; 1 x <= 3; 1 y >= 0; 1 y <= 4; 1 z >= 0; 1 z <= 5; 1 u >= 0; 1 u <= 5
+  infeasible 0 | variables x y z u; minimize 2 x + 4/5 y - 1/3 z - 2/3 u; -5/6 x + 7/2 y + 9/2 z - 1/4 u >= 3/2; 1 y + 2/3 z + 3 u <= -7/5; 5/7 z + 8/3 u <= -3; -9/7 x - 3/2 y + 2/3 z + 4 u >= 9/2; 9/7 x - 2/3 y - 1/2 z + 4/7 u >= 2; 2 x - 7/6 y + 8/7 z + 3 u <= 3/4
+  optimal 0 | variables x; minimize -8/3 x; -7 x >= 0; -3 x >= 0; -1/5 x = 0; 1 x >= 0; 3/2 x <= 0; 1/3 x <= 0; -1 x = 0
+  infeasible 0 | variables x y; maximize -1 x - 8 y; -2 x + 1 y = -6; 8 x + 9 y = -4; -6 x - 8 y = -9; -8 x + 8 y <= 4; -7 x - 8 y = 4; -3 x - 6 y >= 1; 16 x + 18 y = -8; 1 x >= 0; 1 x <= 2; 1 y >= 0; 1 y <= 3
+  unbounded 0 | variables x y; maximize 1 x - 1/2 y; 7/3 x + 3/7 y = 7/4
+  optimal 0 | variables x y z
+  infeasible 0 | variables x y z u; maximize -9/7 x - 8/7 y - 3/2 z - 3/2 u; -4/3 x + 1/5 y + 7/2 z - 1 u >= -5/6; -1/6 x + 2/7 y - 1/2 z - 6 u >= -9/2; 1 x + 7/4 z - 2/7 u <= 1/2; -3/7 x - 2/3 y - 1 z + 2/3 u <= -4; 1 x >= 0; 1 x <= 3; 1 y >= 0; 1 y <= 2; 1 z >= 0; 1 z <= 4; 1 u >= 0; 1 u <= 2
+  unbounded 0 | variables x y; maximize 6/7 x - 3/2 y; -5/3 x + 7/5 y = 1
+  unbounded 0 | variables x y z; minimize -1 x - 1 y + 1 z
+  optimal 0 | variables x; minimize 0 x; 1 x >= 0; 1 x >= 0; 1 x <= 3
+  infeasible 0 | variables x y; -2 x - 9 y <= 9; -4 x - 8 y = 0; -6 x - 6 y >= -2; 9 x - 7 y <= 4; -7 x = 7; 6 x + 6 y <= -1; -8 x + 8 y <= 8
+  optimal 34/9 | variables x y z u; minimize 1 x + 2 y + 2 z - 2 u; -1 x - 2 y - 1 z = -2; -2 x + 1 y + 2 z + 2 u <= 2; 1 x + 2 y - 1 z - 2 u >= 0; 1 x + 2 y + 2 z + 2 u >= 2; -1 y - 1 z + 1 u <= -2
+  optimal 365/6 | variables x y z u; maximize 9 x + 5/2 y + 8/3 z - 9/7 u; -9/2 x + 8/5 y + 5/7 u <= 9; 3/2 x - 2 y + 6/5 z - 3/7 u >= 5; 1 x >= 0; 1 x <= 5; 1 y >= 0; 1 y <= 1; 1 z >= 0; 1 z <= 5; 1 u >= 0; 1 u <= 5
+  optimal 0 | variables x y z u; 1 x - 1 z + 2 u = 2; 2 x + 1 y - 1 z + 1 u <= -2; -2 x - 1 y + 1 z <= 2; -2 x - 1 y = -2; 2 z + 2 u <= -2; -4 x - 2 y = -4
+  unbounded 0 | variables x y z u; minimize -3 x + 5 y + 5 z - 2 u; -8 x - 9 y - 4 z - 9 u <= -9; 8 x + 2 y + 8 z - 3 u <= -4; -2 x - 7 y - 7 u <= -8
+  infeasible 0 | variables x y; minimize -5 y; -8 x + 1 y <= -6; 1 x - 2 y <= 3; -1 x - 2 y <= -2; -5 x - 4 y = 1; -5 x + 9 y = 2; 1 x >= 0; 1 x <= 2; 1 y >= 0; 1 y <= 5
+  optimal 0 | variables x y; minimize -1 x - 1 y; 1 x <= 0; 1 x + 1 y = 0; 2 x - 1 y >= 0; 2 y <= 0
+  optimal -1231/4150 | variables x y; maximize -2/5 x + 1/2 y; 4/3 x + 7/4 y <= 2; -3/4 x - 2/5 y <= -1/4; -1 x + 5 y <= -8/5; 2/3 x + 5/6 y >= -8; -2/3 x + 1 y >= -3/5
+  infeasible 0 | variables x; minimize -7 x; 1/2 x <= -2/7; 1/2 x <= 5/6; -9/7 x = 1/3; -7/5 x <= -7/3; 2 x >= -5/2; 1 x <= 5/3; 1 x >= 0; 1 x <= 5
+  optimal 12 | variables x; minimize -4 x; 1 x <= 2; 3 x = -9; -8 x >= 9
+  unbounded 0 | variables x y; minimize 7 x; -6 x + 1 y >= 5; -9 x + 4 y >= 0; -7 x + 5 y >= 2
+  optimal 0 | variables x; maximize -2 x; 1 x >= 0; 1 x <= 1
+  unbounded 0 | variables x y z u; minimize 4 x - 1 y - 8 z; -1 x + 6 y - 9 z + 2 u >= 5; -1 x - 4 y + 6 z - 5 u >= 4; -5 x + 4 y + 5 z + 5 u <= -8
+  unbounded 0 | variables x y z u; minimize 3 x + 6 y + 5 z + 9 u; -4 y - 9 z + 1 u <= 0; 6 x - 5 y - 3 z + 8 u = 0; -2 x + 9 y - 4 z + 2 u <= 0; 1 x + 8 y + 5 z <= 0; -9 x - 5 y + 8 z + 9 u = 0; 2 x + 16 y + 10 z <= 0
+  optimal -12 | variables x y; minimize 9 x - 6 y; 1 x >= 0; 1 x <= 1; 1 y >= 0; 1 y <= 2
+  infeasible 0 | variables x y; maximize -7 x - 8 y; 8 x + 3 y <= -7; 4 x - 8 y >= 0; -9 x - 9 y <= -2; -5 x + 7 y >= -7; 9 x - 3 y = 2; 5 x - 8 y <= -8
+  infeasible 0 | variables x; maximize 1 x; 0 x <= 0; 0 x = -1
+  optimal -52 | variables x y z u; minimize -7 x - 4 y + 3 z - 6 u; 1 x >= 0; 1 x <= 4; 1 y >= 0; 1 y <= 3; 1 z >= 0; 1 z <= 1; 1 u >= 0; 1 u <= 2
+  unbounded 0 | variables x y z u; minimize 4 x - 3 y + 4 u; -6 x - 2 y + 1 z - 1 u = 1; 7 x - 4 y + 5 z + 4 u <= -8; -12 x - 4 y + 2 z - 2 u = 2
+  optimal -157/210 | variables x y; minimize 1/2 x + 1 y; -7/5 x - 3/4 y = 1; -6/5 x - 2/7 y >= 2/3
+  optimal 0 | variables x y z; minimize 7 x + 2 y - 7/2 z; -1 x - 3 y - 1 z = 0; 3 x + 3/5 y + 3 z <= 0; -4/7 x - 8/7 y - 1 z = 0; -3/2 x + 1/2 y + 1/3 z >= 0; 4/7 x + 9/4 y + 1/3 z <= 0; -8 x - 7 y + 7 z = 0; 1 x >= 0; 1 x <= 2; 1 y >= 0; 1 y <= 4; 1 z >= 0; 1 z <= 2
+  optimal 0 | variables x y z; 8/3 x - 2 y + 3/5 z <= 8; 6/7 x - 4/3 y - 3 z <= -1/3; 7/3 x + 2/3 y + 2 z = -5
+  unbounded 0 | variables x y z; maximize 2/3 x + 3/2 y - 4/3 z; -1/5 x + 5/4 y + 5/3 z >= -2; 2/5 x - 1/4 y - 2/5 z = 1/2; -5/4 x - 5/4 y - 2/7 z <= 5/3; -6/5 x - 1 y - 2 z <= 7/3
+  infeasible 0 | variables x; -1 x = 9; -9 x <= -7; 8 x <= 3; 2 x <= -3; 7 x <= 7; 0 x >= -9; -2 x >= -3; -18 x <= -14; 1 x >= 0; 1 x <= 2
+  unbounded 0 | variables x y z u; maximize -5 x + 8 y + 7 z + 1 u; -1 x - 5 y + 8 z - 8 u <= -7
+  infeasible 0 | variables x; 2 x >= 2; -2 x <= 1; 0 x >= 0; -2 x <= -2; 2 x >= 0; -2 x = 0; 2 x = 1
+  infeasible 0 | variables x; maximize 1 x; 1 x <= -2; 1 x = -2; -1 x <= -1; 0 x <= 2; 0 x <= 2; -1 x >= 1; 0 x = 0; 1 x >= 0; 1 x <= 1
+  unbounded 0 | variables x y z u; maximize 5/2 x - 3 y + 4/7 z - 2 u; 4/5 x + 1 y - 1/3 z + 9/4 u = 0
+  unbounded 0 | variables x y z u; maximize -6 x - 2 y + 1/2 z - 5/6 u; -1/2 x + 3 y - 8/5 z + 9/2 u >= -7; -9/4 x + 1/7 y + 5/6 z - 1/3 u = 6; -1 x + 6 y - 16/5 z + 9 u >= -14
+  optimal -3 | variables x y; minimize 2 x - 1 y; 1 x >= 0; 1 x <= 5; 1 y >= 0; 1 y <= 3
+  unbounded 0 | variables x y; maximize -1 x - 4 y; -8 x + 7 y <= -8
+  unbounded 0 | variables x y z u; minimize -2 x - 1 y - 2 z + 1 u; 1 x - 1 y - 1 z + 2 u <= -2; 2 x + 2 z - 2 u = 1; 2 x - 2 u >= -1
+  infeasible 0 | variables x y; maximize 9 x - 2 y; -1 x + 9 y = 7; 5 x - 1 y <= 2; 1 x <= -6; -8 x - 2 y <= 3; 4 x - 7 y >= 3; 1 x >= 0; 1 x <= 1; 1 y >= 0; 1 y <= 5
+  unbounded 0 | variables x y; minimize 5/2 x - 4/5 y; -6 x + 9 y <= -1; -12 x + 18 y <= -2
+  unbounded 0 | variables x y; maximize -1 x
+  optimal 0 | variables x y z u; 6 x + 7 y + 6 z - 5 u = 0; -2 x - 9 y - 9 z + 8 u >= -6; 6 x - 9 y + 3 z <= -2; 6 x - 2 y + 5 z + 1 u = 4; -7 x - 9 y + 8 z - 5 u <= -7; -3 y - 7 z - 8 u <= 6; 1 x >= 0; 1 x <= 3; 1 y >= 0; 1 y <= 2; 1 z >= 0; 1 z <= 3; 1 u >= 0; 1 u <= 3
+  infeasible 0 | variables x y z; 9 x - 8 y + 8 z <= -9; 8 y - 2 z <= -3; -1 x - 4 y - 2 z >= 4; 8 x + 1 y + 7 z >= -4; 1 x - 7 y + 6 z >= 7
+  unbounded 0 | variables x y; maximize 2/7 x - 4/7 y; 1/5 x - 3/5 y = 1
+  optimal -4 | variables x y z u; minimize -1 x - 2 y + 2 z - 2 u; -2 y + 1 z >= 1; -1 x - 2 y - 1 z + 2 u <= 0; -2 x - 4 y - 2 z + 4 u <= 0; 1 x >= 0; 1 x <= 1; 1 y >= 0; 1 y <= 3; 1 z >= 0; 1 z <= 5; 1 u >= 0; 1 u <= 4
+  infeasible 0 | variables x; maximize 0 x; -2 x <= 1; -1 x = 1; 2 x >= -2; 2 x >= 1; 1 x = 2; 0 x >= 0
+  infeasible 0 | variables x; minimize 0 x; -6 x <= -6; -1 x = -4; -2 x <= -7; -2 x = 6; 1 x <= -4
+  optimal 0 | variables x; minimize -6 x; -3 x = 0; 3 x = 0; -3 x <= 0; 6 x <= 0; -7 x >= 0; 3 x <= 0; -4 x <= 0; 1 x >= 0; 1 x <= 5
+  optimal 0 | variables x y z u; 8 x + 2/5 y - 1 z - 7/6 u >= 1/3; 1 x + 3/7 y - 2 z - 1/3 u <= -4/5; -9 x + 1/7 y - 8 z <= -9/2; -1/2 x - 6/5 y - 3/5 z + 7 u = 1; 1 x + 6/5 y + 1/7 z - 3 u = 8/3; 1 x + 9/7 y + 5/7 z + 9/2 u >= -1
+  infeasible 0 | variables x y; maximize 1 x - 1 y; -2 y = 2; 1 x - 1 y <= -1; -2 x = 2; 1 x + 2 y = -1; 1 y <= -1; 2 x + 4 y = -2
+  optimal 0 | variables x y z; 1 x >= 0; 1 x <= 5; 1 y >= 0; 1 y <= 4; 1 z >= 0; 1 z <= 3
+  infeasible 0 | variables x y; minimize 2 y; 1 x = -1; -2 x - 2 y <= 1; 1 x - 1 y = 0; -1 x + 2 y >= -2; 0 x = 1; 1 x - 1 y <= 0; -1 x - 2 y <= -1
+  unbounded 0 | variables x y z u; minimize 5/7 x + 1/7 y - 2/7 z - 9/4 u; -1/2 x + 1/3 y - 2 z - 1/7 u >= 0; 8/7 x + 3/4 y - 3 z + 3/2 u >= -1; -1/2 x - 3 y + 5/4 z + 9/2 u <= -2/5
+  optimal -14 | variables x y z; minimize -2 x - 2 y - 1 z; 1 x >= 0; 1 x <= 4; 1 y >= 0; 1 y <= 1; 1 z >= 0; 1 z <= 4
+  unbounded 0 | variables x y z u; maximize -2 x - 4 y - 3 z + 1 u; 5 x - 3 y + 3 z - 2 u <= 0; 3 x - 3 y - 5 z - 8 u <= 0; 10 x - 6 y + 6 z - 4 u <= 0
+  infeasible 0 | variables x y; maximize 1 y; 2 x = 2; -2 y >= 2; 1 x - 1 y = -1
+  infeasible 0 | variables x y z u; maximize 5/2 x + 1 y + 8 z + 1/5 u; -6/5 x - 3 z >= -6/5; 1/7 x + 1 y - 7/6 z + 2 u >= -3; 1/2 x + 5/2 y + 3/5 z - 4/3 u = -9/5; -3 x + 1/3 y - 6/5 z + 9/2 u = -5/4; 1 x + 3 y - 6/7 z - 2/3 u >= 5/4; 2 x - 2/5 y - 6/7 z - 1 u = 1/5; 1 x >= 0; 1 x <= 5; 1 y >= 0; 1 y <= 1; 1 z >= 0; 1 z <= 3; 1 u >= 0; 1 u <= 1
+  unbounded 0 | variables x y z; maximize 3 x - 2/3 y + 5 z
+  infeasible 0 | variables x y z u; minimize -2 x + 1 y - 2 z - 2 u; 1 x - 2 y - 2 u = 2; -2 x + 1 y - 2 z + 2 u >= 0; 2 y - 2 z + 2 u <= 2; -2 x - 2 y - 2 z + 2 u <= -2; 1 x - 1 y - 1 z + 1 u = -2; 1 x + 1 y - 2 z + 1 u <= 0
+  optimal 190/7 | variables x y z u; maximize 4 x + 3 y + 3 z + 3 u; -8 x - 4 y + 5 z - 7 u >= 0; -5 x - 9 y + 4 z + 5 u = -9; -16 x - 8 y + 10 z - 14 u >= 0; 1 x >= 0; 1 x <= 5; 1 y >= 0; 1 y <= 2; 1 z >= 0; 1 z <= 5; 1 u >= 0; 1 u <= 4
+  optimal 677/108 | variables x y z; minimize -2 x + 3 y - 5 z; -7 x + 9 y - 6 z >= 8; 1 x - 5 y - 4 z = 4; 8 x + 2 y + 8 z <= 1; -8 x + 9 y + 1 z <= 1; -9 x + 4 y - 1 z <= 1
+  unbounded 0 | variables x y z u; maximize -2/3 x + 3/2 y + 1 z - 2/7 u
+  infeasible 0 | variables x y; maximize 7 x - 9 y; 5 x + 8 y = 0; 4 x + 8 y <= 2; -9 x - 3 y <= 8; 4 x + 4 y <= -3; -2 x - 6 y >= -7; -1 x - 6 y >= -1; 1 x >= 0; 1 x <= 4; 1 y >= 0; 1 y <= 2
+  infeasible 0 | variables x y z; minimize 5 x + 9 y - 2 z; -1 y + 6 z <= 5; 9 x + 2 y - 1 z = 5; -5 x + 5 y - 4 z >= -3; 9 x + 6 y - 5 z <= -8; 9 x - 3 y + 9 z = 6
+  unbounded 0 | variables x y z; maximize -7/5 x + 4/7 y + 4 z; 9/2 x + 2/3 y - 2 z <= -3; -3/7 x + 1/5 y - 2/3 z >= -1/4; -6/7 x + 2/5 y - 4/3 z >= -1/2
+  infeasible 0 | variables x y z; maximize 6 x - 6 y + 4 z; 5 x + 1 y = 9; -8 y - 1 z <= 3; -8 x - 2 y - 8 z = 6; -9 y + 3 z = -3; 1 x + 7 y + 2 z <= -6; 1 y + 7 z = 0; 1 x >= 0; 1 x <= 5; 1 y >= 0; 1 y <= 1; 1 z >= 0; 1 z <= 1
+  unbounded 0 | variables x y z u; minimize -9 x - 7 y + 2 z + 8 u; 3 x - 7 y + 4 z + 8 u = -8
+  infeasible 0 | variables x y; -2 y <= -2; -1 x - 2 y >= 0; 1 x - 2 y <= 2; -2 x <= -2
+  optimal 0 | variables x y; 2 x - 1 y >= 0; -1 x <= 0; 1 x + 2 y <= 0; 2 x - 1 y <= 0; 1 x >= 0; 1 x <= 3; 1 y >= 0; 1 y <= 2
+  infeasible 0 | variables x; maximize 6 x; 8 x <= -4; -7 x = 6; 3 x <= 1; 9 x = -7; 6 x >= 0; -9 x <= 9; 0 x <= -7; 12 x >= 0
+  unbounded 0 | variables x y; maximize -5/6 x - 1/2 y; -1/4 x + 7/5 y = -1
+  optimal -30 | variables x y; minimize -6 x + 4 y; 1 x >= 0; 1 x <= 5; 1 y >= 0; 1 y <= 2
+  optimal 0 | variables x y z u; 7/2 y - 4 u <= 3/2; -7/4 x - 1 z + 1 u <= -1/3; -9 x - 9/4 y - 6/7 z <= 2; -6/7 x + 2 y - 5/4 z - 3/5 u <= 2/7
+  infeasible 0 | variables x y; maximize -1/5 x + 1/6 y; -7/4 x - 3 y <= -1/2; 2 x - 4/3 y <= 3; -5/2 x + 4/5 y <= -1; -9 x - 5/6 y = -4/7
+  infeasible 0 | variables x y z; minimize 5 x - 5 y + 8 z; -4 x - 1 y + 8 z <= -8; -2 x - 5 y + 2 z <= -4; 9 y - 1 z <= -5; 2 x - 1 y - 4 z <= -9; -1 x + 4 y - 8 z = -8; -2 x + 2 y - 7 z = 6; 4 x - 2 y - 8 z <= -18; 1 x >= 0; 1 x <= 2; 1 y >= 0; 1 y <= 4; 1 z >= 0; 1 z <= 5
+  unbounded 0 | variables x y z u; minimize 2 x + 2 y + 1 z - 2 u; -1 x + 1 y + 1 z + 2 u <= 0; -2 y + 2 u >= 0; 2 x = 0
+  infeasible 0 | variables x; minimize -2 x; -1 x = -1; -1 x = 2
+  infeasible 0 | variables x; minimize -5 x; 1 x <= 0; -5/6 x >= -8/5; 3/2 x <= -4/3; -1/2 x = -7/2; -2 x <= 1/2; 1 x >= 0; 1 x <= 4
+  infeasible 0 | variables x y z; maximize -1 x + 1 z; -1 x + 1 y - 1 z >= 0; 1 x <= 2; 1 y + 2 z >= -2; 1 x - 1 z >= 2; 1 x - 2 z = 0
+  infeasible 0 | variables x; maximize -2 x; -1 x <= 1; -1 x >= 2; -2 x <= 0; -2 x <= -1; -2 x >= 4
+  optimal 7 | variables x; maximize 7 x; 1 x >= 0; 1 x <= 1
+  unbounded 0 | variables x y z u; maximize 1 x - 2/5 y - 2/3 z + 4/3 u; 3/2 x - 3/2 y + 8/7 z - 8/5 u <= -1/6; -1 x + 7 y - 1/6 z >= 1; 3 x - 7/3 y + 3/5 z + 2/7 u <= -1/2; 1 x - 1/3 y - 1 z - 1/3 u >= 7
+  unbounded 0 | variables x y; minimize -1/7 x + 3/5 y
+  infeasible 0 | variables x; minimize 6/7 x; 3 x <= -1/2; -9 x <= 5/6; 3/5 x <= 1/2; 5/3 x <= 1; 7/5 x >= 0; 7/3 x = 1/7; 5/7 x = 1/3; 1 x >= 0; 1 x <= 1
+  optimal -992/567 | variables x y; minimize 7/3 x - 3/2 y; -1 x + 3/2 y = 8/7; 6 x + 9/2 y = -2/3; 12 x + 9 y = -4/3
+  infeasible 0 | variables x; minimize -1 x; 0 x >= 9; -2 x = 6; 2 x <= -2; 9 x <= 5
+  optimal -79/6 | variables x y z; maximize -7 x - 8 y - 6 z; 3 x - 6 y = -8; 8 x + 9 y - 6 z >= 1; -5 x - 8 y + 4 z = -9; 1 x >= 0; 1 x <= 2; 1 y >= 0; 1 y <= 2; 1 z >= 0; 1 z <= 3
+  unbounded 0 | variables x y z; maximize 5 x - 3 y - 8 z
+  unbounded 0 | variables x y z u; minimize 1/3 x - 1/3 y - 4 z - 4 u; -2/5 x - 5/4 y - 8 z - 3/7 u >= -4/5
+  optimal 0 | variables x y z u; maximize -1 x - 9 y + 6 z - 4 u; -1 x - 1 y - 4 z + 2 u <= 0; -9 x + 6 y - 7 z + 6 u = 0; 2 x - 5 y - 6 z - 7 u >= 0; 7 x - 3 y + 1 z - 3 u = 0; 14 x - 6 y + 2 z - 6 u = 0; 1 x >= 0; 1 x <= 3; 1 y >= 0; 1 y <= 5; 1 z >= 0; 1 z <= 4; 1 u >= 0; 1 u <= 2
+  unbounded 0 | variables x y z u; minimize -1 x + 1 y + 1 z - 1 u; -1 y - 2 z <= 2; -2 y = -2
+  unbounded 0 | variables x y; maximize 3/2 x - 3/7 y; -1/4 x - 1/3 y >= 1/4
+  infeasible 0 | variables x y z u; maximize -8 x + 7 y - 7 z; 8 x - 2 y + 7 z - 1 u <= -5; 8 x - 7 y + 4 z - 5 u = -3; 1 x - 2 y - 2 z + 7 u <= -4; -9 x + 8 y - 4 z + 7 u = -7; 1 x >= 0; 1 x <= 1; 1 y >= 0; 1 y <= 1; 1 z >= 0; 1 z <= 5; 1 u >= 0; 1 u <= 1
+  unbounded 0 | variables x y z; minimize 1 x - 1 z; -1 x + 1 y + 2 z <= -1
+  infeasible 0 | variables x y z; minimize 6 x + 2 y + 1 z; 4 x + 5 y + 6 z >= 3; -7 x - 7 y - 5 z = -7; -7 x + 6 y + 7 z <= 5; 8 x - 8 y + 3 z <= 3; 3 y + 7 z <= -9; -6 x + 7 y + 7 z <= 8; -14 x + 12 y + 14 z <= 10
+  infeasible 0 | variables x y z; maximize 2 x - 2 y - 4 z; 1 x + 1 y + 6 z <= -2; -1 x + 3 y - 9 z = -5; 8 x + 6 z = 7; 3 x + 5 y - 8 z <= 2; 1 x >= 0; 1 x <= 5; 1 y >= 0; 1 y <= 5; 1 z >= 0; 1 z <= 2
+  unbounded 0 | variables x y z; maximize 1 y - 2 z; 1 y <= 0; 1 y <= 0; -1 x - 1 y - 1 z <= 0; 1 x - 2 y - 2 z >= 0; 1 x + 2 y >= 0; 0 x <= 0
+  infeasible 0 | variables x y; maximize -9 x + 1 y; -5 x + 6 y <= 1; -9 x - 6 y <= 5; -9 x - 5 y <= 9; 1 x - 8 y <= -7; -7 x - 9 y <= -6; -2 x + 6 y <= -1; 4 x - 3 y <= 2
+  optimal 25/3 | variables x y; minimize 6 x - 1/2 y; -4/3 x - 1/2 y <= 1/2; -6/5 x + 6/5 y = -5/3; 1 x >= 0; 1 x <= 5; 1 y >= 0; 1 y <= 2
+  infeasible 0 | variables x; maximize 1/2 x; -1/4 x <= 1/5; -1/4 x <= 0; -7/4 x >= -1/6; -1 x <= -6/5; 3/4 x >= -1/7; -1/2 x <= 2/5
+  unbounded 0 | variables x y z; maximize 1 x - 9/5 y - 9/2 z; 1/4 x + 3/5 y - 1/4 z >= 2; 7/2 x + 2 y + 9 z <= 1/4; -3/2 x + 7/5 y - 1/6 z <= 3; -9/4 x + 1 y - 6/7 z >= -2
+  optimal -14/5 | variables x y z; minimize -7/5 x + 2/3 y + 1/4 z; 1 x >= 0; 1 x <= 2; 1 y >= 0; 1 y <= 4; 1 z >= 0; 1 z <= 1
+  optimal 8 | variables x y z; maximize 1 x - 1 z; 1 x + 1 y - 1 z <= 0; -1 x - 1 y <= 2; -2 x - 1 y - 2 z = 0; -1 x <= -1
+  unbounded 0 | variables x y; minimize 6 x; 9 x - 7 y >= 0; -5 x - 2 y >= 0; 6 x - 4 y <= 0; 4 x + 6 y <= 0
+  infeasible 0 | variables x; minimize 0 x; -1 x >= -2; -1 x <= -2; 1 x <= 2; 1 x <= 0; -1 x <= 1; 2 x <= 0; -2 x >= -4; 1 x >= 0; 1 x <= 5
+  infeasible 0 | variables x y z u; minimize -2 y - 2 z; -2 x + 1 y + 2 z + 1 u <= 0; -1 x + 1 y + 1 z <= -1; 1 z + 2 u = 2; -1 x + 2 y + 2 z - 2 u >= 0; -1 x + 2 u >= -1
+  optimal -1 | variables x; minimize -2 x; 2 x <= 1; -1 x >= -1
+  optimal -113/10 | variables x y z u; minimize -7/5 x - 2 y - 1/2 z - 8/5 u; 1 x >= 0; 1 x <= 1; 1 y >= 0; 1 y <= 1; 1 z >= 0; 1 z <= 3; 1 u >= 0; 1 u <= 4
+  unbounded 0 | variables x y z u; maximize 4 x - 1 y - 5 z + 3 u
+  optimal -3/7 | variables x y z u; minimize 1 x + 1 y + 1 z - 2 u; 1 x - 1 y - 1 z <= 1; 2 x + 1 y + 1 z - 1 u >= 1; -1 x + 1 z <= 2; -2 x + 2 y - 2 z >= -2; -2 y + 2 z <= 1; 1 x + 2 u <= 2; 2 x + 4 u <= 4
+  optimal 0 | variables x y z; minimize -1 x - 4 y - 5 z; 7 x - 4 y + 4 z >= 0; -8 x - 4 y + 9 z >= 0; 1 x + 8 y - 3 z = 0; 9 x - 6 y + 6 z <= 0; 1 x >= 0; 1 x <= 5; 1 y >= 0; 1 y <= 5; 1 z >= 0; 1 z <= 1
+  optimal 0 | variables x; minimize 0 x; 7 x <= 7; 6 x = -7
+  optimal -21/2 | variables x y z u; maximize -1 y - 2 z + 1 u; 1 y - 2 u = -2; 2 y - 1 z - 2 u <= 2; -2 x + 2 y - 2 z <= 1; 1 x - 2 y - 1 z - 2 u = 0; 2 y + 1 z - 1 u >= 1; -2 y - 1 z - 1 u >= 0
+  infeasible 0 | variables x y z u; minimize 1 x + 2 y + 2 z - 1 u; 1 x + 2 y + 2 z >= 2; 1 x - 2 y + 1 z - 2 u <= 0; 1 x - 2 y - 2 z - 2 u >= 1; -1 x - 2 y + 1 z + 2 u >= 0; -2 x + 1 z - 1 u <= -1; 1 x - 1 z + 2 u >= -1; 1 x >= 0; 1 x <= 2; 1 y >= 0; 1 y <= 3; 1 z >= 0; 1 z <= 4; 1 u >= 0; 1 u <= 1
+  optimal -344/57 | variables x y; maximize -4 x + 1 y; -1/3 x - 2 y >= 1; 1/2 x - 3/4 y = 7/3; -9/2 x - 7/6 y <= -1; 7/5 x + 1 y <= 1/5; 14/5 x + 2 y <= 2/5
+  optimal -683/37 | variables x y; minimize -7 x + 8 y; 2 x - 1 y <= 9; -5 x - 7 y >= -5; -1 x - 5 y <= 5; 8 x + 3 y <= 6
+  infeasible 0 | variables x; maximize 6 x; 3 x <= 0; 3 x >= 6; 1 x >= 0; 1 x <= 5
+  optimal 0 | variables x y; maximize -5 x - 1 y; 5 x - 7 y <= 0; -5 x + 1 y = 0
+  infeasible 0 | variables x; 6 x = 3; -7 x <= 1; 4 x <= -8; 5 x <= 3; -4 x <= 0; -9 x >= -8
+  infeasible 0 | variables x; minimize 1 x; 2 x = 0; 1 x = 2; 0 x >= -2; -1 x <= -1; 4 x = 0; 1 x >= 0; 1 x <= 4
+  infeasible 0 | variables x y; minimize 4/3 x - 1 y; -5/2 x + 1/3 y <= -4; 2/5 x + 1 y <= 7/2; 4 x + 3/2 y <= 9/7; -8/7 x >= 4/7; 1/4 x - 5/2 y <= 8/3; 2 x + 7/3 y = 7/3; 8/7 x - 3/2 y <= -5/4
+  unbounded 0 | variables x y z u; maximize -5 x - 5 y + 3 z + 5 u; 7 x + 1 y - 6 z + 3 u <= -9; 4 x - 9 y - 6 z + 6 u = 2; -8 x - 4 y - 6 z - 6 u <= 0
+  infeasible 0 | variables x; 5 x = 5; -2 x = 7; 2 x <= -5; 4 x <= -1; 1 x >= 0; 1 x <= 2
+  infeasible 0 | variables x; maximize 0 x; 1 x <= -2; 0 x >= 1; -1 x <= -1; 1 x = 1; 2 x >= 0; 0 x = 2; -2 x >= -1
+  optimal 0 | variables x y; -1 y <= 0; 2 x + 2 y >= 0; -2 y <= 0
+  infeasible 0 | variables x y z; minimize 1/2 x - 7/6 y - 9/2 z; 8/5 x - 3/5 y - 7/3 z >= -4/3; 2 x + 4/3 y - 9/5 z <= 9/2; 4/5 x - 3/4 y - 4/5 z >= 0; -4/3 x - 5/4 y - 5 z = 7; -3 x - 3 y + 3 z = -2/3; 1 x >= 0; 1 x <= 1; 1 y >= 0; 1 y <= 3; 1 z >= 0; 1 z <= 3
+  unbounded 0 | variables x y z; minimize 1 x + 2 y - 2 z; -1 x - 2 y - 1 z >= -2
+  optimal 0 | variables x y z; -2 x + 2 y - 2 z <= -2; -2 y - 2 z <= 1; -2 x - 2 y + 1 z <= 2
+  infeasible 0 | variables x; maximize 9 x; -3 x <= 8; -3 x = 6; 4 x = -5; 1 x >= 0; 1 x <= 5
+  unbounded 0 | variables x y z; maximize -5/3 y + 1/3 z; 5 x + 8 y - 5 z >= 9/5; 10 x + 16 y - 10 z >= 18/5
+  infeasible 0 | variables x; maximize 1 x; 0 x = -1; -2 x >= 0; -2 x <= -1; 0 x = 1; 1 x >= 1; -1 x <= 2; -1 x <= -2
+  optimal 0 | variables x y; -2/7 x <= 0; -1 x - 1/2 y >= 0; -7/3 x + 5/6 y <= 0; 1/3 x = 0; 5 x + 2 y <= 0; 1 x >= 0; 1 x <= 4; 1 y >= 0; 1 y <= 4
+  unbounded 0 | variables x y z u; minimize -1 x - 2 z
+  unbounded 0 | variables x y z u; minimize -7 x - 7 y + 7 z - 5 u; -9 x + 2 y + 4 z + 5 u <= 8; 5 x + 5 y + 8 z + 8 u <= -9
+  infeasible 0 | variables x; maximize 0 x; -1 x = 1; -2 x = 2; 1 x >= 0; 1 x <= 2
+  infeasible 0 | variables x; maximize -1 x; -2 x = 8/3; 0 x = 8/5
+  infeasible 0 | variables x; minimize 0 x; 1 x >= 3/5; -7/5 x <= -3/5; 6 x <= -2/7; 1/3 x <= 1/5; -7/6 x <= -1/7; -1 x <= 2/7
+  optimal 0 | variables x; maximize -9 x; 1 x >= 0; 1 x <= 5
+  unbounded 0 | variables x y z u; minimize -4 x + 1 y - 3 z - 5 u; -6 x + 4 y - 5 z - 1 u >= 0
+  optimal 0 | variables x; minimize 0 x
+  optimal 0 | variables x y z u; minimize 8 x + 3 y + 2 z; 6 x + 3 y - 6 z + 3 u <= 2; 1 x >= 0; 1 x <= 5; 1 y >= 0; 1 y <= 5; 1 z >= 0; 1 z <= 5; 1 u >= 0; 1 u <= 5
+  optimal 0 | variables x y z u; minimize -2 x - 2 z + 2 u; 1 x - 2 y - 2 u <= 2; -1 x - 2 y - 2 z >= 2; -2 x + 1 y + 2 z + 2 u >= 2; -1 x + 1 y - 2 z - 1 u <= 0; -1 x + 2 y + 2 z + 1 u >= -2
+  optimal -5 | variables x y; maximize -5 x + 5 y; -5 x + 5 y <= 2; -5 x - 4 y <= -1; 6 x - 9 y <= 8; -6 x - 1 y = -3; -3 x - 2 y >= -3; -3 x + 3 y <= -3
+  infeasible 0 | variables x y; minimize 6 x - 9 y; 9 x + 4 y >= -2; -6 x + 6 y = 7; -7 x + 8 y = 9; 1 x >= 0; 1 x <= 1; 1 y >= 0; 1 y <= 2
+  infeasible 0 | variables x; minimize -1 x; -1 x = 2/7; -3/5 x <= 2/7; 1 x = -9; -3 x = -2/3; -1 x <= 5/3; -6 x = -4/3
+  unbounded 0 | variables x; maximize 2 x; 0 x <= 0; -2 x <= 0; -2 x <= 0; -2 x <= 0
+  infeasible 0 | variables x y z; minimize 9 x + 4 y; -2 x + 9 y + 2 z <= 1; 6 x - 6 y + 1 z <= -8; -4 x + 1 y <= 5; -4 x - 4 y + 3 z = 5; 1 x >= 0; 1 x <= 5; 1 y >= 0; 1 y <= 4; 1 z >= 0; 1 z <= 4
+  infeasible 0 | variables x; minimize 9 x; -2 x >= 0; -1 x >= 9; -5 x >= 7; -1 x <= -6; -8 x = -8; -7 x <= -7; -6 x >= -2
+  unbounded 0 | variables x y z u; maximize 1 x; -1 x - 2 y + 2 z - 1 u <= 2; 2 x - 1 y - 2 z >= -1; -2 x - 1 z + 2 u = -1; -2 x + 2 y + 2 z + 2 u <= 0; 2 y + 2 z + 1 u <= -1; -1 x + 2 y + 1 z + 2 u >= 0
+  infeasible 0 | variables x y z u; maximize 2 x + 4 y + 9/7 z + 6 u; -4/3 x - 3 y + 7/3 z + 4/3 u <= 1; 1 x + 9/7 y - 1 z - 1 u >= 2/3; 2/3 x - 2/3 y + 2 z - 3/2 u <= 0; 2 x - 1 z + 3/2 u = -8/5; 3/2 x + 1/2 y - 3/7 z + 5/3 u = 1; 3 x + 1 y - 6/7 z + 10/3 u = 2; 1 x >= 0; 1 x <= 3; 1 y >= 0; 1 y <= 3; 1 z >= 0; 1 z <= 4; 1 u >= 0; 1 u <= 3
+  optimal 1/15 | variables x; maximize -2/3 x; 5/3 x <= 2/3; -4 x = 2/5
+  infeasible 0 | variables x; minimize 4 x; -2 x = 6; -3 x <= 5/4; -1 x >= -1/2; 9 x <= -1/7
+  optimal 0 | variables x; minimize -6/7 x; 5/6 x = 0; 1 x <= 0; 1 x >= 0; 1 x <= 4
+  unbounded 0 | variables x y; maximize 4 x - 3 y
+  infeasible 0 | variables x y; maximize 6/7 x + 2/5 y; -7/5 x - 1/3 y <= 6; -1/6 x - 7/6 y <= -1/2; -3 x + 3 y = 2/3; 3 x + 1 y <= 9/4; -6 x - 3/5 y = -1/2; -5/6 x - 1/3 y >= 0; -5/3 x - 2/3 y >= 0
+  infeasible 0 | variables x y z u; minimize 1 y + 3 z + 5/7 u; 3/2 x - 4/5 y + 3 z + 5/7 u = -7/2; -2 x + 1/3 y + 4/3 z - 5/7 u <= -5/7; 4/3 y + 2 z - 3 u <= 9/5; 1 x >= 0; 1 x <= 4; 1 y >= 0; 1 y <= 3; 1 z >= 0; 1 z <= 4; 1 u >= 0; 1 u <= 1
+  optimal 10/3 | variables x; minimize -2 x; 3 x <= -5
+  optimal 0 | variables x y z; -5/2 x + 3/7 y - 1/2 z >= 8/7; -1/2 x + 4 y = 9/4; 3/2 x - 1 y - 1 z <= -3
+  infeasible 0 | variables x y; minimize -4/3 y; 1/3 x + 1/4 y <= -1/4; -1/2 x >= 6/7; -4/3 x - 2/5 y = -2; 5/7 x + 1 y <= -5/4; 1 x >= 0; 1 x <= 3; 1 y >= 0; 1 y <= 1
+  optimal 0 | variables x y z; minimize -2 x - 1 y + 2 z; -2 x - 1 y - 2 z >= 0; 2 x - 1 z >= 0; -2 y >= 0; 2 x - 2 z = 0; 4 x - 4 z = 0
+  infeasible 0 | variables x; minimize -2 x; -1/3 x >= 1; 4/3 x <= 8/3; -9 x <= -1/2; 5/2 x >= 1
+  optimal 163/34 | variables x y z; maximize -8 x + 6 y + 1 z; 7 x + 9 y - 5 z = 7; 5 x - 5 y - 1 z = -4; 8 x + 9 y - 8 z >= 6; 1 x >= 0; 1 x <= 2; 1 y >= 0; 1 y <= 1; 1 z >= 0; 1 z <= 1
+  unbounded 0 | variables x y z u; minimize -6 x + 5 y + 6 z - 6 u; 2 x - 7 y + 1 z - 3 u <= 4
+  infeasible 0 | variables x; maximize 9 x; 0 x = 4; 1 x <= -9; 7 x <= 5; -1 x <= 1; 5 x <= 3; -9 x >= 7; 3 x = 7
+  infeasible 0 | variables x y z u; minimize 1 z - 2 u; -2 x - 2 y - 1 z - 2 u >= 0; -1 x - 2 y + 2 z <= -2; -1 x - 2 y - 1 u >= -1; -2 x - 4 y - 2 u >= -2; 1 x >= 0; 1 x <= 4; 1 y >= 0; 1 y <= 1; 1 z >= 0; 1 z <= 2; 1 u >= 0; 1 u <= 3
+  unbounded 0 | variables x y z; minimize 1 y - 2 z; -1 x + 1 y + 1 z = -2; -1 x + 1 y + 2 z <= 2
+  optimal 0 | variables x; minimize -8 x; -8 x = 0; 3 x <= 0; 4 x <= 0; -2 x <= 0
+  infeasible 0 | variables x y; maximize 7/3 x + 1/4 y; -5/3 x - 2 y >= 7; 9 x + 1 y <= -5/6; 1 x >= 0; 1 x <= 1; 1 y >= 0; 1 y <= 4
+  infeasible 0 | variables x y; maximize -2/5 x - 1 y; 7/3 x + 1/4 y <= 0; 3/4 x - 3/2 y = -4; -7/5 x - 9/2 y <= 2/3; 8/7 x - 8/7 y = 8/5
+  unbounded 0 | variables x y z u; maximize 1 x + 1 y - 1 z + 1 u; 1 y <= 0; 2 x - 2 y - 2 z - 1 u >= 1; -1 x + 1 u >= -1; -2 x + 2 u >= -2
+  infeasible 0 | variables x y z; maximize 3 x - 2 y - 3 z; 1 x - 7 y - 2 z = -8; 4 x - 1 y - 8 z <= 5; 3 x + 5 y + 8 z = 0; 5 x + 7 y + 9 z >= -1; 8 x + 7 y - 2 z = 7; 1 x >= 0; 1 x <= 3; 1 y >= 0; 1 y <= 5; 1 z >= 0; 1 z <= 1
+  unbounded 0 | variables x; minimize 3 x
+  infeasible 0 | variables x; minimize -7 x; -3 x = -5; 2 x >= -2; -9 x <= -3; -2 x >= 1
+  optimal 0 | variables x y z; minimize 1 x - 1 z; 2 x - 1 y = 0; -2 z <= 0; 2 x = 0; -1 y + 2 z <= 0; 1 x >= 0; 1 x <= 1; 1 y >= 0; 1 y <= 4; 1 z >= 0; 1 z <= 3
+  infeasible 0 | variables x; maximize -5 x; -1 x >= 8; -2 x = -3; 3 x >= 5; -2 x <= -8; -2 x >= 16
+  unbounded 0 | variables x y z u; maximize 2 x - 1 y - 9 z + 1 u; -4/3 x - 4 y + 2/3 u >= -1/5; 3/2 y - 2 z + 1/6 u <= -5/7; 1 x + 1 y + 3 z - 4/3 u >= 1/3; -1 x - 2 y - 6/5 z + 3/5 u <= -7
+  infeasible 0 | variables x y z u; maximize 7 x + 1 y - 9 z - 4 u; 4 x + 6 y - 4 z + 9 u = -5; -8 x - 2 y + 1 z + 1 u >= 9; 1 x >= 0; 1 x <= 2; 1 y >= 0; 1 y <= 2; 1 z >= 0; 1 z <= 5; 1 u >= 0; 1 u <= 3
+  unbounded 0 | variables x y z u; maximize -3 x - 1 y + 3 z - 3 u; -9 x + 8 y - 8 z + 8 u <= -8
+  optimal -1 | variables x; maximize 2 x; -1 x >= -7; 4 x <= -2
+  infeasible 0 | variables x y z; maximize 5/2 x - 1/6 y - 3/5 z; -8/5 x - 1/2 y + 1 z <= -9/5; 2/3 x - 1/3 y - 5/4 z <= -3; 2/7 x - 4/3 y - 2 z <= 1/6; 5/2 x + 1/3 y + 9 z <= 0; 4/3 x - 2/3 y - 5/2 z <= -6; 1 x >= 0; 1 x <= 1; 1 y >= 0; 1 y <= 1; 1 z >= 0; 1 z <= 2
+  unbounded 0 | variables x y z; minimize 4 x - 5 y + 8 z; 1 x + 6 y + 1 z >= 0; 9 x + 8 y >= 0
+  infeasible 0 | variables x; maximize -1 x; -1 x >= 2; 2 x >= 0; 1 x <= -1; 0 x >= -1; 0 x <= 1; 2 x = -2; -1 x <= -1
+  infeasible 0 | variables x y z; minimize 1 x - 2 y; 1 x + 1 z <= -2; -1 x + 2 y - 1 z = 1; 2 x + 2 y + 2 z <= -2; 2 y - 2 z = 2; -1 x + 2 y + 2 z <= 0; 1 x >= 0; 1 x <= 3; 1 y >= 0; 1 y <= 3; 1 z >= 0; 1 z <= 2
+  infeasible 0 | variables x y z; -6 x + 3/7 y + 8/5 z = 0; 5/2 y + 7/5 z <= -3/2; 7/3 x + 1/2 y + 2 z <= 1/4; 1/2 x - 7 y - 7/3 z = 8; 1/3 x - 7/3 y - 3 z <= -1; 6 x - 9/5 y - 1/5 z <= 9/4
+  optimal 10 | variables x y; minimize 5 x; 4 x - 8 y <= -8; -9 x + 9 y <= 0; 5 x + 4 y >= 0; -3 x - 7 y <= -6; 4 x - 4 y <= 4; 7 x + 2 y >= -4; 14 x + 4 y >= -8
+  infeasible 0 | variables x y z; minimize 7 y + 9/5 z; 7/4 x + 1 y + 2/5 z <= -1; 3/5 x - 3/5 y + 1 z >= -8/5; 8/3 x + 5/6 y + 8/3 z <= 2; -1 x - 1/5 y - 1 z <= -1; 1 x >= 0; 1 x <= 5; 1 y >= 0; 1 y <= 3; 1 z >= 0; 1 z <= 3
+  optimal -45/2 | variables x; minimize 9/2 x; 0 x <= 0; -8/7 x <= 8; -7/4 x >= -8; -1 x <= 5
+  unbounded 0 | variables x y z u; minimize 6 x + 6 y - 1 z - 5 u; 7 x - 7 y + 8 z + 6 u = 0; 8 x - 3 y + 1 z + 3 u = 0
+  infeasible 0 | variables x y z u; minimize 2 x - 2 z - 2 u; 2 y + 1 z + 1 u <= -2; 1 x >= 0; 1 x <= 3; 1 y >= 0; 1 y <= 5; 1 z >= 0; 1 z <= 5; 1 u >= 0; 1 u <= 4
+  optimal 164/19 | variables x y; maximize -4 x + 7 y; 4 x - 6 y >= -8; -5 x - 2 y = 4; -10 x - 4 y = 8
+  infeasible 0 | variables x; -9 x <= 4/3; 1/2 x <= -9; -1 x = -7; -5/6 x = -4/7; 1/2 x <= -2/7
+  optimal 12 | variables x y z u; maximize 2 x - 1 y + 2 z - 1 u; 1 x >= 0; 1 x <= 3; 1 y >= 0; 1 y <= 4; 1 z >= 0; 1 z <= 3; 1 u >= 0; 1 u <= 2
+  optimal 0 | variables x y z; -3 x - 7/3 y + 7/6 z <= -1/2; -4/3 x - 1 y >= -1/4; -9/4 x <= -9
+  unbounded 0 | variables x y z u; minimize 2 u; -2 z - 1 u = -1
+  optimal 0 | variables x y z; maximize 2 x - 9/7 y - 4 z; -9/2 x - 2/5 y + 2/7 z = 0; 3/2 x + 1 y + 1/2 z >= 0; -4/7 y - 5/2 z <= 0; -8/7 x - 3/7 y - 3/5 z <= 0; -9 x - 4/5 y + 4/7 z = 0; 1 x >= 0; 1 x <= 4; 1 y >= 0; 1 y <= 5; 1 z >= 0; 1 z <= 5
+  infeasible 0 | variables x y; minimize 5 x - 8 y; -1 x - 9 y >= 3; 5 x + 6 y <= 5; 3 x + 7 y <= -9; 4 x - 9 y <= 5; -1 x - 9 y = -6
+  infeasible 0 | variables x y z u; maximize 1 x + 2 y + 1 z - 2 u; -2 x + 2 z - 1 u = 2; -1 y + 1 z - 1 u <= -2; -2 x + 1 y - 1 z + 2 u = 1; -1 x - 2 u = -1; 1 x - 1 z <= -2; 2 x - 2 y - 2 z - 2 u = 0
+  infeasible 0 | variables x y z u; minimize -3 x + 4/7 y + 3/2 z - 6 u; 1/3 x - 4 y + 4/7 z + 1 u <= 1/7; -4/7 x + 2/3 y - 7/2 z - 1/2 u = 6/7; -8/5 x + 3 y - 9/2 z + 5 u = 1/2; -1/6 x + 9 y - 4/3 z - 2 u >= -1; 1/2 x - 8/7 y + 2/3 z + 9 u >= 1/4; 1/2 x - 3/2 y - 9/7 z - 5/6 u <= 5/6; 1 x >= 0; 1 x <= 5; 1 y >= 0; 1 y <= 3; 1 z >= 0; 1 z <= 2; 1 u >= 0; 1 u <= 2
+  unbounded 0 | variables x y z; minimize -2 z; -1 x - 1 z >= 2; -1 x - 1 y - 2 z <= -2; 2 x + 1 y + 1 z >= 0; 2 x + 2 y - 2 z <= -2; 2 x - 1 y - 2 z <= -1
+  unbounded 0 | variables x y z; maximize -3 x + 8 y - 6 z; -2 x - 6 y - 7 z = 6; -4 x - 12 y - 14 z = 12
+  infeasible 0 | variables x y; maximize 5 x + 8/3 y; 1/2 x - 7/5 y <= -1/4; -3/2 x + 3 y <= -3/4; 1 y <= -1/2; -6/7 x + 2/7 y = 7/5; 7/6 x + 2 y = 1/3; -8 x <= 3/5; 1 x >= 0; 1 x <= 1; 1 y >= 0; 1 y <= 5
+  optimal 0 | variables x; maximize 2 x; 8/3 x = 0; -5/4 x <= 0
+  unbounded 0 | variables x y; minimize -2 x; 2 y >= -2; -1 y = -2
+  infeasible 0 | variables x y; minimize -7/4 x - 9 y; 1/2 y >= -2/3; 9 x + 5/3 y = -7/4; 2/3 x - 9/2 y <= 2/7; 1 x >= 0; 1 x <= 1; 1 y >= 0; 1 y <= 2
+  optimal 0 | variables x y z u; 1/2 x + 4/3 y - 5/6 z <= -2; 1 x + 8/3 y - 5/3 z <= -4
+  unbounded 0 | variables x y z u; minimize 1/4 x - 7/4 y + 8/7 z - 6/5 u; 7 x + 3/2 y - 9/4 z - 3/2 u <= -3/4; -1 x + 1 y + 1/6 z >= -1/2
+  infeasible 0 | variables x; maximize -1/6 x; 1 x >= -1; 3/4 x = 8; -6 x >= -3/2; -1/2 x = 5/7; 1 x >= 0; 1 x <= 4
+  infeasible 0 | variables x y; minimize -1/2 x + 1 y; -6 x + 5/2 y >= 1/5; -1/5 x + 3/2 y >= 9; -8 x - 8 y <= 5/2; -1/7 x + 1 y = -1/3; 3/7 x - 2/5 y <= 7/5; 3/2 x - 9/4 y = -3
+  optimal 0 | variables x y z u; 6 x - 2 y - 9 z - 3 u <= 0; 8 x - 2 y - 6 z + 4 u <= 0; -4 x + 1 z - 6 u = 0; -5 x + 7 y - 2 z - 1 u >= 0; 5 x - 9 y - 5 z + 9 u >= 0; 3 x - 5 y + 2 z - 4 u = 0
+  optimal -21 | variables x y z; minimize -7 x; -3 x + 9 y + 8 z <= 0; -6 x + 18 y + 16 z <= 0; 1 x >= 0; 1 x <= 3; 1 y >= 0; 1 y <= 2; 1 z >= 0; 1 z <= 3
+  unbounded 0 | variables x y z; minimize -8/3 x - 5/2 y + 3 z
+  optimal -8/3 | variables x; maximize -4 x; -1/2 x <= -1/3; 1 x <= 7/5; 2 x <= 6
+  optimal 0 | variables x y z; 1 y - 2 z >= -1; -2 x + 2 y + 1 z <= 0; -2 x - 1 y + 1 z <= -1; 1 x >= 0; 1 x <= 2; 1 y >= 0; 1 y <= 2; 1 z >= 0; 1 z <= 2
+  unbounded 0 | variables x y z u; minimize -1/2 x + 9/4 y + 1/6 z - 3/2 u; -5/3 x + 5/2 y - 4/5 z + 1 u <= -1
+  unbounded 0 | variables x y z u; maximize 3 x + 6 y + 6 z - 4 u; 1 x - 2 y + 3 z - 2 u <= -9; 2 x - 4 y + 6 z - 4 u <= -18
+  optimal 0 | variables x y z; minimize 1 x + 6 y + 2 z; -9 x + 1 y + 3 z <= 0; 3 x + 5 z <= 0; 2 x + 2 z = 0; 1 x >= 0; 1 x <= 1; 1 y >= 0; 1 y <= 3; 1 z >= 0; 1 z <= 3
+  infeasible 0 | variables x; maximize 1 x; -1 x >= 0; 0 x = -2; 1 x <= -2
+  unbounded 0 | variables x; minimize 1 x; 2 x <= 2; -1 x >= -2
+  optimal 14 | variables x y z; maximize 8 x + 4 y + 5 z; -3 x + 4 y - 1 z >= 2; 8 x - 8 y <= -5; 1 x >= 0; 1 x <= 2; 1 y >= 0; 1 y <= 1; 1 z >= 0; 1 z <= 5
+  unbounded 0 | variables x; maximize 5/6 x
+  unbounded 0 | variables x y; maximize -1 x + 1 y; 1 y <= -1
+  optimal 10 | variables x; minimize 5 x; 2 x <= 9; 1 x >= 2; 4 x >= 0; 1 x >= 0; 1 x <= 2
+  optimal 0 | variables x; minimize 7/5 x; -5/6 x <= 0; -2/3 x = 0
+  infeasible 0 | variables x y z; maximize -1 x - 1 y - 1 z; -1 x - 1 y - 1 z = 1; -1 x - 2 y = 0; 2 x + 1 y - 1 z <= -2; 1 x + 2 y - 1 z = -1; -1 x + 2 y + 1 z = 2; 2 x + 1 y - 2 z >= -2
+  infeasible 0 | variables x; maximize 1 x; 1/2 x = -3/7; 2/3 x <= 5/3; 1 x = -6/7; 1 x >= 0; 1 x <= 5
+  infeasible 0 | variables x; maximize 3 x; 0 x <= 4/7; 0 x <= -4/3; 3/2 x >= 6/5; 7/6 x >= 1/2; -1/2 x <= -7/3; 1 x <= 6/5; 8/7 x <= -7/4
+  infeasible 0 | variables x y; minimize 2 x - 2 y; 1 y >= 1; 2 x + 1 y >= -1; -2 y = 0; 2 x - 2 y = 2; 2 x + 1 y <= 2; 2 x + 2 y = 0; 1 x - 2 y <= 2
+  infeasible 0 | variables x y z u; 8 x + 8 y + 9 z - 9 u >= 5; 1 x + 4 y + 3 z + 6 u = -8; 5 x - 2 y + 5 z + 9 u >= -2; 3 x - 1 y - 6 z + 3 u = -7; -9 x + 8 y + 9 z + 9 u <= -7; -4 x - 6 y - 1 z + 9 u = -3; 1 x >= 0; 1 x <= 4; 1 y >= 0; 1 y <= 4; 1 z >= 0; 1 z <= 3; 1 u >= 0; 1 u <= 2
+  unbounded 0 | variables x y z u; maximize -1 x - 2 u
+  unbounded 0 | variables x y z u; minimize 5 x + 7 y - 5 z + 1 u; 4 x - 7 z - 6 u <= 0; -4 x - 6 y + 8 u >= 0; -6 x - 7 y - 2 z + 4 u >= 0; 8 x - 14 z - 12 u <= 0
+  infeasible 0 | variables x y; minimize 2 y; 5 x + 8 y = 2; 9 x + 4 y = -5; -4 x + 4 y <= -5; 5 y <= 3; 2 x - 4 y >= 8; 1 x >= 0; 1 x <= 3; 1 y >= 0; 1 y <= 2
+  infeasible 0 | variables x y; maximize -2 x + 1 y; -2 x - 2 y <= -2; 1 x + 2 y <= 1; 2 x - 2 y = 2; 2 x <= 2; 2 x + 2 y <= -1; 2 x <= 0
+  optimal 0 | variables x y
+  optimal 24/7 | variables x y; minimize -8 x + 4 y; -7 x + 6 y >= 8; 1 x >= 0; 1 x <= 2; 1 y >= 0; 1 y <= 2
+  infeasible 0 | variables x; -1 x <= 1; 0 x >= 0; 2 x = 0; 0 x <= -1; -2 x <= -2; 1 x <= 2; -4 x <= -4
+  optimal 0 | variables x y z
+  optimal 0 | variables x; minimize 1 x; 0 x <= 0; 1 x >= 0; 1 x <= 1
+  optimal -17045/1713 | variables x y z u; minimize -8 x - 7 y + 5 z + 7 u; 8 x + 1 y - 3 z - 9 u <= 7; 2 x - 2 y + 9 z + 4 u <= 8; -3 x + 5 y - 7 z - 8 u <= 0; -8 y + 6 z - 6 u = -9; 4 x + 7 y + 4 z - 7 u <= -2; 4 x + 9 z - 6 u <= -8
+  infeasible 0 | variables x y; minimize 4 x + 3 y; 4 x - 2 y <= -1; -9 x - 2 y >= 4; -9 x + 4 y <= -2; 8 x + 7 y <= -5
+  infeasible 0 | variables x; maximize 5 x; -1 x <= -4; 8 x <= 6; -3 x >= 6; 5 x <= 1; 8 x <= 4; -2 x >= 2; 16 x <= 12; 1 x >= 0; 1 x <= 4
+  unbounded 0 | variables x y z u; maximize -2 y; -1 x + 2 z + 2 u = 2
+  optimal 0 | variables x y z u; -1/7 x + 4/7 y + 4 z - 4/3 u >= -7; -3/2 x - 1 y + 3 z + 3/2 u = -9/4
+  infeasible 0 | variables x; maximize 1 x; 1 x = 1; 0 x = -2; 2 x >= 1; 0 x >= -1; 2 x >= -1; 1 x >= 0; 1 x <= 5
+  optimal 0 | variables x; minimize -8/7 x; -2 x = 0; -2/3 x <= 0; 1/2 x <= 0
+  unbounded 0 | variables x y; maximize -2 x - 2 y
+  infeasible 0 | variables x; maximize 1 x; 1 x <= -2; 2/5 x <= -1; -4/3 x <= 9/5; 2/3 x <= 2; 1 x >= 0; 1 x <= 5
+  unbounded 0 | variables x y z; minimize -1 x + 2 y - 1 z; -2 x - 1 z <= 0; -1 x <= -1; -2 x + 1 y <= 2
+  unbounded 0 | variables x y; maximize -8 x
+  optimal 677/225 | variables x y z; minimize 7/5 x - 1/5 y + 4 z; 8/5 x - 1 y - 3 z <= -7/3; 3/2 x - 2 y + 4/7 z >= -4; 6/7 x - 6/5 y - 5/6 z <= 1; 8 x + 3/2 y - 4 z <= 6/5; 1/7 x + 7/5 y - 1 z <= 1/5; -4 y - 3/2 z = -7/5; 1 x >= 0; 1 x <= 2; 1 y >= 0; 1 y <= 3; 1 z >= 0; 1 z <= 4
+  infeasible 0 | variables x y; 3/4 x - 1/3 y <= 3; -1/6 x + 4/7 y >= 1; 1/5 x + 9/4 y <= 1/5; -3 x - 3 y = -4/7; -1 x - 9/7 y <= 1; -1 x + 4/7 y = 7/4; 2/5 x + 9/2 y <= 2/5
+  unbounded 0 | variables x y z u; maximize 2 y - 1 z
+  optimal 0 | variables x y z u; minimize 1 x + 2 z - 1 u; -1 x + 2 y - 2 z + 2 u >= -2; 1 x - 1 z <= -1; -1 x - 2 y + 2 z + 1 u >= -1; 1 x >= 0; 1 x <= 3; 1 y >= 0; 1 y <= 3; 1 z >= 0; 1 z <= 1; 1 u >= 0; 1 u <= 2
+  unbounded 0 | variables x y z u; minimize 7/6 x + 3/4 y - 7/5 z - 1 u; -2 x + 4 y + 7/6 z + 2/3 u <= -1
+  infeasible 0 | variables x y z; maximize -1/2 x + 9/7 y - 1 z; 2 x - 8/7 y - 7/5 z <= 1; -8/3 x + 4/5 y + 7/4 z <= -7/4; 2 x + 6/7 y - 8/3 z <= 5/4; -3/4 x - 1/4 y + 2/3 z = 1; 3/7 x + 1/7 y <= -2; -7/6 x - 5/6 y - 6 z = -2/3
+  optimal -9/4 | variables x y; maximize -1 x - 2 y; -2 x - 1 y <= 1; -1 x + 2 y <= 0; 2 x + 1 y >= -2; -1 x - 2 y <= 0; -2 y = -1; 2 x - 1 y >= 2; 4 x + 2 y >= -4; 1 x >= 0; 1 x <= 5; 1 y >= 0; 1 y <= 4
+  infeasible 0 | variables x; -4/7 x <= -7/4; -8/5 x >= -1/6; 1/7 x >= -7/4; -3 x >= -3/5; -4/5 x <= 3/2; 1/7 x >= -1; -9/4 x >= -2/3
+  unbounded 0 | variables x y; minimize 2 x - 2 y; 2 x - 1 y <= 1; 2 x - 2 y <= -1; -2 x <= 0
+  optimal 0 | variables x; maximize 3/5 x; -3/7 x = 0; 7/5 x <= 0; 4/7 x >= 0; -6 x <= 0; 1 x >= 0; 1 x <= 5
+  unbounded 0 | variables x y; maximize 9 x + 8 y
+  unbounded 0 | variables x; maximize 5 x
+  optimal 4 | variables x y; maximize -2 x + 2 y; -1 x - 1 y = -2; 1 x >= 0; 1 x <= 2; 1 y >= 0; 1 y <= 4
+  optimal 0 | variables x y z u
+  unbounded 0 | variables x y z u; minimize 3 x + 8 y - 4 z + 2 u
+  optimal 3107248/1812755 | variables x y z u; minimize 8/5 x - 4/3 y + 3 z + 2 u; -7/6 y + 3/4 z + 7/6 u = -4/5; -1 x - 9 y - 2 z + 4 u <= -6/7; 8/5 x + 2 y + 4/7 z - 9 u = 3; 9/4 x - 1 y - 1/3 z - 7/4 u = -8/7; 3/2 x - 6/5 y + 8/3 z + 5/4 u <= 3; -7 x - 1/5 y + 1 z - 2 u <= -9/5; 1 x >= 0; 1 x <= 2; 1 y >= 0; 1 y <= 5; 1 z >= 0; 1 z <= 5; 1 u >= 0; 1 u <= 5
+  unbounded 0 | variables x y z u; maximize -2 x - 2 z - 2 u; 2 y + 1 z - 2 u <= 0; -1 x - 1 y + 2 z - 2 u >= 0; -2 x - 2 y - 1 z - 1 u >= 0; -2 x + 2 y - 1 z <= 0; 1 y - 2 z <= 0; 2 y - 4 z <= 0
+  unbounded 0 | variables x; maximize 2 x
+  infeasible 0 | variables x y z u; minimize -4/5 x - 1 z - 1/3 u; -7/6 x - 4/7 y - 1/2 z - 1/3 u = 7/3; -1/3 x + 7/2 y - 1 z - 3/5 u <= -2; 1 x - 3 y + 3/2 z + 4 u <= 4/3; -2 x + 5/3 y + 5/6 z + 3/2 u <= -1/3; -9/2 x + 6/7 y - 8 z - 5/4 u <= 7/4; 1 x >= 0; 1 x <= 2; 1 y >= 0; 1 y <= 2; 1 z >= 0; 1 z <= 5; 1 u >= 0; 1 u <= 1
+  unbounded 0 | variables x y z; maximize -2/3 x + 1/3 z; -3/2 x - 2 y - 4 z <= 3; 4/3 x + 2 z <= -1/7
+  unbounded 0 | variables x y z; minimize 6 x - 8 y - 4 z; -1 x + 5 y - 8 z <= -1; 7 x + 5 y - 4 z <= -4
+  optimal -8 | variables x y z u; minimize -8/5 x + 3/7 y + 1/7 u; -3 x + 7/6 y + 3/2 z - 6 u <= -1/2; -6 x + 7/3 y + 3 z - 12 u <= -1; 1 x >= 0; 1 x <= 5; 1 y >= 0; 1 y <= 5; 1 z >= 0; 1 z <= 3; 1 u >= 0; 1 u <= 1
+  optimal 163/2724 | variables x y z; minimize -7 x - 7/4 y - 6/5 z; 9/2 x + 4/5 y + 2 z <= 7/2; -2/3 x - 1 y + 5/2 z <= 5/2; -3/5 x - 8/5 y + 4/7 z <= 9/7; -9/2 x - 1 y + 1/2 z >= 7/6; -4/7 x - 5 y - 4/3 z = -1/3; 7/6 x - 2/3 y - 8/7 z <= 1
+  optimal 0 | variables x y z; minimize -5 x - 4 y + 3 z; -3 x - 6 y + 7 z >= 0; -6 x + 5 y - 3 z >= 0; -3 x + 2 y = 0; 6 x - 5 y <= 0; -5 x + 4 z <= 0; 6 x - 9 y - 9 z = 0
+  optimal 0 | variables x y z; minimize 7/4 x + 1 y + 2 z; 4 x - 2 y >= -1; 1 x >= 0; 1 x <= 1; 1 y >= 0; 1 y <= 1; 1 z >= 0; 1 z <= 1
+  optimal 0 | variables x y
+  infeasible 0 | variables x y; minimize -1 y; 1 y <= 1; 1 x <= 2; 2 y <= 0; 0 x = 2; -1 x - 1 y >= -2; -2 x + 2 y <= -2; 0 x = 4
+  optimal -2 | variables x y z u; maximize -8 x + 2 y - 5 z - 7 u; -9 x - 7 y + 4 z + 4 u <= -9; 2 x + 1 y + 2 z - 8 u >= 8; 1 x >= 0; 1 x <= 3; 1 y >= 0; 1 y <= 4; 1 z >= 0; 1 z <= 2; 1 u >= 0; 1 u <= 3
+  unbounded 0 | variables x y z; maximize 3/2 x - 1/2 z; -8/5 x - 1/5 y <= 0; -2/5 y + 7/4 z <= 1
+  optimal 0 | variables x y; -8 x + 3 y <= -5
+  optimal 0 | variables x; minimize 6/5 x; 3/2 x <= 0; -5/3 x = 0; 1 x >= 0; 1 x <= 5
+  infeasible 0 | variables x; maximize -6 x; 5 x <= 9; 7 x >= -7; -5 x <= 5; 4 x <= -8; -3 x <= -2; -10 x <= 10
+  infeasible 0 | variables x; 0 x <= 4; 1 x <= 6; -7 x <= 5; 6 x <= -1; -6 x >= -7; 8 x <= -3; -7 x = -8
+  optimal 1 | variables x y z u; minimize -2 x + 1 y + 1 z + 2 u; -2 x + 1 y + 2 u <= 2; 1 x - 1 y + 2 z + 2 u <= -2; 1 x >= 0; 1 x <= 3; 1 y >= 0; 1 y <= 3; 1 z >= 0; 1 z <= 4; 1 u >= 0; 1 u <= 3
+  unbounded 0 | variables x y z; minimize 4/3 x - 4/5 y - 3/5 z
+  optimal 0 | variables x y
+  infeasible 0 | variables x y z u; -2 x + 1 y - 2 z - 2 u = -2; -2 x + 2 y + 1 z - 2 u = 0; 2 x - 1 y + 2 z - 1 u >= -2; 1 x + 1 y - 2 z + 2 u <= 2; 2 x - 2 y - 2 z + 1 u = 1; 4 x - 4 y - 4 z + 2 u = 2; 1 x >= 0; 1 x <= 4; 1 y >= 0; 1 y <= 4; 1 z >= 0; 1 z <= 5; 1 u >= 0; 1 u <= 3
+  optimal 0 | variables x y; 5/4 x + 7/5 y <= 0; 7/5 x - 5/6 y >= 0; 9/7 x - 3/7 y <= 0; 3 x - 1/7 y <= 0; 2/7 y = 0; -2 y <= 0
+  unbounded 0 | variables x y z u; maximize 2 u; 2 y - 2 u = 0; -1 x - 2 y - 2 z - 1 u <= 1
+  infeasible 0 | variables x y; maximize -5 x + 9 y; 3 x - 4 y <= 8; -9 x + 9 y <= 8; 2 x + 6 y = 7; -9 x + 3 y >= 0; 3 x - 4 y = -3; 1 x >= 0; 1 x <= 4; 1 y >= 0; 1 y <= 5
+  infeasible 0 | variables x; -1 x = 6; 8 x = 1; -4 x >= -2
+  infeasible 0 | variables x y; maximize 3/5 x + 6/5 y; 6 x + 5/2 y >= 7; 3/2 x + 5/2 y <= 7/3; 3/4 x + 2/3 y >= -2; 1/5 x - 2/7 y >= 9/7; -4/3 x + 1/2 y >= 0; -4/3 x + 3 y >= -2; -6/5 x - 3 y <= 7/4; 3/2 x + 4/3 y >= -4
+  optimal 0 | variables x y z u; 2 x - 2 y - 1 u <= -2; 2 x - 2 y + 2 z <= 0; -1 x - 1 y + 1 z + 2 u <= -1; -2 x + 1 y - 1 z - 2 u = 2; 1 x >= 0; 1 x <= 5; 1 y >= 0; 1 y <= 3; 1 z >= 0; 1 z <= 3; 1 u >= 0; 1 u <= 3
+  unbounded 0 | variables x y z; minimize -7/6 x + 7/6 y + 5/3 z; 8/3 x + 3/7 y + 6 z <= -1
+  unbounded 0 | variables x y; minimize -2 x + 4 y; 3 x - 1 y <= 0; 3 x + 2 y <= 0
+  infeasible 0 | variables x y z u; maximize -7 x + 4 y + 2/3 z - 2/5 u; 2 x - 7/5 y - 8/3 z + 3/2 u >= -1/3; 9 x + 4/7 y + 1 z + 1/7 u <= 0; -9 x - 2 y + 5/6 z - 1/7 u <= 5/3; 3/5 x - 1 y + 3 z + 9/7 u <= -2/5; 1 x >= 0; 1 x <= 1; 1 y >= 0; 1 y <= 2; 1 z >= 0; 1 z <= 5; 1 u >= 0; 1 u <= 5
+  infeasible 0 | variables x; minimize -4 x; 7 x = 6; 4 x <= -6; 5 x <= -6; 8 x = 5; 14 x = 12
+  unbounded 0 | variables x y; minimize -1 x
+  infeasible 0 | variables x; minimize 0 x; 7/4 x = -7/4; 1 x <= -1; -9 x >= 2/3; 1/2 x <= -9/5; 1 x >= 0; 1 x <= 1
+  infeasible 0 | variables x y z u; maximize 2 y + 1 z - 2 u; -1 z + 2 u <= -1; -1 x - 2 y <= -1; -2 x - 1 y + 1 z + 2 u >= -2; 1 x - 2 y + 2 u = -2; 1 y + 2 z - 2 u <= -1; 2 x + 2 y - 2 z - 1 u <= -2
+  unbounded 0 | variables x; maximize -2 x; -1 x >= 0
+  optimal 0 | variables x y z u; minimize 2 x + 2 u; -1 x - 1 z + 1 u = 0; -2 x - 2 z + 2 u = 0; 1 x >= 0; 1 x <= 1; 1 y >= 0; 1 y <= 4; 1 z >= 0; 1 z <= 5; 1 u >= 0; 1 u <= 4
+  unbounded 0 | variables x y z; maximize 3 x - 4/3 y - 4 z; 9/5 x - 2 y - 6/7 z <= 1/5; 5/2 x + 2/5 y + 9/7 z <= 7/2
+  infeasible 0 | variables x; maximize 0 x; -3/7 x <= -9/2; -5/2 x >= 1/3
+  optimal 0 | variables x y z u; 5/6 x - 1/3 y + 8/3 z + 4/3 u <= 4; 5/2 x + 1/6 y + 1 z + 2 u <= 6/5; 8/5 x + 5/3 y + 2 z - 3/2 u = 2/5; 1 x >= 0; 1 x <= 4; 1 y >= 0; 1 y <= 1; 1 z >= 0; 1 z <= 1; 1 u >= 0; 1 u <= 1
+  infeasible 0 | variables x y z u; -1 x + 2 y - 2 u >= -2; 1 x - 1 y - 1 z - 2 u >= 0; 2 x + 2 y + 2 z = -1; -1 x - 2 z + 2 u >= 2; -2 x + 2 y + 1 z + 2 u = 1; -2 x + 2 y - 1 z - 1 u <= 2
+  unbounded 0 | variables x y z u; maximize 4 x + 9 y - 2 z - 8 u; 5 x - 4 y + 7 z - 3 u >= 6; 5 x + 4 y - 5 z <= 2; -9 x + 8 y + 4 z - 9 u >= 2; -9 x + 7 y - 9 z - 3 u = 2; -5 x + 6 y - 7 z + 2 u <= -6; 10 x - 8 y + 14 z - 6 u >= 12
+  optimal 31/25 | variables x y z; maximize 8/5 x - 4 y - 1 z; -1/2 x + 6/5 y + 1/3 z <= 3/5; -4/3 x - 8/5 y + 1 z >= -1/5; 3/7 x - 1/3 y - 1 z <= 5/4; -5 x + 6 y + 9/7 z <= -8/5; 7 x + 1/5 y + 2 z >= 2; 1 x >= 0; 1 x <= 4; 1 y >= 0; 1 y <= 5; 1 z >= 0; 1 z <= 5
+  optimal 0 | variables x y; 1 x + 6 y <= 0; -7 x - 8 y <= 0; 5 x <= 0; 8 x - 1 y = 0
+  infeasible 0 | variables x y z; minimize 1 x + 1 y + 1 z; 1 x + 1 y + 1 z <= -1; -2 x + 1 y + 1 z >= -2; 1 x - 2 y + 2 z <= 1; -2 x - 1 y - 2 z <= 1; 1 z <= -1; 1 x + 1 y + 2 z <= 2
+  optimal -1/8 | variables x y z; maximize -1 x - 6 y - 3 z; -8 x - 7 y + 3 z = -1; 8 x - 5 y + 8 z <= 2; 1 x >= 0; 1 x <= 5; 1 y >= 0; 1 y <= 5; 1 z >= 0; 1 z <= 4
+  unbounded 0 | variables x y z u; maximize 3/2 x + 3/5 y + 5/3 z - 9/7 u; 3/2 x + 4 y + 1/2 z + 1/3 u >= -3/4; 3/2 x - 5/4 y - 7/6 z - 7/3 u <= 3/2; 8/5 x + 2/5 y + 4/5 z - 2/3 u <= -4/7; -1/3 x - 7/2 z + 1 u = 7/5; -9 x - 1/6 y + 1 z - 8/7 u >= 8/3; 1 z + 2 u = 1/6; 3 x - 5/2 y - 7/3 z - 14/3 u <= 3
+  unbounded 0 | variables x y z u; minimize 5 x + 9 y + 5 z + 3 u; 2 x + 1 y + 6 z + 6 u = 0; -4 x + 7 y + 4 z + 9 u >= -2; -5 x - 1 y + 2 z + 9 u <= -4; -9 x + 2 y + 1 z + 9 u <= -6
+  optimal -4 | variables x y; minimize -2 x; 1 x + 1 y <= 2; 1 x >= 0; 1 x <= 4; 1 y >= 0; 1 y <= 5
+  optimal 28 | variables x y z; minimize -2 x + 2 y - 2 z; -1 x - 2 y - 2 z <= 2; 1 x + 1 y >= -2; -1 y - 1 z >= 2; -2 x + 2 y + 1 z >= 1
+  optimal 0 | variables x y
+  optimal -4 | variables x y z u; minimize -5 x + 2 y - 1 z - 6 u; 5 x + 6 u = 2; 8 x + 9 y + 7 z - 1 u >= 3; 16 x + 18 y + 14 z - 2 u >= 6; 1 x >= 0; 1 x <= 4; 1 y >= 0; 1 y <= 3; 1 z >= 0; 1 z <= 2; 1 u >= 0; 1 u <= 5
+  optimal 0 | variables x; maximize 0 x; 2 x >= 2; 1 x <= 1; -2 x <= 1; 0 x >= -2
+  infeasible 0 | variables x; -4/3 x <= -5; 5/4 x <= 9/4
+  infeasible 0 | variables x y; minimize -1 x + 1 y; -7 x + 6 y >= -4; -5 x - 2 y <= -4; -6 x + 3 y >= 6; -9 x + 5 y <= 0; -4 x <= 8; -3 x - 2 y <= -7; 1 x >= 0; 1 x <= 5; 1 y >= 0; 1 y <= 5
+  optimal -3 | variables x; minimize -2 x; -1 x >= -3/2; -7/3 x <= 5/7
+  infeasible 0 | variables x y; maximize 1 x + 1 y; 2 x >= 1; -1 x = 0; 4 x >= 2
+  optimal 0 | variables x y z; minimize -9 x - 6 y + 9 z; -2 x + 2 y + 4 z <= 0; -6 x - 3 y - 5 z <= 0; 5 x + 4 y - 3 z <= 0; -5 x + 7 y - 4 z <= 0; -4 x + 4 y + 4 z <= 0; -7 x + 1 y + 7 z = 0; 1 x >= 0; 1 x <= 5; 1 y >= 0; 1 y <= 3; 1 z >= 0; 1 z <= 3
+  unbounded 0 | variables x y; minimize 2/5 x - 1 y; 3/5 x + 3/4 y = -2/5; -1 x >= 0
+  optimal 0 | variables x y z u; 3 x + 7 y + 3 z >= -2; -9 x - 7 y + 7 z - 2 u <= 7
+  optimal -2 | variables x y z; minimize -1 x + 2 y + 2 z; 1 x >= 0; 1 x <= 2; 1 y >= 0; 1 y <= 1; 1 z >= 0; 1 z <= 2
+  infeasible 0 | variables x; minimize 4 x; 9 x = -9; -8 x >= 9; -6 x <= 7; -9 x = -3; 18 x = -18
+  optimal 0 | variables x y
+  optimal 0 | variables x; minimize 2 x; -7/2 x <= 1/2; 1 x >= 0; 1 x <= 2
+  unbounded 0 | variables x y z u; maximize -5 x - 6 y + 3 z - 6 u; -7 x - 5 y + 2 z - 8 u <= 0
+  optimal 0 | variables x y z u; -2 x - 1/3 y + 5/3 z - 1/2 u <= -9/4
+  infeasible 0 | variables x; maximize -7/4 x; 0 x = -9; -2 x >= -8/5; -2 x <= 0; 7 x <= -5/6; -1/5 x >= -2/3; -4 x >= -16/5; 1 x >= 0; 1 x <= 1
+  unbounded 0 | variables x y z; minimize 1 x; -2 x - 2 z <= -2
+  unbounded 0 | variables x y z u; maximize -1 x - 7 y - 2/7 z + 3/5 u
+  optimal 0 | variables x y z; -4 x + 1/2 y - 3/4 z <= -9/4; 1/7 x + 9/7 y + 4/3 z <= 3; 1 x >= 0; 1 x <= 1; 1 y >= 0; 1 y <= 5; 1 z >= 0; 1 z <= 2
+  infeasible 0 | variables x; minimize 3 x; 6 x <= 4; -2 x <= -7; -4 x <= 4; 9 x >= 5; 2 x <= -9; 5 x <= -6; 5 x <= 2
+  unbounded 0 | variables x y z u; minimize 2 x + 9 y + 9 u; -2 x + 7 y - 6 z - 7 u = 0; -7 x + 4 y + 8 z + 8 u <= 0; -9 x + 9 y + 2 z - 5 u <= 0; 2 x + 5 u <= 0; -6 x - 1 y - 7 z + 3 u <= 0; -2 x + 2 y + 2 z - 6 u <= 0; -4 x + 14 y - 12 z - 14 u = 0
+  infeasible 0 | variables x y z u; maximize 5 x - 4 y + 1/5 z + 4 u; -1 x + 8/3 y + 1/2 z - 4 u >= -9/5; 1/4 y + 4/3 z - 9/5 u <= -8/5; 1 x - 3/5 y - 7/2 z - 6/7 u <= 7/3; 9/7 x + 1 y - 2 z - 1 u = -5/4; -1 x - 1 y - 4/7 z + 3/5 u = -2/3; 3 x - 3/4 y + 4 z + 1 u <= 6; 1 x >= 0; 1 x <= 2; 1 y >= 0; 1 y <= 2; 1 z >= 0; 1 z <= 2; 1 u >= 0; 1 u <= 2
+  unbounded 0 | variables x y z u; maximize 7/3 x + 9 y - 1 z - 3/2 u
+  unbounded 0 | variables x y z; minimize 1 x - 1 y - 2 z; -1 x - 2 y <= 0; -1 x <= 0; 2 x + 1 y - 1 z <= 1; -2 x + 2 y - 1 z >= 2; 2 x - 2 y + 2 z <= 2
+  optimal -2 | variables x y; maximize -9 x - 6 y; -1 x + 9 y >= 3; -2 x - 3 y <= 6; 1 x >= 0; 1 x <= 1; 1 y >= 0; 1 y <= 5
+  infeasible 0 | variables x y z; minimize 8 x - 4 y + 8 z; -2 x - 4 y - 8 z <= 1; 3 x - 5 y - 3 z = -2; 2 x - 6 y + 1 z = 2; -9 x - 7 y + 2 z <= -9; 2 x - 3 y + 4 z = 4; -4 x - 8 y - 16 z <= 2
+  unbounded 0 | variables x y z; minimize -2 x + 7 y + 9 z; -3 x + 1 y + 6 z = -4; -4 x + 6 y - 6 z >= 1; -4 x - 8 y + 2 z <= -8
+  optimal -10 | variables x; minimize -5 x; -9 x <= 0; 1 x >= 0; 1 x <= 2
+  unbounded 0 | variables x y z; maximize -2 x + 1 y - 4 z; -9 x + 4 y + 1 z >= 0; -6 x + 5 y + 1 z <= 2; 4 x + 2 y - 1 z <= -5; -7 x - 1 y + 5 z <= 4; -9 x - 6 y + 3 z <= -3
+  optimal 0 | variables x y z; 1 x - 1/6 y + 4/3 z >= 2; -3 x - 1 y - 1 z >= 2; 4/3 x + 3 y - 5 z = -1/4; -2 x - 1/2 y + 6/7 z <= 1/3
+  infeasible 0 | variables x y z; maximize -7 x - 8 y + 3 z; -6 x + 6 y - 8 z = 6; -4 x - 6 y - 5 z >= 6; 9 x - 8 y <= 9; 7 y + 5 z <= 9; -1 x - 5 y - 3 z = 4; -2 x + 4 y + 8 z <= 3; -4 x + 8 y + 16 z <= 6; 1 x >= 0; 1 x <= 5; 1 y >= 0; 1 y <= 5; 1 z >= 0; 1 z <= 3
+  unbounded 0 | variables x y z u; minimize 2 x + 1 y - 2 z + 1 u; -1 x + 1 y - 2 z + 2 u <= 0
+  infeasible 0 | variables x; minimize -7 x; 2 x >= 1; -9 x <= 2; -9 x <= -3; 5 x = -3; 5 x >= 2; 6 x >= -6; 4 x >= 4
+  infeasible 0 | variables x; minimize 0 x; -1 x <= 0; 2 x <= -2; -2 x <= -2; 1 x >= 0; 1 x <= 1
+  unbounded 0 | variables x y; maximize -3 x - 2 y
+  infeasible 0 | variables x; maximize -2 x; 0 x <= -2; 1 x <= 1; -2 x <= 2; 1 x = -1; -1 x <= 2; 0 x <= 1; 0 x <= 2
+  infeasible 0 | variables x; 0 x = 1; 1 x >= 0; 1 x <= 5
+  unbounded 0 | variables x; maximize 2 x
+  unbounded 0 | variables x y; maximize 1/2 x + 3 y; 4 y >= 0
+  infeasible 0 | variables x y z u; maximize 1/2 x - 3/4 y + 1/6 z - 4 u; 1/5 x - 1/5 y + 1/3 z + 1 u <= -9/7; 9/7 x + 8 y - 1 z - 8 u <= 2/5; -4/3 x - 2/3 y + 1/2 z - 9/4 u <= -3; 1 x >= 0; 1 x <= 4; 1 y >= 0; 1 y <= 3; 1 z >= 0; 1 z <= 4; 1 u >= 0; 1 u <= 4
+  infeasible 0 | variables x y; minimize 8/5 x - 8/5 y; -4 x + 8/5 y <= -1/4; 1 x - 4/3 y <= 2/5; 1/3 x + 8 y = 2; -7/4 x + 1/2 y <= -8; 7 x - 5/3 y >= 2; 2 x - 8/3 y <= 4/5
+  optimal 0 | variables x y z; 5 x + 2 y - 6 z <= 0; 4 x + 4 y - 5 z = 0
+  infeasible 0 | variables x y; minimize -7 x - 7 y; -9 y <= 1; 3 x + 3 y = 0; 6 x - 1 y >= 3; -8 x + 1 y = -7; 3 x + 2 y = 1; 1 x >= 0; 1 x <= 1; 1 y >= 0; 1 y <= 1
+  optimal 0 | variables x y z; 2/3 x - 2/3 y - 9/7 z >= -1; -2/7 x - 1/7 y + 4/5 z >= -2/5
+  unbounded 0 | variables x y; minimize -9/5 x - 9/4 y; -5/7 x - 4/5 y >= -2; -2/3 x - 3 y <= 1; -6/7 x + 3/2 y >= 2
+  infeasible 0 | variables x; minimize 4 x; 3 x = -2; -3 x <= 4; -7 x = -7; 4 x = 7; -9 x = -7; -7 x <= -2; 3 x = 8; -18 x = -14; 1 x >= 0; 1 x <= 3
+  unbounded 0 | variables x y z u; minimize 2 x + 4 y - 6 z - 7 u; 7 x + 9 y + 9 z - 9 u <= -4; 7 x - 1 y + 3 z - 9 u <= -9; 6 x + 9 y - 3 z - 9 u <= -7; -2 x - 4 y + 9 z + 2 u <= -6; -6 x - 8 y + 9 z + 8 u = 1; 8 x - 7 y - 4 z - 4 u <= 9
+  infeasible 0 | variables x y z; maximize -2 x - 2 y + 1 z; 2 x - 2 y - 2 z <= 2; -2 x + 2 y >= 2; -2 x - 2 y - 1 z = 2; -1 x + 1 y = -2; -1 x - 2 y <= 1; 1 x - 1 y + 1 z >= -1
+  optimal 0 | variables x y; minimize -2 x + 1 y; -2 x + 2 y >= 0; -2 x >= 0; -1 y = 0; 1 y = 0; 2 x - 1 y <= 0; 2 x + 2 y = 0; 1 x >= 0; 1 x <= 4; 1 y >= 0; 1 y <= 2
+  optimal 0 | variables x y z; 2/5 y + 1 z = 0; -7 x - 7/2 y + 3 z <= 3/2; 5/3 x - 5/7 y + 3 z <= 8; 2/3 x - 3 y - 6/7 z <= -5/4; -1/2 x + 4/5 y + 6/7 z <= 7
+  unbounded 0 | variables x y z; maximize -4 x - 7 y + 5 z; 9 y + 1 z >= 8; 5 x + 6 y + 5 z >= -9; 9 x + 9 y - 7 z <= -9; 18 y + 2 z >= 16
+  infeasible 0 | variables x y z; minimize 1 x - 1 y; 1 x + 2 y + 2 z = -1; -2 x + 2 y - 2 z = 0; 1 x >= 0; 1 x <= 4; 1 y >= 0; 1 y <= 4; 1 z >= 0; 1 z <= 1
+  optimal -212 | variables x y; minimize -4 x + 7 y; -4 x + 2 y <= 8; -7 x + 4 y >= -8
+  infeasible 0 | variables x; -5 x <= 8; -4 x = 4; 0 x = -9; 7 x >= 2; -1 x <= 2
+  infeasible 0 | variables x y z u; minimize -7/3 x + 9 y + 3 z + 5/3 u; -8 x - 9/7 y + 1 z + 1/5 u >= 1/3; 1 x - 2/3 y - 3/4 z - 5/3 u <= 4/5; 4/3 x - 1 y - 1 z + 1 u <= 1/4; 9/7 x - 3/2 y - 7/3 z - 1/3 u = 0; 9/7 x - 3/2 y + 6/7 z + 1/5 u <= -1; -3/7 x + 2/3 y - 1 z - 4 u <= -2; 1 x >= 0; 1 x <= 5; 1 y >= 0; 1 y <= 1; 1 z >= 0; 1 z <= 3; 1 u >= 0; 1 u <= 1
+  """;
+
+PROCEDURE Lines(text: STRING): STRING;                 (* a line for each part between semicolons *)
+VAR scan: Text.Scanner; part, lines: STRING;
+BEGIN lines := ""; ASSERT(Text.Fields(text, ";", scan)); WHILE Text.NextField(scan, part) DO lines := lines + part + "\n" END
+RETURN lines
+END Lines;
+
+PROCEDURE Read(text: STRING; VAR p: Program.Program);
+VAR at: INTEGER;
+BEGIN ASSERT(Program.Parse(Lines(text), p, at) = Program.Ok); ASSERT(at = -1)
+END Read;
+
+(* The list with 1 added at position i. *)
+PROCEDURE Bent(list: Rationals.List; i: INTEGER; VAR result: Rationals.List);
+VAR k: INTEGER; x, one: Rational.Number; new: Rationals.List;
+BEGIN
+  Rational.FromInteger(1, one);
+  FOR k := 0 TO Rationals.Count(list) - 1 DO Rationals.Get(list, k, x); IF k = i THEN Rational.Add(x, one, x) END; Rationals.Add(new, x) END; result := new
+END Bent;
+
+(* No small change of a right answer is taken for a right one, unless it is. *)
+PROCEDURE Damage(p: Program.Program; a: Certificate.Answer);
+VAR b: Certificate.Answer; i, k, status, variable: INTEGER; one, x: Rational.Number; empty: BOOLEAN;
+BEGIN
+  Rational.FromInteger(1, one);
+  FOR i := 0 TO List.Count(a.used) - 1 DO
+    b := a; Bent(a.factors, i, b.factors); empty := TRUE;      (* the left side changes if the constraint has one *)
+    FOR k := 0 TO Program.Terms(p, List.Get(a.used, i)) - 1 DO Program.Term(p, List.Get(a.used, i), k, x, variable); IF Rational.Sign(x) # 0 THEN empty := FALSE END END;
+    IF ~empty THEN ASSERT(Certificate.Check(p, b) = Certificate.WrongBound) END;
+    b := a; List.Clear(b.used); FOR k := 0 TO List.Count(a.used) - 1 DO List.Add(b.used, List.Get(a.used, k) + ORD(k = i) * 100000) END;
+    ASSERT(Certificate.Check(p, b) = Certificate.Malformed)
+  END;
+  IF List.Count(a.used) > 0 THEN b := a; Rationals.Clear(b.factors); ASSERT(Certificate.Check(p, b) = Certificate.Malformed) END;
+  IF a.verdict = Optimum.Optimal THEN
+    b := a; Rational.Add(a.value, one, b.value); ASSERT(Certificate.Check(p, b) = Certificate.WrongPoint);
+    b := a; b.verdict := Optimum.Infeasible; ASSERT(Certificate.Check(p, b) # Certificate.Ok);
+    b := a; b.verdict := Optimum.Unbounded; ASSERT(Certificate.Check(p, b) = Certificate.WrongRay);
+    b := a; b.ray := a.point; b.verdict := Optimum.Unbounded; ASSERT(Certificate.Check(p, b) = Certificate.WrongRay)
+  ELSIF a.verdict = Optimum.Unbounded THEN
+    b := a; b.verdict := Optimum.Optimal; Certificate.Evaluate(p, 0, a.point, b.value); ASSERT(Certificate.Check(p, b) = Certificate.WrongBound);
+    b := a; Rationals.Clear(b.ray); ASSERT(Certificate.Check(p, b) = Certificate.WrongRay);
+    b := a; Rationals.Add(b.point, one); ASSERT(Certificate.Check(p, b) = Certificate.WrongPoint)
+  ELSE
+    b := a; b.verdict := Optimum.Optimal; ASSERT(Certificate.Check(p, b) # Certificate.Ok)
+  END;
+  FOR i := 0 TO Rationals.Count(a.point) - 1 DO                (* another point is right only if it is as good *)
+    b := a; Bent(a.point, i, b.point); status := Certificate.Check(p, b);
+    IF status = Certificate.Ok THEN Certificate.Evaluate(p, 0, b.point, x); ASSERT((a.verdict = Optimum.Unbounded) OR Rational.Equal(x, a.value)) ELSE ASSERT(status = Certificate.WrongPoint) END
+  END;
+  b := a; b.verdict := 4; ASSERT(Certificate.Check(p, b) = Certificate.Malformed);
+  b := a; b.verdict := Optimum.Undecided; ASSERT(Certificate.Check(p, b) = Certificate.Nothing)
+END Damage;
+
+PROCEDURE Oracle;
+VAR lines: Text.LineScanner; scan: Text.Scanner; line, head, body, word, value: STRING; p, again: Program.Program; a, b: Certificate.Answer;
+  count, verdict, at, optimal, steps: INTEGER; limits: Optimum.Limits;
+BEGIN
+  Optimum.Defaults(limits); limits.quick := 0;
+  Text.Lines(Cases, lines); count := 0;
+  WHILE Text.NextLine(lines, line) DO
+    ASSERT(Text.Cut(line, " | ", head, body)); ASSERT(Text.Cut(head, " ", word, value)); Read(body, p); verdict := Optimum.Solve(p, a);
+    ASSERT(verdict = a.verdict); ASSERT(a.reason = 0); INC(steps, a.steps);
+    IF word = "optimal" THEN ASSERT(verdict = Optimum.Optimal); ASSERT(Rational.Format(a.value) = value); INC(optimal)
+    ELSIF word = "infeasible" THEN ASSERT(verdict = Optimum.Infeasible)
+    ELSE ASSERT(word = "unbounded"); ASSERT(verdict = Optimum.Unbounded)
+    END;
+    ASSERT(Certificate.Check(p, a) = Certificate.Ok); Damage(p, a);
+    ASSERT(Optimum.SolveWithin(p, limits, b) = verdict); ASSERT(Rational.Equal(a.value, b.value)); ASSERT(Certificate.Check(p, b) = Certificate.Ok);
+    ASSERT(Program.Parse(Program.Format(p), again, at) = Program.Ok); ASSERT(Program.Format(again) = Program.Format(p));
+    verdict := Optimum.Solve(again, b); ASSERT(Certificate.Format(p, a) = Certificate.Format(again, b)); INC(count)
+  END;
+  ASSERT((count = 700) & (optimal > 200));
+  ASSERT(steps = 66140)                                   (* the choice of each exchange, seen from outside: it may change, but not without being noticed *)
+END Oracle;
+
+PROCEDURE Expect(text, want: STRING);
+VAR p: Program.Program; a: Certificate.Answer; verdict: INTEGER;
+BEGIN Read(text, p); verdict := Optimum.Solve(p, a); ASSERT(Certificate.Check(p, a) = Certificate.Ok); ASSERT(Certificate.Format(p, a) = Lines(want))
+END Expect;
+
+(* This factor for the only constraint does not show that there is no point. *)
+PROCEDURE NoProof(text: STRING; factor: INTEGER);
+VAR p: Program.Program; a: Certificate.Answer; x: Rational.Number;
+BEGIN
+  Read(text, p); a.verdict := Optimum.Infeasible; Rational.FromInteger(factor, x); List.Add(a.used, 1); Rationals.Add(a.factors, x);
+  ASSERT(Certificate.Check(p, a) = Certificate.WrongBound)
+END NoProof;
+
+PROCEDURE Refuse(text: STRING; want, position: INTEGER);
+VAR p: Program.Program; before: STRING; at: INTEGER;
+BEGIN
+  Read("variables x y;x <= 3", p); before := Program.Format(p);
+  ASSERT(Program.Add(p, text, at) = want); ASSERT(at = position); ASSERT(Program.Format(p) = before)
+END Refuse;
+
+PROCEDURE RefuseAll(text: STRING; want, position: INTEGER);
+VAR p: Program.Program; at: INTEGER;
+BEGIN ASSERT(Program.Parse(Lines(text), p, at) = want); ASSERT(at = position); ASSERT(Program.Variables(p) = 0)
+END RefuseAll;
+
+PROCEDURE Known;
+VAR p, again: Program.Program; a: Certificate.Answer; limits: Optimum.Limits; sum, none: Program.Sum; x: Rational.Number; i, k, steps, verdict, at: INTEGER; text: STRING;
+BEGIN
+  (* Beale's example, where the simplex method can go in circles. The best value is known to be -1/20. *)
+  Expect("variables a b c d;minimize -3/4 a + 150 b - 1/50 c + 6 d;1/4 a - 60 b - 1/25 c + 9 d <= 0;1/2 a - 90 b - 1/50 c + 3 d <= 0;c <= 1;a >= 0;b >= 0;c >= 0;d >= 0",
+    "optimal -1/20;point 1/25 0 1 0;factor -3/2 of constraint 2;factor -1/20 of constraint 3;factor 15 of constraint 5;factor 21/2 of constraint 7");
+  Expect("", "optimal 0"); Expect("0 <= 1", "optimal 0"); Expect("1 <= 0", "infeasible;factor 1 of constraint 1");
+  Expect("variables x;maximize x", "unbounded;point 0;ray 1"); Expect("variables x;minimize x", "unbounded;point 0;ray -1");
+  Expect("variables x y;1 <= x + y <= 1 # one line;x = y", "optimal 0;point 1/2 1/2");
+  NoProof("0 <= 1", -1); NoProof("0 >= -1", 1); NoProof("0 <= 0", 1); NoProof("0 = 0", 1); NoProof("0 <= 1", 0); NoProof("variables x;x <= -1", 1);
+  (* Klee and Minty: 2^n corners. The best is 5^n at the last one. *)
+  text := "variables a b c d e f;maximize 32 a + 16 b + 8 c + 4 d + 2 e + f;a >= 0;b >= 0;c >= 0;d >= 0;e >= 0;f >= 0;a <= 5;4 a + b <= 25;8 a + 4 b + c <= 125;";
+  text := text + "16 a + 8 b + 4 c + d <= 625;32 a + 16 b + 8 c + 4 d + e <= 3125;64 a + 32 b + 16 c + 8 d + 4 e + f <= 15625"; Read(text, p);
+  ASSERT(Optimum.Solve(p, a) = Optimum.Optimal); ASSERT(Rational.Format(a.value) = "15625");
+  (* A limit at any point. *)
+  steps := 0; REPEAT limits.steps := steps; limits.quick := steps MOD 3; verdict := Optimum.SolveWithin(p, limits, a); INC(steps, 13); ASSERT((verdict # Optimum.Undecided) OR (a.reason = Optimum.StepLimit) & (Rationals.Count(a.point) = 0)) UNTIL verdict # Optimum.Undecided;
+  ASSERT(steps > 300); ASSERT(verdict = Optimum.Optimal); ASSERT(a.steps <= limits.steps);
+  (* Built from terms: 12 places with equal shares, and numbers that no INTEGER holds. *)
+  p := again; FOR i := 1 TO 12 DO k := Program.Variable(p, "x" + Text.FromInt(i)); ASSERT(k = i); Program.AddTerm(sum, 1, k) END;
+  FOR i := 1 TO 12 DO Rational.FromRatio(i, 1000003, x); Program.AddFraction(none, x, i); Program.Constrain(p, none, Program.AtMost, x); none := sum; Program.AddTerm(none, i, i) END;
+  Program.SetGoal(p, Program.Maximize, sum); ASSERT(Optimum.Solve(p, a) # Optimum.Undecided); ASSERT(Certificate.Check(p, a) = Certificate.Ok);
+  (* Text at fault. *)
+  Refuse("x + z <= 1", Program.Unknown, 4); Refuse("x + <= 1", Program.Syntax, 4); Refuse("x y <= 1", Program.Syntax, 2); Refuse("x < 1", Program.Syntax, 3);
+  Refuse("x <= 1 <=", Program.Syntax, 9); Refuse("x", Program.Syntax, 1); Refuse("", Program.Syntax, 0); Refuse("x <= 1/0", Program.Syntax, 5); Refuse("2 * 3 <= x", Program.Syntax, 4);
+  Refuse("x <= 1.", Program.Syntax, 5); Refuse("x <= 1/2/3", Program.Syntax, 5); Refuse("x <= 1 2", Program.Syntax, 7); Refuse("x =< 1", Program.Syntax, 3); Refuse("--x <= 1", Program.Syntax, 1);
+  text := "x <= 1"; FOR i := 1 TO 10000 DO text := text + "0" END; Read("variables x", again); ASSERT(Program.Add(again, text, at) = Program.Ok); ASSERT(Text.Contains(Program.Format(again), text));
+  RefuseAll("variables x x", Program.Syntax, 12); RefuseAll("variables x;maximize x;minimize x", Program.Syntax, 23); RefuseAll("variables x;y <= 1", Program.Unknown, 12);
+  RefuseAll("variables x;maximize x + 1", Program.Syntax, 26); RefuseAll("variables 2x", Program.Syntax, 10); RefuseAll("variables x;maximize y", Program.Unknown, 21);
+  (* 1e5 is no way to write 100000 here, and must not be read as 1 times a variable e5. *)
+  Read("variables e e5 E5;e + 1 e5 <= 3", p); ASSERT(Program.Add(p, "1e5 <= 3", at) = Program.Syntax); ASSERT(at = 1); ASSERT(Program.Add(p, "e + 2.5E5 <= 3", at) = Program.Syntax); ASSERT(at = 7);
+  ASSERT(Program.Add(p, "3e-5 <= 3", at) = Program.Syntax); ASSERT(at = 1); ASSERT(Program.Add(p, "1/2e+5 <= 3", at) = Program.Syntax); ASSERT(at = 3); ASSERT(Program.Add(p, "2e <= 3", at) = Program.Ok); ASSERT(Program.Add(p, "3 e - 5 + 2*e5 <= 1", at) = Program.Ok);
+  RefuseAll("maximize", Program.Syntax, 8); ASSERT(Program.Largest(p, "e <= 2", at) = Program.Syntax)
+END Known;
+
+PROCEDURE main(): INTEGER;
+BEGIN Known; Oracle
+RETURN 0
+END main;
+END Main.

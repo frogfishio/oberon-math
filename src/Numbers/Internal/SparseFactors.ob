@@ -1,0 +1,311 @@
+MODULE Numbers.Internal.SparseFactors;
+(* Factors of sparse matrices, for Numbers.Sparse. Not meant for clients.
+
+   Order finds an order of the columns that keeps the factors sparse, and counts
+   what they will hold. Split makes the factors L and U with exchanges of rows,
+   which any matrix that is not singular has. Count makes factors L D L' without
+   exchanges, to count the eigenvalues below a number, and says how exact that
+   is. *)
+IMPORT Math, Grid := Numbers.Internal.Grid, T := Numbers.Internal.Table, M := Numbers.Matrix, W := Numbers.Internal.Wide;
+
+CONST
+  Ok = M.Ok; Singular = M.Singular; TooLarge = M.TooLarge;
+  Unit = 1.1102230246251565E-16;        (* 2^-53 *)
+  WideUnit = 1.2621774483536189E-29;    (* 2^-96, for the arithmetic with pairs of Numbers.Internal.Wide and Grid.AddProduct *)
+  Threshold = 0.1;                      (* the diagonal is good enough as a pivot from this part of the largest on *)
+
+TYPE
+  (* The rows of a in the order "row" and its columns in the order "column" are
+     low * high. The lines of low and high are columns. low has ones on the
+     diagonal, which are its first elements, and the diagonal of high is last. *)
+  Pair* = RECORD n*: INTEGER; low*, high*: T.Table; row*, column*: Grid.Grid END;
+
+PROCEDURE Close*(VAR f: Pair);
+BEGIN T.Close(f.low); T.Close(f.high); Grid.Close(f.row); Grid.Close(f.column) END Close;
+
+(* ---- The order: the smallest degree first ----
+
+   To eliminate an unknown p ties all its neighbours to each other. Such a group
+   is kept as a list, an "element" with the number p, and not as single ties. So
+   the lists never take more room than the matrix. The next to go is one with the
+   fewest neighbours, by an estimate that is never too small.
+
+   If alike, the graph is that of a and b, where b is a turned. Else the rows of a
+   (the lines of b) tie the columns they hold, which covers any exchange of rows;
+   a long row is left out, since it would tie everything.
+
+   order becomes the numbers in their order, and fill the elements of L below the
+   diagonal if no rows are exchanged. *)
+PROCEDURE Order*(a, b: T.Table; alike: BOOLEAN; VAR order: Grid.Grid; VAR fill: INTEGER);
+VAR
+  n, i, j, k, p, e, v, d, step, stamp, top, begin, size, least, room, long, ties, kept: INTEGER;
+  from, elements, length,               (* the list of each unknown: its elements, then its single ties *)
+  list, pool, where, count,             (* the members of element e: count[e] from where[e] in pool. count < 0 if it is gone *)
+  head, next, before, degree, mark, seen, left, temp, made: Grid.Grid; makes: INTEGER;
+
+  PROCEDURE Take(i: INTEGER);                   (* out of the list of its degree *)
+  VAR p, q: INTEGER;
+  BEGIN
+    p := T.Int(before, i); q := T.Int(next, i); IF p >= 0 THEN T.SetInt(next, p, q) ELSE T.SetInt(head, T.Int(degree, i), q) END;
+    IF q >= 0 THEN T.SetInt(before, q, p) END
+  END Take;
+
+  PROCEDURE File(i, d: INTEGER);
+  VAR q: INTEGER;
+  BEGIN
+    q := T.Int(head, d); T.SetInt(degree, i, d); T.SetInt(next, i, q); T.SetInt(before, i, -1); T.SetInt(head, d, i); IF q >= 0 THEN T.SetInt(before, q, i) END;
+    IF d < least THEN least := d END
+  END File;
+
+  PROCEDURE Tidy;                               (* close the gaps of elements that are gone *)
+  VAR k, e, i, to, from, kept: INTEGER;
+  BEGIN
+    to := 0; kept := 0;
+    FOR k := 0 TO makes - 1 DO
+      e := T.Int(made, k);
+      IF T.Int(count, e) >= 0 THEN
+        from := T.Int(where, e); T.SetInt(where, e, to); T.SetInt(made, kept, e); INC(kept);
+        FOR i := 0 TO T.Int(count, e) - 1 DO T.SetInt(pool, to, T.Int(pool, from + i)); INC(to) END
+      END
+    END;
+    makes := kept; top := to
+  END Tidy;
+
+  PROCEDURE Join(v: INTEGER);
+  BEGIN IF (T.Int(mark, v) # stamp) & (v # p) THEN T.SetInt(mark, v, stamp); T.SetInt(pool, top, v); INC(top) END END Join;
+
+BEGIN
+  n := a.lines; fill := 0; long := n; IF ~alike THEN long := Math.Max(16, FLOOR(10.0 * Math.Sqrt(FLT(n)))) END;
+  T.List(from, n + 1); DEFER Grid.Close(from); T.List(elements, n); DEFER Grid.Close(elements); T.List(length, n); DEFER Grid.Close(length);
+  T.List(where, 2 * n); DEFER Grid.Close(where); T.List(count, 2 * n); DEFER Grid.Close(count); T.List(head, n + 1); DEFER Grid.Close(head); T.List(next, n); DEFER Grid.Close(next);
+  T.List(before, n); DEFER Grid.Close(before); T.List(degree, n); DEFER Grid.Close(degree); T.List(mark, n); DEFER Grid.Close(mark); T.List(seen, 2 * n); DEFER Grid.Close(seen);
+  T.List(left, 2 * n); DEFER Grid.Close(left); T.List(temp, n + 1); DEFER Grid.Close(temp); T.List(made, 2 * n); DEFER Grid.Close(made);
+  T.Fill(mark, -1); T.Fill(seen, -1); T.Fill(head, -1); T.Fill(count, -1); makes := 0; least := n; stamp := 0; top := 0; room := 0;
+  IF alike THEN                                 (* the ties of i: line i of a and of b, without i itself *)
+    FOR i := 0 TO n - 1 DO room := room + (T.First(a, i + 1) - T.First(a, i)) + (T.First(b, i + 1) - T.First(b, i)) END; T.List(list, room);
+    T.List(pool, 2 * room + n + 1); ties := 0;
+    FOR i := 0 TO n - 1 DO
+      T.SetInt(from, i, ties); T.SetInt(mark, i, i);
+      FOR k := T.First(a, i) TO T.First(a, i + 1) - 1 DO j := T.Place(a, k); IF T.Int(mark, j) # i THEN T.SetInt(mark, j, i); T.SetInt(list, ties, j); INC(ties) END END;
+      FOR k := T.First(b, i) TO T.First(b, i + 1) - 1 DO j := T.Place(b, k); IF T.Int(mark, j) # i THEN T.SetInt(mark, j, i); T.SetInt(list, ties, j); INC(ties) END END;
+      T.SetInt(length, i, ties - T.Int(from, i))
+    END;
+    FOR i := 0 TO n - 1 DO File(i, T.Int(length, i)) END
+  ELSE                                          (* row r is the element n + r *)
+    room := b.count; T.List(list, a.count); T.List(pool, 2 * room + n + 1); ties := 0;
+    FOR i := 0 TO n - 1 DO
+      size := T.First(b, i + 1) - T.First(b, i);
+      IF (size > 0) & (size <= long) THEN
+        T.SetInt(where, n + i, top); T.SetInt(count, n + i, size); T.SetInt(made, makes, n + i); INC(makes);
+        FOR k := T.First(b, i) TO T.First(b, i + 1) - 1 DO T.SetInt(pool, top, T.Place(b, k)); INC(top) END
+      END
+    END;
+    FOR i := 0 TO n - 1 DO
+      T.SetInt(from, i, ties); d := 0;
+      FOR k := T.First(a, i) TO T.First(a, i + 1) - 1 DO e := n + T.Place(a, k); IF T.Int(count, e) >= 0 THEN T.SetInt(list, ties, e); INC(ties); d := d + T.Int(count, e) - 1 END END;
+      T.SetInt(length, i, ties - T.Int(from, i)); T.SetInt(elements, i, T.Int(length, i)); File(i, Math.Min(d, n - 1))
+    END
+  END;
+  DEFER Grid.Close(list); DEFER Grid.Close(pool); stamp := n;
+  FOR step := 0 TO n - 1 DO
+    WHILE T.Int(head, least) < 0 DO INC(least) END; p := T.Int(head, least); Take(p); T.SetInt(order, step, p); INC(stamp);
+    IF top + n > pool.size THEN Tidy END;
+    begin := top;                               (* the new element: all neighbours of p *)
+    FOR k := T.Int(from, p) TO T.Int(from, p) + T.Int(length, p) - 1 DO
+      v := T.Int(list, k);
+      IF k < T.Int(from, p) + T.Int(elements, p) THEN
+        IF T.Int(count, v) >= 0 THEN FOR i := T.Int(where, v) TO T.Int(where, v) + T.Int(count, v) - 1 DO Join(T.Int(pool, i)) END; T.SetInt(count, v, -1) END
+      ELSE Join(v)
+      END
+    END;
+    size := top - begin; fill := fill + size; T.SetInt(where, p, begin); T.SetInt(count, p, size); T.SetInt(made, makes, p); INC(makes);
+    FOR j := begin TO top - 1 DO                (* how many members of the other elements lie outside the new one *)
+      i := T.Int(pool, j);
+      FOR k := T.Int(from, i) TO T.Int(from, i) + T.Int(elements, i) - 1 DO
+        e := T.Int(list, k); IF T.Int(count, e) >= 0 THEN IF T.Int(seen, e) # stamp THEN T.SetInt(seen, e, stamp); T.SetInt(left, e, T.Int(count, e)) END; T.SetInt(left, e, T.Int(left, e) - 1) END
+      END
+    END;
+    FOR j := begin TO top - 1 DO
+      i := T.Int(pool, j); kept := 0; d := size - 1;
+      FOR k := T.Int(from, i) TO T.Int(from, i) + T.Int(elements, i) - 1 DO
+        e := T.Int(list, k); IF T.Int(count, e) >= 0 THEN IF T.Int(left, e) > 0 THEN T.SetInt(temp, kept, e); INC(kept); d := d + T.Int(left, e) ELSE T.SetInt(count, e, -1) END END          (* one inside the new element adds nothing *)
+      END;
+      T.SetInt(temp, kept, p); INC(kept); v := kept;
+      FOR k := T.Int(from, i) + T.Int(elements, i) TO T.Int(from, i) + T.Int(length, i) - 1 DO
+        e := T.Int(list, k); IF (e # p) & (T.Int(mark, e) # stamp) THEN T.SetInt(temp, kept, e); INC(kept); INC(d) END
+      END;
+      Take(i); File(i, Math.Min(Math.Min(d, n - step - 2), T.Int(degree, i) + size - 1));
+      FOR k := 0 TO kept - 1 DO T.SetInt(list, T.Int(from, i) + k, T.Int(temp, k)) END; T.SetInt(elements, i, v); T.SetInt(length, i, kept)
+    END;
+  END
+END Order;
+
+(* ---- L and U ----
+
+   One column after the other (Gilbert and Peierls). Which elements of a column
+   can differ from 0 is found first, by following the columns of L, so the work is
+   that of the products alone. The lines of a are columns, and their values
+   should be near 1. Singular if a column has no pivot left. Unfinished if both
+   factors would have more than limit elements, checked before memory is taken, and
+   TooLarge if one of them does not fit in a table, NoMemory if there is not enough. *)
+PROCEDURE Split*(a: T.Table; order: Grid.Grid; limit: INTEGER; VAR f: Pair): INTEGER;
+VAR
+  n, k, i, j, p, q, c, top, depth, last, pivot, status: INTEGER; x, most, d: REAL; found: BOOLEAN;
+  work, inverse, mark, reach, path, at: Grid.Grid;
+BEGIN
+  n := a.lines; status := Ok; f.n := n; k := Math.Min(limit, 2 * a.count + 16); T.Open(f.low, n, n, k); T.Open(f.high, n, n, k); T.List(f.row, n); T.List(f.column, n);
+  T.List(work, n); DEFER Grid.Close(work); T.List(inverse, n); DEFER Grid.Close(inverse); T.List(mark, n); DEFER Grid.Close(mark);
+  T.List(reach, n); DEFER Grid.Close(reach); T.List(path, n); DEFER Grid.Close(path); T.List(at, n); DEFER Grid.Close(at);
+  T.Fill(inverse, -1); T.Fill(mark, -1); k := 0;
+  WHILE (k < n) & (status = Ok) DO
+    c := T.Int(order, k); T.SetInt(f.column, k, c); top := n;
+    FOR q := T.First(a, c) TO T.First(a, c + 1) - 1 DO  (* what can be reached from each element, the last found first *)
+      i := T.Place(a, q);
+      IF T.Int(mark, i) # k THEN
+        depth := 0; T.SetInt(path, 0, i); T.SetInt(mark, i, k); T.SetInt(at, 0, 1);
+        WHILE depth >= 0 DO
+          i := T.Int(path, depth); j := T.Int(inverse, i); found := FALSE;
+          IF j >= 0 THEN
+            p := T.First(f.low, j) + T.Int(at, depth);
+            last := T.First(f.low, j + 1); p := Grid.Other(f.low.place, p, last, mark, FLT(k));
+            IF p < last THEN i := T.Place(f.low, p); INC(p); found := TRUE; T.SetInt(mark, i, k); T.SetInt(at, depth, p - T.First(f.low, j)); INC(depth); T.SetInt(path, depth, i); T.SetInt(at, depth, 1) END
+          END;
+          IF ~found THEN DEC(top); T.SetInt(reach, top, T.Int(path, depth)); DEC(depth) END
+        END
+      END
+    END;
+    FOR p := top TO n - 1 DO T.SetAt(work, T.Int(reach, p), 0.0) END;
+    FOR q := T.First(a, c) TO T.First(a, c + 1) - 1 DO T.SetAt(work, T.Place(a, q), T.Value(a, q)) END;
+    pivot := -1; most := 0.0;
+    FOR p := top TO n - 1 DO
+      i := T.Int(reach, p); j := T.Int(inverse, i); x := T.At(work, i);
+      IF j < 0 THEN IF ABS(x) > most THEN most := ABS(x); pivot := i END
+      ELSIF x # 0.0 THEN Grid.Scatter(f.low.place, f.low.value, T.First(f.low, j) + 1, T.First(f.low, j + 1), -x, work)
+      END
+    END;
+    IF (pivot < 0) OR ~Math.IsFinite(most) THEN status := Singular
+    ELSE
+      IF (T.Int(mark, c) = k) & (T.Int(inverse, c) < 0) THEN IF ABS(T.At(work, c)) >= Threshold * most THEN pivot := c END END;
+      p := 1; q := 1;                           (* what this column adds to low and to high *)
+      FOR j := top TO n - 1 DO i := T.Int(reach, j); IF (T.At(work, i) # 0.0) & (i # pivot) THEN IF T.Int(inverse, i) >= 0 THEN INC(q) ELSE INC(p) END END END;
+      IF f.low.count + p + f.high.count + q > limit THEN status := M.Unfinished ELSIF ~T.Room(f.low, p, limit) THEN status := T.Refusal(f.low, p, limit) ELSIF ~T.Room(f.high, q, limit) THEN status := T.Refusal(f.high, q, limit) END
+    END;
+    IF status = Ok THEN
+      d := T.At(work, pivot); T.Add(f.low, pivot, 1.0); T.SetInt(inverse, pivot, k); T.SetInt(f.row, k, pivot);
+      FOR p := top TO n - 1 DO
+        i := T.Int(reach, p); j := T.Int(inverse, i); x := T.At(work, i);
+        IF (x # 0.0) & (i # pivot) THEN IF j >= 0 THEN T.Add(f.high, j, x) ELSE T.Add(f.low, i, x / d) END END
+      END;
+      T.Add(f.high, k, d); T.EndLine(f.low, k); T.EndLine(f.high, k)
+    END;
+    INC(k)
+  END;
+  IF status = Ok THEN FOR p := 0 TO f.low.count - 1 DO T.SetInt(f.low.place, p, T.Int(inverse, T.Place(f.low, p))) END ELSE Close(f) END
+RETURN status
+END Split;
+
+(* x := the solution of a * x = x, or with turned that of a turned. *)
+PROCEDURE Solve*(f: Pair; turned: BOOLEAN; VAR x: Grid.Grid);
+VAR y: Grid.Grid; k: INTEGER; s: REAL;
+BEGIN
+  T.List(y, f.n); DEFER Grid.Close(y);
+  IF turned THEN
+    FOR k := 0 TO f.n - 1 DO T.SetAt(y, k, T.At(x, T.Int(f.column, k))) END;
+    FOR k := 0 TO f.n - 1 DO
+      s := T.At(y, k); Grid.Gather(f.high.place, f.high.value, T.First(f.high, k), T.First(f.high, k + 1) - 1, -1.0, y, s);
+      T.SetAt(y, k, s / T.Value(f.high, T.First(f.high, k + 1) - 1))
+    END;
+    FOR k := f.n - 1 TO 0 BY -1 DO
+      s := T.At(y, k); Grid.Gather(f.low.place, f.low.value, T.First(f.low, k) + 1, T.First(f.low, k + 1), -1.0, y, s); T.SetAt(y, k, s)
+    END;
+    FOR k := 0 TO f.n - 1 DO T.SetAt(x, T.Int(f.row, k), T.At(y, k)) END
+  ELSE
+    FOR k := 0 TO f.n - 1 DO T.SetAt(y, k, T.At(x, T.Int(f.row, k))) END;
+    FOR k := 0 TO f.n - 1 DO
+      s := T.At(y, k); IF s # 0.0 THEN Grid.Scatter(f.low.place, f.low.value, T.First(f.low, k) + 1, T.First(f.low, k + 1), -s, y) END
+    END;
+    FOR k := f.n - 1 TO 0 BY -1 DO
+      s := T.At(y, k) / T.Value(f.high, T.First(f.high, k + 1) - 1); T.SetAt(y, k, s);
+      IF s # 0.0 THEN Grid.Scatter(f.high.place, f.high.value, T.First(f.high, k), T.First(f.high, k + 1) - 1, -s, y) END
+    END;
+    FOR k := 0 TO f.n - 1 DO T.SetAt(x, T.Int(f.column, k), T.At(y, k)) END
+  END
+END Solve;
+
+(* ---- Counting eigenvalues ----
+
+   If a - at = L D L', then D has as many negative elements as a has eigenvalues
+   below at (Sylvester). The rounded factors belong exactly to a matrix that
+   differs from a - at by some E. The largest row sum of E is at most doubt, and
+   no eigenvalue moves by more than that. So below is at least the number of
+   eigenvalues below at - doubt, and at most the number below at + doubt. doubt
+   is worked out from the factors, and grows if a pivot is small: there are no
+   exchanges here. A pivot is small wherever a part of a has an eigenvalue near at. With
+   wide all is done with about 32 digits, so that at may be as close to an eigenvalue as
+   1.0E-11 of the largest and doubt is still far less. That takes twice the room, and much
+   longer.
+
+   a must be symmetric. Singular if a pivot is 0. TooLarge if the factor has more
+   than limit elements, or half of it with wide. They are counted before room is taken. *)
+PROCEDURE Count*(a: T.Table; order: Grid.Grid; at: REAL; wide: BOOLEAN; limit: INTEGER; VAR below: INTEGER; VAR doubt: REAL): INTEGER;
+VAR
+  n, i, j, k, p, q, top, len, total, widest, extra, status: INTEGER; x, y, most: REAL; u, v, s: W.Real;
+  place, parent, flag, used, path, work, d, start, rows, values, sums, workLow, dLow, low: Grid.Grid;
+BEGIN
+  n := a.lines; status := Ok; total := 0; widest := 0; most := 0.0; below := 0;
+  T.List(place, n); DEFER Grid.Close(place); T.List(parent, n); DEFER Grid.Close(parent); T.List(flag, n); DEFER Grid.Close(flag); T.List(used, n); DEFER Grid.Close(used);
+  T.List(path, n); DEFER Grid.Close(path); T.List(work, n); DEFER Grid.Close(work); T.List(d, n); DEFER Grid.Close(d); T.List(start, n + 1); DEFER Grid.Close(start); T.List(sums, n); DEFER Grid.Close(sums);
+  FOR k := 0 TO n - 1 DO T.SetInt(place, T.Int(order, k), k) END; T.Fill(parent, -1); T.Fill(flag, -1);
+  FOR k := 0 TO n - 1 DO
+    T.SetInt(flag, k, k); len := 0;
+    FOR q := T.First(a, T.Int(order, k)) TO T.First(a, T.Int(order, k) + 1) - 1 DO
+      i := T.Int(place, T.Place(a, q));
+      IF i < k THEN WHILE T.Int(flag, i) # k DO IF T.Int(parent, i) < 0 THEN T.SetInt(parent, i, k) END; T.SetInt(used, i, T.Int(used, i) + 1); INC(total); INC(len); T.SetInt(flag, i, k); i := T.Int(parent, i) END END
+    END;
+    IF len > widest THEN widest := len END
+  END;
+  IF wide THEN extra := 2 ELSE extra := 1 END;  (* LIMITS.md#counts-of-the-method *)
+  IF total > Math.Min(limit, T.MaxCells) DIV extra THEN status := TooLarge
+  ELSIF ~Grid.Room(2 * extra * total) THEN status := M.NoMemory
+  ELSE
+    T.List(rows, total); DEFER Grid.Close(rows); T.List(values, total); DEFER Grid.Close(values);
+    T.List(low, (extra - 1) * total); DEFER Grid.Close(low); T.List(workLow, (extra - 1) * n); DEFER Grid.Close(workLow); T.List(dLow, (extra - 1) * n); DEFER Grid.Close(dLow);
+    p := 0; FOR k := 0 TO n - 1 DO T.SetInt(start, k, p); p := p + T.Int(used, k); T.SetInt(used, k, 0) END; T.SetInt(start, n, p); T.Fill(flag, -1); k := 0;
+    WHILE (k < n) & (status = Ok) DO
+      top := n; T.SetInt(flag, k, k); T.SetAt(work, k, 0.0);
+      FOR q := T.First(a, T.Int(order, k)) TO T.First(a, T.Int(order, k) + 1) - 1 DO
+        i := T.Int(place, T.Place(a, q));
+        IF i <= k THEN
+          T.SetAt(work, i, T.At(work, i) + T.Value(a, q)); len := 0; j := i;
+          WHILE T.Int(flag, j) # k DO T.SetInt(path, len, j); INC(len); T.SetInt(flag, j, k); j := T.Int(parent, j) END;
+          WHILE len > 0 DO DEC(len); DEC(top); T.SetInt(path, top, T.Int(path, len)) END
+        END
+      END;
+      W.Sum(T.At(work, k), -at, u); x := T.At(work, k) - at; T.SetAt(work, k, 0.0);
+      FOR q := top TO n - 1 DO
+        i := T.Int(path, q); y := T.At(work, i); T.SetAt(work, i, 0.0); p := T.Int(start, i) + T.Int(used, i);
+        IF wide THEN
+          W.Set(y, T.At(workLow, i), v); T.SetAt(workLow, i, 0.0); Grid.WideScatter(rows, values, low, T.Int(start, i), p, -v.hi, -v.lo, work, workLow);
+          W.Set(T.At(d, i), T.At(dLow, i), s); W.Divide(v, s, s); T.SetAt(values, p, s.hi); T.SetAt(low, p, s.lo); W.Multiply(s, v, s); W.Subtract(u, s, u)
+        ELSE
+          Grid.Scatter(rows, values, T.Int(start, i), p, -y, work); T.SetAt(values, p, y / T.At(d, i)); x := x - y / T.At(d, i) * y
+        END;
+        T.SetInt(rows, p, k); T.SetInt(used, i, T.Int(used, i) + 1)
+      END;
+      IF wide THEN x := u.hi; T.SetAt(dLow, k, u.lo); T.SetAt(workLow, k, 0.0) END;
+      T.SetAt(d, k, x); IF x < 0.0 THEN INC(below) END; IF (x = 0.0) OR ~Math.IsFinite(x) THEN status := Singular END; INC(k)
+    END;
+    IF status = Ok THEN                         (* the row sums of |L| |D| |L'| *)
+      FOR k := 0 TO n - 1 DO x := 1.0; FOR p := T.Int(start, k) TO T.Int(start, k + 1) - 1 DO x := x + ABS(T.At(values, p)) END; T.SetAt(work, k, x * ABS(T.At(d, k))); T.SetAt(sums, k, 0.0) END;
+      FOR k := 0 TO n - 1 DO
+        x := T.At(work, k); T.SetAt(sums, k, T.At(sums, k) + x);
+        FOR p := T.Int(start, k) TO T.Int(start, k + 1) - 1 DO i := T.Int(rows, p); T.SetAt(sums, i, T.At(sums, i) + ABS(T.At(values, p)) * x) END
+      END;
+      FOR k := 0 TO n - 1 DO IF T.At(sums, k) > most THEN most := T.At(sums, k) END END;
+      IF wide THEN x := WideUnit ELSE x := Unit END; doubt := 2.0 * FLT(widest + 4) * x * (most + ABS(at)); IF ~Math.IsFinite(doubt) THEN status := Singular END
+    END
+  END
+RETURN status
+END Count;
+
+END Numbers.Internal.SparseFactors.

@@ -1,0 +1,22 @@
+- 0
+0 1 Numbers.Samples.Summarize: a 3 by 2 matrix is not a vector, take a column first: Matrix.Column
+1 1 Numbers.Samples.Mean: a 3 by 2 matrix is not a vector, take a column first: Matrix.Column
+2 1 Numbers.Samples.SampleVariance: a 3 by 2 matrix is not a vector, take a column first: Matrix.Column
+3 1 Numbers.Samples.PopulationVariance: a 3 by 2 matrix is not a vector, take a column first: Matrix.Column
+4 1 Numbers.Samples.SampleDeviation: a 3 by 2 matrix is not a vector, take a column first: Matrix.Column
+5 1 Numbers.Samples.PopulationDeviation: a 3 by 2 matrix is not a vector, take a column first: Matrix.Column
+6 1 Numbers.Samples.Quantile: a 3 by 2 matrix is not a vector, take a column first: Matrix.Column
+7 1 Numbers.Samples.Median: a 3 by 2 matrix is not a vector, take a column first: Matrix.Column
+8 1 Numbers.Samples.Sort: a 3 by 2 matrix is not a vector, take a column first: Matrix.Column
+9 1 Numbers.Samples.SortedQuantile: a 3 by 2 matrix is not a vector, take a column first: Matrix.Column
+10 1 Numbers.Samples.Histogram: a 3 by 2 matrix is not a vector, take a column first: Matrix.Column
+11 1 Numbers.Samples.SummarizePairs: a 3 by 2 matrix is not a vector, take a column first: Matrix.Column
+12 1 Numbers.Samples.SampleCovariance: a 3 by 2 matrix is not a vector, take a column first: Matrix.Column
+13 1 Numbers.Samples.PopulationCovariance: a 3 by 2 matrix is not a vector, take a column first: Matrix.Column
+14 1 Numbers.Samples.Correlation: a 3 by 2 matrix is not a vector, take a column first: Matrix.Column
+15 1 Numbers.Samples.FitLine: a 3 by 2 matrix is not a vector, take a column first: Matrix.Column
+16 1 Numbers.Samples.SummarizePairs: x has 6 values and y has 4
+17 1 Numbers.Samples.SampleCovariance: x has 6 values and y has 4
+18 1 Numbers.Samples.PopulationCovariance: x has 6 values and y has 4
+19 1 Numbers.Samples.Correlation: x has 6 values and y has 4
+20 1 Numbers.Samples.FitLine: x has 6 values and y has 4

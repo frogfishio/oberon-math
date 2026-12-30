@@ -1,0 +1,93 @@
+MODULE Main;
+(* Matrices as plain values: read, change, multiply, solve, fit,
+   find eigenvalues, transform, find a minimum, and a large sparse system. *)
+IMPORT Math, Words := Numbers.Text, M := Numbers.Matrix, L := Numbers.Linear, S := Numbers.Spectrum, FFT := Numbers.FFT, Fitting := Numbers.Fitting, Minimum := Numbers.Minimum, Sparse := Numbers.Sparse, Text, IO, C := IO.Console;
+
+VAR errorAt: INTEGER;
+
+PROCEDURE Show(label, text: STRING);
+BEGIN ASSERT(C.PrintLine(label + text) = IO.Ok) END Show;
+
+PROCEDURE Cooling(t: REAL; p: ARRAY OF REAL): REAL;
+RETURN 20.0 + p[0] * Math.Exp(-p[1] * t)
+END Cooling;
+
+PROCEDURE Valley(x: ARRAY OF REAL): REAL;
+RETURN 100.0 * (x[1] - x[0] * x[0]) * (x[1] - x[0] * x[0]) + (1.0 - x[0]) * (1.0 - x[0])
+END Valley;
+
+(* A heated plate: 100 by 100 points inside cold edges, which makes 10000 equations.
+   Only the 5 elements in a row that are not 0 are stored. *)
+PROCEDURE Plate;
+CONST N = 100;
+VAR list: Sparse.Triplets; plate: Sparse.Matrix; heat: M.Matrix; answer: Sparse.Answer; modes: Sparse.Pairs; i, j, p, status: INTEGER;
+BEGIN
+  Sparse.Start(N * N, N * N, list); M.Zero(N * N, 1, heat);
+  FOR i := 0 TO N - 1 DO
+    FOR j := 0 TO N - 1 DO
+      p := i * N + j; Sparse.Add(list, p, p, 4.0); M.SetItem(heat, p, 0.001);
+      IF i > 0 THEN Sparse.Add(list, p, p - N, -1.0); Sparse.Add(list, p - N, p, -1.0) END;
+      IF j > 0 THEN Sparse.Add(list, p, p - 1, -1.0); Sparse.Add(list, p - 1, p, -1.0) END
+    END
+  END;
+  ASSERT(Sparse.Finish(list, plate) = M.Ok); Show("elements that are not 0: ", Text.FromInt(Sparse.Count(plate)));
+  status := Sparse.Solve(plate, heat, answer); Show("", Sparse.Report(answer));
+  Show("in the middle: ", M.Number(M.Item(answer.x, N * N DIV 2 + N DIV 2)));
+
+  (* Its slowest ways to cool. The second and the third are equal. *)
+  status := Sparse.Lowest(plate, 4, modes); Show("", Sparse.ReportPairs(modes))
+END Plate;
+
+PROCEDURE main(): INTEGER;
+VAR a, b, x, hours, heat: M.Matrix; fit: Fitting.Fit; point: Minimum.Point; i, status: INTEGER;
+BEGIN
+  (* Three equations. A semicolon ends a row. *)
+  ASSERT(M.Parse("4 -2 1; -2 4 -2; 1 -2 4", a, errorAt) = M.Ok);
+  ASSERT(M.Parse("11; -16; 17", b, errorAt) = M.Ok);
+  status := L.Solve(a, b, x);
+  Show("Solve: ", Words.Describe(status));
+  Show("x = ", M.Format(x));
+  Show("determinant = ", Text.FromReal(L.Determinant(a)));
+
+  (* A matrix is a value: b becomes a copy, and nothing is closed. *)
+  b := a; M.Set(b, 0, 0, 5.0);
+  M.Multiply(a, b, b);
+  Show("a * b =\n", M.Layout(b, 1));
+
+  (* Fit a line to five readings. *)
+  M.Zero(5, 2, hours);
+  FOR i := 0 TO 4 DO M.Set(hours, i, 0, 1.0); M.Set(hours, i, 1, FLT(i)) END;
+  ASSERT(M.Parse("20.1; 21.9; 24.2; 25.8; 28.0", heat, errorAt) = M.Ok);
+  ASSERT(L.LeastSquares(hours, heat, x) = M.Ok);
+  Show("heat = ", Text.FromReal(M.Item(x, 0)) + " + " + Text.FromReal(M.Item(x, 1)) + " * hours");
+
+  (* a * vectors = vectors * the diagonal matrix of values *)
+  ASSERT(M.Parse("2 1; 1 2", a, errorAt) = M.Ok); ASSERT(S.Symmetric(a, x, b) = M.Ok);
+  Show("eigenvalues = ", M.Format(x));
+
+  (* (1 + 2 t + 3 t^2) (4 + 5 t), and a spectrum: a row for each frequency *)
+  ASSERT(M.Parse("1; 2; 3", a, errorAt) = M.Ok); ASSERT(M.Parse("4; 5", b, errorAt) = M.Ok);
+  ASSERT(FFT.Convolve(a, b, x) = M.Ok); Show("product = ", M.Format(x));
+  ASSERT(M.Parse("0; 1; 0; -1", a, errorAt) = M.Ok); ASSERT(FFT.Forward(a, x) = M.Ok);
+  Show("spectrum = ", M.Format(x));
+
+  (* No answer is a status, and x stays as it was. *)
+  ASSERT(M.Parse("1 2 3; 4 5 6; 7 8 9", a, errorAt) = M.Ok); ASSERT(M.Parse("1; 2; 4", b, errorAt) = M.Ok);
+  status := L.Solve(a, b, x);
+  Show("Solve: ", Words.Describe(status));
+  Show("condition about ", Text.FromReal(L.Condition(a)));
+
+  (* A cup of tea cools down to 20 degrees: how hot was it, and how fast is it?
+     Report also prints uncertainties that are not known. *)
+  ASSERT(M.Parse("0; 5; 10; 20; 40", hours, errorAt) = M.Ok); ASSERT(M.Parse("84.8; 70.6; 59.2; 44.1; 28.9", heat, errorAt) = M.Ok); ASSERT(M.Parse("50; 0.1", a, errorAt) = M.Ok);
+  status := Fitting.Curve(Cooling, hours, heat, a, fit); Show("", Fitting.Report(fit));
+  (* Three readings at the same time say how hot it was then, not how fast it cools *)
+  ASSERT(M.Parse("0; 0; 0", hours, errorAt) = M.Ok); ASSERT(M.Parse("84.8; 85.1; 84.7", heat, errorAt) = M.Ok);
+  status := Fitting.Curve(Cooling, hours, heat, a, fit); Show(Words.Describe(status) + "\n", Fitting.Report(fit));
+
+  (* The lowest point of a curved valley *)
+  ASSERT(M.Parse("-1.2; 1", a, errorAt) = M.Ok); status := Minimum.Near(Valley, a, point); Show("", Minimum.Report(point));
+  Plate
+RETURN 0
+END main;
+END Main.

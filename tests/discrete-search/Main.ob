@@ -1,0 +1,149 @@
+(* The program of docs/DISCRETE.md, examples/cases/src/Search.ob, with every state its file can be in and every answer it can get, and
+   Cases.Step for itself. NoMemory is in discrete-memory, and a checker that gives up in discrete-crowded, for it needs a changed library. *)
+MODULE Main;
+IMPORT Search, F := Numbers.Formula, Cases := Numbers.Cases, SAT := Numbers.SAT, Proof := Numbers.Proof, List := Numbers.List, Bits := Numbers.BitSet,
+  Files := IO.Files, IO, Text;
+
+CONST File = "search.txt"; Many = 1000000;
+
+VAR limits: SAT.Limits; one, proof: STRING; at: INTEGER;
+
+PROCEDURE Pigeons(holes: INTEGER; VAR f: F.Formula);
+VAR i, j: INTEGER; group: List.List; new: F.Formula;
+BEGIN
+  F.Declare(new, holes * (holes + 1));
+  FOR i := 0 TO holes DO List.Clear(group); FOR j := 1 TO holes DO List.Add(group, i * holes + j) END; F.Clause(new, group) END;
+  FOR j := 1 TO holes DO List.Clear(group); FOR i := 0 TO holes DO List.Add(group, i * holes + j) END; F.AtMostOne(new, group) END;
+  f := new
+END Pigeons;
+
+PROCEDURE Read(): STRING;
+VAR text: STRING; report: Files.Report;
+BEGIN text := ""; ASSERT(Files.ReadText(File, 100000000, text, report) = IO.Ok)
+RETURN text
+END Read;
+
+PROCEDURE Write(text: STRING);
+VAR report: Files.Report;
+BEGIN ASSERT(Files.WriteText(File, text, report) = IO.Ok)
+END Write;
+
+PROCEDURE Remove;
+VAR why: INTEGER;
+BEGIN ASSERT(Files.Remove(File, why) = IO.Ok)
+END Remove;
+
+PROCEDURE Piece(text: STRING; from, end: INTEGER): STRING;
+VAR part: STRING; i: INTEGER;
+BEGIN part := ""; FOR i := from TO end - 1 DO part := part + STR(text[i]) END
+RETURN part
+END Piece;
+
+(* The program ends with the same record and the same proof, whatever part of the record was there. *)
+PROCEDURE Same(f: F.Formula; split: List.List);
+VAR run: Cases.Run;
+BEGIN
+  ASSERT(Search.Solve(f, split, File, limits, Many, run) = Cases.Unsatisfiable);
+  ASSERT(Read() = one); ASSERT(Cases.FullProof(run) = proof)
+END Same;
+
+(* It stops with this status, and the file is as it was. *)
+PROCEDURE Stops(f: F.Formula; split: List.List; text: STRING; status: INTEGER);
+VAR run: Cases.Run;
+BEGIN Write(text); ASSERT(Search.Solve(f, split, File, limits, Many, run) = status); ASSERT(Read() = text); ASSERT(Cases.Finished(run) = 0)
+END Stops;
+
+(* Small limits, so that cases are divided and the last question needs more. *)
+PROCEDURE Starts(f: F.Formula; split: List.List);
+VAR run: Cases.Run; cut: INTEGER;
+BEGIN
+  ASSERT(Search.Solve(f, split, File, limits, Many, run) = Cases.Unsatisfiable);                      (* no file *)
+  one := Read(); proof := Cases.FullProof(run); ASSERT(one = Cases.Record(run)); ASSERT(Proof.Check(f, proof, at) = Proof.Ok);
+  ASSERT(Text.Contains(one, "\ndivide "));
+  Same(f, split); Write(""); Same(f, split);                                                      (* the whole record, and an empty file *)
+  cut := 1; WHILE cut < LEN(one) DO Write(Piece(one, 0, cut)); Same(f, split); INC(cut, 37) END      (* a crash while it was written *)
+END Starts;
+
+(* The program dies after a turn, once before the file is written and once behind it. Each time it starts anew from the file, with the first limits. *)
+PROCEDURE Turns(f: F.Formula; split: List.List);
+VAR run, before: Cases.Run; allowed: SAT.Limits; file: STRING; status, turns, open: INTEGER;
+BEGIN
+  Cases.Start(f, split, run); file := Cases.Record(run); turns := 0;
+  REPEAT
+    Cases.Start(f, split, before); ASSERT(Cases.Resume(before, file, at) = Cases.Ok); ASSERT(Cases.Record(before) = file);
+    allowed := limits; run := before; status := Cases.Step(run, allowed, Many); INC(turns);                    (* lost *)
+    Cases.Start(f, split, before); ASSERT(Cases.Resume(before, file, at) = Cases.Ok);
+    allowed := limits; run := before; status := Cases.Step(run, allowed, Many);
+    WHILE (status = Cases.Ok) & (Cases.Record(run) = file) DO status := Cases.Step(run, allowed, Many) END;     (* more was allowed, which no record says *)
+    open := Cases.Open(run); file := Cases.Record(run); Write(file);
+    Cases.Start(f, split, before); ASSERT(Cases.Resume(before, file, at) = Cases.Ok); ASSERT((Cases.Open(before) = open) & (Cases.Finished(before) = Cases.Finished(run)));
+    Same(f, split)
+  UNTIL status # Cases.Ok;
+  ASSERT(status = Cases.Unsatisfiable); ASSERT(file = one); ASSERT(turns > 20)
+END Turns;
+
+(* A file that is no text cannot be read. It is not taken for an empty one, and stays. *)
+PROCEDURE Spoiled(f: F.Formula; split: List.List);
+VAR file: Files.File; bytes: ARRAY 2 OF BYTE; all: BYTES; count: INTEGER; report: Files.Report; run: Cases.Run;
+BEGIN
+  bytes[0] := 255; bytes[1] := 254; Remove; ASSERT(Files.Create(file, File) = IO.Ok); ASSERT(Files.WriteAll(file, bytes, count) = IO.Ok); ASSERT(Files.Close(file) = IO.Ok);
+  ASSERT(Search.Solve(f, split, File, limits, Many, run) = Search.FileFailed); ASSERT(Files.ReadAll(File, 100, all, report) = IO.Ok); ASSERT(LEN(all) = 2)
+END Spoiled;
+
+PROCEDURE Others(f: F.Formula; split: List.List);
+VAR g, h, m: F.Formula; run: Cases.Run; none: List.List; model: Bits.Set; i: INTEGER;
+BEGIN
+  (* not a record of this formula, or a wrong one *)
+  Pigeons(3, g); Stops(g, none, one, Cases.Foreign); Stops(f, split, "my letters\n", Cases.Foreign);
+  i := LEN(one) - LEN("0\nend\n"); ASSERT(Piece(one, i, LEN(one)) = "0\nend\n"); Stops(f, split, Piece(one, 0, i) + "x" + Piece(one, i + 1, LEN(one)), Cases.Corrupt);
+  (* too large for the checker *)
+  F.Declare(h, 67108864); F.Require(h, 1); F.Require(h, -1); Cases.Start(h, none, run); Stops(h, none, Cases.Record(run) + "case 0\n0\nend\n", Cases.TooLarge);
+  (* a model, and once more from the file *)
+  Remove; F.Either(m, 1, 2);
+  FOR i := 1 TO 2 DO
+    ASSERT(Search.Solve(m, none, File, limits, Many, run) = Cases.Satisfiable); Cases.Model(run, model); ASSERT(F.Satisfied(m, model)); ASSERT(Text.Contains(Read(), "\nmodel "))
+  END;
+  (* too little allowed for the last question. The file has every case, and with more allowed it goes on to the same end *)
+  Remove; ASSERT(Search.Solve(f, split, File, limits, 1, run) = Cases.LastUnfinished); ASSERT(Cases.Open(run) = 0); ASSERT(Read() = Cases.Record(run)); Same(f, split);
+  Spoiled(f, split);
+  (* files that cannot be read or written *)
+  ASSERT(Search.Solve(f, split, ".", limits, Many, run) = Search.FileFailed);
+  ASSERT(Search.Solve(f, split, "nowhere/search.txt", limits, Many, run) = Search.FileFailed); ASSERT(Cases.Finished(run) = 0)
+END Others;
+
+(* One turn at the last question with these limits: the answer, and the conflicts that are allowed afterwards. *)
+PROCEDURE Raises(last: Cases.Run; conflicts, most, status, after: INTEGER);
+VAR run: Cases.Run; allowed: SAT.Limits; record: STRING;
+BEGIN
+  run := last; SAT.Defaults(allowed); allowed.conflicts := conflicts; record := Cases.Record(run);
+  ASSERT(Cases.Step(run, allowed, most) = status); ASSERT(allowed.conflicts = after); ASSERT(allowed.proofLength = 200000000); ASSERT(Cases.Record(run) = record)
+END Raises;
+
+PROCEDURE Steps;
+VAR f, small: F.Formula; run: Cases.Run; split: List.List; allowed: SAT.Limits; status, turns, i: INTEGER;
+BEGIN
+  Pigeons(6, f); Cases.Busiest(f, 6, split); Cases.Start(f, split, run); SAT.Defaults(allowed); allowed.conflicts := 5; turns := 0;
+  REPEAT status := Cases.Step(run, allowed, 5); INC(turns); ASSERT(turns < 2000) UNTIL status # Cases.Ok;       (* 5 is the most, so it ends *)
+  ASSERT(status = Cases.LastUnfinished); ASSERT(Cases.Open(run) = 0); ASSERT(allowed.conflicts = 5);
+  Raises(run, 0, Many, Cases.Ok, 100); Raises(run, -7, Many, Cases.Ok, 100); Raises(run, 60, Many, Cases.Ok, 160);               (* at least 100 more *)
+  Raises(run, 150, Many, Cases.Ok, 300); Raises(run, 0, 9223372036854775807, Cases.Ok, 100);                                           (* twice as many *)
+  Raises(run, 150, 299, Cases.Ok, 299); Raises(run, 5, 6, Cases.Ok, 6); Raises(run, 6, 6, Cases.LastUnfinished, 6);              (* up to most *)
+  Raises(run, 7, 6, Cases.LastUnfinished, 7); Raises(run, 5, 0, Cases.LastUnfinished, 5); Raises(run, -5, -1, Cases.LastUnfinished, -5); Raises(run, -5, 0, Cases.LastUnfinished, -5);
+  (* it is the proof that gets too long, and no conflicts help *)
+  SAT.Defaults(allowed); allowed.proofLength := 500; ASSERT(Cases.Step(run, allowed, 9223372036854775807) = Cases.LastUnfinished); ASSERT((allowed.conflicts = 1000000) & (allowed.proofLength = 500));
+  SAT.Defaults(allowed); ASSERT(Cases.Step(run, allowed, 0) = Cases.Unsatisfiable); ASSERT(Cases.Step(run, allowed, 0) = Cases.Unsatisfiable);
+  (* no proof is allowed at all: a case is divided until nothing has to be learnt. Variable 3 occurs most often, and 4 in no clause *)
+  F.Declare(small, 4); FOR i := 1 TO 2 DO F.Either(small, i, 3); F.Either(small, i, -3); F.Either(small, -i, 3) END; F.Either(small, -1, -3);
+  List.Clear(split); Cases.Start(small, split, run); allowed.proofLength := 0; turns := 0;
+  REPEAT status := Cases.Step(run, allowed, Many); INC(turns); ASSERT(turns < 99) UNTIL status # Cases.Ok;
+  ASSERT(status = Cases.LastUnfinished); ASSERT(Text.Contains(Cases.Record(run), "split 0\ndivide 3 0\n")); ASSERT(~Text.Contains(Cases.Record(run), "divide 4"))
+END Steps;
+
+PROCEDURE main(): INTEGER;
+VAR f: F.Formula; split: List.List;
+BEGIN
+  SAT.Defaults(limits); limits.conflicts := 2; Pigeons(4, f); Cases.Busiest(f, 3, split);
+  Steps; Starts(f, split); Turns(f, split); Others(f, split); Remove
+RETURN 0
+END main;
+END Main.

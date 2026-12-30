@@ -1,0 +1,61 @@
+MODULE Main;
+(* What does not fit into the memory is NoMemory, and the results stay as they were.
+   tests/memory.sh starts the program with 3 GB of address space and says so with the argument
+   "limited". For Linux only: macOS knows no such limit and promises more memory than there is.
+   Without the limit nothing can be checked, so without the argument the program fails. *)
+IMPORT M := Numbers.Matrix, L := Numbers.Linear, Spectrum := Numbers.Spectrum, FFT := Numbers.FFT, P := Numbers.Polynomial, I := Numbers.Interpolation, S := Numbers.Sparse, Fitting := Numbers.Fitting, Tests := Numbers.SampleTests, T := Numbers.Tests, F := Numbers.Functions,
+  Process, IO, C := IO.Console;
+
+TYPE Block = POINTER TO RECORD next: Block; fill: ARRAY 1048576 OF REAL END;
+
+VAR errorAt: INTEGER; many: ARRAY 1000000 OF REAL;
+
+PROCEDURE Nothing(k: INTEGER; p: ARRAY OF REAL; VAR c: F.Context): REAL;
+RETURN 0.0
+END Nothing;
+
+(* All memory is taken in blocks of 8 MB, and no such block is left for a copy of the samples. *)
+PROCEDURE Full;
+VAR blocks, b: Block; v: M.Matrix; r: T.Result; low, middle, high: REAL; i: INTEGER;
+BEGIN
+  FOR i := 0 TO LEN(many) - 1 DO many[i] := FLT(i MOD 1000) END; M.Zero(LEN(many), 1, v); blocks := NIL;
+  REPEAT NEW(b); IF b # NIL THEN b.next := blocks; blocks := b END UNTIL b = NIL;
+  ASSERT(T.MannWhitney(many, LEN(many), many, LEN(many), r) = M.NoMemory); ASSERT(T.Wilcoxon(many, many, LEN(many), r) = M.NoMemory);
+  ASSERT(T.KolmogorovSmirnovTwo(many, LEN(many), many, 5, r) = M.NoMemory); ASSERT(T.ShiftInterval(many, 5, many, LEN(many), 0.9, low, middle, high) = M.NoMemory);
+  ASSERT(Tests.Welch(v, v, r) = M.NoMemory); ASSERT(T.Welch(many, LEN(many), many, LEN(many), r) = M.Ok);      (* needs no memory *)
+  WHILE blocks # NIL DO b := blocks; blocks := b.next; FREE(b) END;
+  ASSERT(T.MannWhitney(many, LEN(many), many, LEN(many), r) = M.Ok); ASSERT(r.p = 1.0)
+END Full;
+
+PROCEDURE Refused;
+VAR a, b, x, y, z, small, keep: M.Matrix; s: L.Solver; curve: I.Curve; list: S.Triplets; t: S.Matrix; pairs: S.Pairs; fit: Fitting.Fit; r: T.Result; c: F.Context; k: INTEGER;
+BEGIN
+  ASSERT(M.Parse("2 1; 1 3", small, errorAt) = M.Ok); keep := small; x := keep; y := keep; z := keep;
+  M.Zero(30000, 30000, a); M.Zero(30000, 1, b);         (* 7 GB, if the zeros are written out *)
+  ASSERT(L.Solve(a, b, x) = M.NoMemory); ASSERT(L.LeastSquares(a, b, x) = M.NoMemory); ASSERT(L.Inverse(a, x) = M.NoMemory); ASSERT(L.Prepare(a, s) = M.NoMemory);
+  ASSERT(L.QR(a, x, y) = M.NoMemory); ASSERT(L.LU(a, x, y, z) = M.NoMemory); ASSERT(L.Cholesky(a, x) = M.NoMemory);
+  ASSERT(Spectrum.Symmetric(a, x, y) = M.NoMemory); ASSERT(Spectrum.SVD(a, x, y, z) = M.NoMemory); ASSERT(Spectrum.Values(a, x) = M.NoMemory);
+  ASSERT(Spectrum.Exponential(a, x) = M.NoMemory); ASSERT(Spectrum.MinimumNorm(a, b, x) = M.NoMemory);
+  M.Zero(100000000, 1, a);
+  ASSERT(FFT.Forward(a, x) = M.NoMemory); ASSERT(FFT.Convolve(a, b, x) = M.NoMemory); ASSERT(P.Divide(a, b, x, y) = M.NoMemory); ASSERT(P.Roots(a, x, y) = M.NoMemory);
+  ASSERT(I.Linear(a, a, curve) = M.NoMemory);
+  M.Zero(134000000, 1, y); ASSERT(Tests.MannWhitney(y, y, r) = M.NoMemory); y := keep; Full;
+  M.Zero(1, 1, b); ASSERT(Fitting.Residuals(Nothing, c, 100000000, b, fit) = M.NoMemory);
+  S.Start(200000, 200000, list); FOR k := 0 TO 199999 DO S.Add(list, k, k, FLT(k + 1)) END; ASSERT(S.Finish(list, t) = S.Ok);
+  ASSERT(S.ToDense(t, x) = M.TooLarge); ASSERT(S.Lowest(t, 2000, pairs) = M.NoMemory); ASSERT(M.Rows(pairs.values) = 0);
+  S.Start(30000, 30000, list); S.Add(list, 1, 1, 1.0); ASSERT(S.Finish(list, t) = S.Ok); ASSERT(S.ToDense(t, x) = M.NoMemory);
+  ASSERT(M.Equal(x, keep) & M.Equal(y, keep) & M.Equal(z, keep));
+  (* and the program goes on *)
+  ASSERT(M.Parse("5; 10", b, errorAt) = M.Ok); ASSERT(L.Solve(small, b, x) = L.Ok); ASSERT(M.Format(x) = "1.0; 3.0")
+END Refused;
+
+PROCEDURE main(): INTEGER;
+VAR result: INTEGER;
+BEGIN
+  result := 0;
+  IF Process.ArgumentCount() > 0 THEN Refused
+  ELSE ASSERT(C.ErrorLine("start this program with tests/memory.sh, which limits its memory") = IO.Ok); result := 1
+  END
+RETURN result
+END main;
+END Main.

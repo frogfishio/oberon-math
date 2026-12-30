@@ -1,0 +1,91 @@
+MODULE Numbers.Internal.Steps;
+(* Solving sparse systems step by step, for Numbers.Sparse. Not meant for
+   clients. The lines of the tables are rows. *)
+IMPORT Math, Grid := Numbers.Internal.Grid, T := Numbers.Internal.Table, R := Numbers.Internal.Region;
+
+CONST Restart = 50;                     (* vectors that Gmres keeps *)  (* LIMITS.md#vectors-that-are-kept *)
+
+(* Factors L and U of t in place, without any element where t has none. L has ones
+   on the diagonal, which are not stored. FALSE if a pivot is small or missing. *)
+PROCEDURE Rough*(VAR t: T.Table; VAR middle: Grid.Grid): BOOLEAN;
+VAR i, j, k, p, q: INTEGER; at: Grid.Grid; x: REAL; good: BOOLEAN;
+BEGIN
+  T.List(at, t.size); DEFER Grid.Close(at); T.Fill(at, -1); good := TRUE; T.Fill(middle, -1); i := 0;
+  WHILE good & (i < t.lines) DO
+    FOR k := T.First(t, i) TO T.First(t, i + 1) - 1 DO T.SetInt(at, T.Place(t, k), k); IF T.Place(t, k) = i THEN T.SetInt(middle, i, k) END END;
+    FOR k := T.First(t, i) TO T.First(t, i + 1) - 1 DO
+      p := T.Place(t, k);
+      IF p < i THEN
+        x := T.Value(t, k) / T.Value(t, T.Int(middle, p)); T.SetAt(t.value, k, x);
+        FOR q := T.Int(middle, p) + 1 TO T.First(t, p + 1) - 1 DO j := T.Int(at, T.Place(t, q)); IF j >= 0 THEN T.SetAt(t.value, j, T.Value(t, j) - x * T.Value(t, q)) END END
+      END
+    END;
+    IF T.Int(middle, i) < 0 THEN good := FALSE ELSIF ~(ABS(T.Value(t, T.Int(middle, i))) > 1.0E-6) THEN good := FALSE END;  (* LIMITS.md#inside-a-round *)
+    FOR k := T.First(t, i) TO T.First(t, i + 1) - 1 DO T.SetInt(at, T.Place(t, k), -1) END; INC(i)
+  END
+RETURN good
+END Rough;
+
+PROCEDURE Length*(x: Grid.Grid): REAL;
+RETURN Math.Sqrt(Grid.Dot(x, 0, x, 0, 0, x.size))
+END Length;
+
+(* Improve z, which is 0 before, towards the answer of t * z = r for a symmetric
+   table, positive or not (MINRES of Paige and Saunders). *)
+PROCEDURE Minres*(t: T.Table; r: Grid.Grid; limit: INTEGER; VAR z: Grid.Grid; VAR steps: INTEGER);  (* LIMITS.md#staying-inside-the-reals *)
+VAR n, i, turn: INTEGER; one, two, v, y, w, w1, w2: Grid.Grid; beta, first, old, alpha, bar, eps, before, phi, c, s, delta, g, gamma: REAL; done: BOOLEAN;
+BEGIN
+  n := t.lines; T.List(one, n); DEFER Grid.Close(one); T.List(two, n); DEFER Grid.Close(two); T.List(v, n); DEFER Grid.Close(v); T.List(y, n); DEFER Grid.Close(y);
+  T.List(w, n); DEFER Grid.Close(w); T.List(w1, n); DEFER Grid.Close(w1); T.List(w2, n); DEFER Grid.Close(w2); T.Fill(z, 0); Grid.Copy(one, 0, r, 0, 0); Grid.Copy(two, 0, r, 0, 0); Grid.Copy(y, 0, r, 0, 0);
+  first := Length(r); beta := first; old := 0.0; bar := 0.0; eps := 0.0; phi := first; c := -1.0; s := 0.0; turn := 0; done := ~(first > 0.0);
+  WHILE ~done & (steps < limit) DO
+    INC(turn); INC(steps); FOR i := 0 TO n - 1 DO T.SetAt(v, i, T.At(y, i) / beta) END; T.Times(t, v, y);
+    IF turn > 1 THEN Grid.AddScaled(y, 0, -(beta / old), one, 0, 0) END; alpha := Grid.Dot(v, 0, y, 0, 0, n); Grid.AddScaled(y, 0, -(alpha / beta), two, 0, 0);
+    Grid.Copy(one, 0, two, 0, 0); Grid.Copy(two, 0, y, 0, 0); old := beta; beta := Length(y);
+    before := eps; delta := c * bar + s * alpha; g := s * bar - c * alpha; eps := s * beta; bar := -(c * beta); gamma := R.Larger(Math.Sqrt(g * g + beta * beta), 1.0E-300);  (* LIMITS.md#inside-a-round *)
+    c := g / gamma; s := beta / gamma; Grid.Copy(w1, 0, w2, 0, 0); Grid.Copy(w2, 0, w, 0, 0);
+    FOR i := 0 TO n - 1 DO T.SetAt(w, i, (T.At(v, i) - before * T.At(w1, i) - delta * T.At(w2, i)) / gamma) END;
+    Grid.AddScaled(z, 0, c * phi, w, 0, 0); phi := s * phi; done := ~(phi > 1.0E-7 * first) OR ~(beta > 1.0E-14) OR (turn > 5 * n + 50)  (* LIMITS.md#inside-a-round *)
+  END
+END Minres;
+
+(* The same for any table (GMRES of Saad and Schultz), begun again after some
+   steps. rough holds factors that are close to t, if near. *)
+PROCEDURE Gmres*(t, rough: T.Table; middle: Grid.Grid; near: BOOLEAN; r: Grid.Grid; limit: INTEGER; VAR z: Grid.Grid; VAR steps: INTEGER);
+VAR
+  n, m, i, j, k: INTEGER; v, w, u: Grid.Grid; h: ARRAY Restart + 1 OF ARRAY Restart OF REAL; c, s, y: ARRAY Restart OF REAL; q: ARRAY Restart + 1 OF REAL;
+  beta, x, first: REAL;
+
+  PROCEDURE Ease(VAR x: Grid.Grid);             (* x := (L U)^-1 x *)
+  VAR i, k: INTEGER; sum: REAL;
+  BEGIN
+    IF near THEN
+      FOR i := 0 TO n - 1 DO sum := T.At(x, i); FOR k := T.First(rough, i) TO T.Int(middle, i) - 1 DO sum := sum - T.Value(rough, k) * T.At(x, T.Place(rough, k)) END; T.SetAt(x, i, sum) END;
+      FOR i := n - 1 TO 0 BY -1 DO
+        sum := T.At(x, i); FOR k := T.Int(middle, i) + 1 TO T.First(rough, i + 1) - 1 DO sum := sum - T.Value(rough, k) * T.At(x, T.Place(rough, k)) END; T.SetAt(x, i, sum / T.Value(rough, T.Int(middle, i)))
+      END
+    END
+  END Ease;
+
+BEGIN
+  n := t.lines; m := Math.Min(Math.Min(Restart, n), Math.Max(1, T.MaxCells DIV n - 1)); Grid.Open(v, m + 1, n); DEFER Grid.Close(v); T.List(w, n); DEFER Grid.Close(w); T.List(u, n); DEFER Grid.Close(u);
+  T.Fill(z, 0); first := Length(r); beta := first; j := 0;
+  IF first > 0.0 THEN
+    Grid.Copy(v, 0, r, 0, 0); Grid.Scale(v, 0, 1.0 / beta, 0); FOR i := 0 TO m DO q[i] := 0.0 END; q[0] := beta;
+    WHILE (j < m) & (beta > 1.0E-9 * first) & (steps < limit) DO
+      INC(steps); Grid.Copy(u, 0, v, j, 0); Ease(u); T.Times(t, u, w);
+      FOR i := 0 TO j DO h[i][j] := 0.0 END;
+      FOR k := 0 TO 1 DO FOR i := 0 TO j DO x := Grid.Dot(w, 0, v, i, 0, n); h[i][j] := h[i][j] + x; Grid.AddScaled(w, 0, -x, v, i, 0) END END;
+      x := Length(w); h[j + 1][j] := x; IF x > 0.0 THEN Grid.Copy(v, j + 1, w, 0, 0); Grid.Scale(v, j + 1, 1.0 / x, 0) END;
+      FOR i := 0 TO j - 1 DO x := c[i] * h[i][j] + s[i] * h[i + 1][j]; h[i + 1][j] := c[i] * h[i + 1][j] - s[i] * h[i][j]; h[i][j] := x END;
+      x := Math.Sqrt(h[j][j] * h[j][j] + h[j + 1][j] * h[j + 1][j]);
+      IF x > 1.0E-300 THEN c[j] := h[j][j] / x; s[j] := h[j + 1][j] / x; h[j][j] := x; q[j + 1] := -(s[j] * q[j]); q[j] := c[j] * q[j]; beta := ABS(q[j + 1]); IF h[j + 1][j] = 0.0 THEN beta := 0.0 END; INC(j)
+      ELSE beta := 0.0
+      END
+    END;
+    FOR i := j - 1 TO 0 BY -1 DO x := q[i]; FOR k := i + 1 TO j - 1 DO x := x - h[i][k] * y[k] END; y[i] := x / h[i][i] END;
+    FOR i := 0 TO j - 1 DO Grid.AddScaled(z, 0, y[i], v, i, 0) END; Ease(z)
+  END
+END Gmres;
+
+END Numbers.Internal.Steps.

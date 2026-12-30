@@ -1,0 +1,602 @@
+(** Is there a way to make a formula true? The answer is a model, which was
+    checked against the formula, or a proof that there is none, which
+    Numbers.Proof can check, or an honest "undecided" when a limit was reached.
+    The method is conflict-driven clause learning: assign variables until a
+    clause fails, learn the reason as a new clause, go back, and go on. *)
+MODULE Numbers.SAT;
+IMPORT Bits := Numbers.Internal.Bits, Common := Numbers, Sentences := Numbers.Text, Vector := Numbers.Internal.Vector, List := Numbers.List, BitSet := Numbers.BitSet, Formula := Numbers.Formula, Numbers.Internal.Arrays, Text;
+
+CONST
+  (** The verdict when a limit was reached. The field reason of the answer says which, and nothing is known about the formula. A new
+      answer has the verdict 0, which has no name: nothing was asked yet. *)
+  Undecided* = 68;
+  (** The verdict when there is a model. It was checked against the formula. *)
+  Satisfiable* = 64;
+  (** The verdict when no model exists. The proof in the answer shows it, for Proof.Check or another checker. *)
+  Unsatisfiable* = 65;
+
+  (* Why an answer is undecided. *)
+  (** Undecided, since limits.conflicts was reached. Allow more, or go on with Continue, which keeps what was learnt. *)
+  ConflictLimit* = 60;  (* LIMITS.md#codes-of-a-status *)
+  (** Undecided, since the proof would get longer than limits.proofLength. Allow more, or set limits.proof to FALSE. From Breaking.Solve also: the
+      checker of the proof reached its own limit, which does not depend on proofLength. *)
+  ProofLimit* = 61;  (* LIMITS.md#codes-of-a-status *)
+  (* STOPGAP: the proof is one STRING, which traps when it cannot grow. A proof that is given out in parts replaces it. *)
+  (** Undecided, since there is no memory for the tables. If it is the proof that cannot grow, the program traps, and with a long proof
+      that can come first. Set limits.proof to FALSE to do without one. *)
+  NoMemory* = Common.NoMemory;
+  (** The clauses, given and learnt, need more room than the solver can count. From Breaking.Solve also: the formula is too large for the
+      checker of proofs. *)
+  TooLarge* = Common.TooLarge;
+  (** The model did not satisfy the formula: a fault in this module. *)
+  Internal* = Common.Internal;
+
+  (* A clause in "clauses" starts at c. Its first two literals are watched:
+     the clause is in the lists of those two, linked through NextA and NextB. *)
+  Size = 0; Glue = 1;               (* 0 for a clause of the formula, else its number of decision levels *)
+  NextA = 2; NextB = 3; First = 4;
+
+  MaxGlue = 255; MaxClock = 2147483647;  (* LIMITS.md#learned-clauses-that-stay, LIMITS.md#whole-numbers-in-64-bits *)
+  Unit = 60;                        (* conflicts in the shortest run between restarts *)
+
+TYPE
+  (** What a call may take. A conflict is a dead end in the search, and conflicts is their number in one call. proofLength is the
+      length of the proof in characters, of 4 bytes each. With proof = FALSE no proof is kept, which is faster, and the answer "Unsatisfiable" then
+      rests on the solver alone. Call Defaults first and then change what you need. *)
+  Limits* = RECORD
+    conflicts*: INTEGER;            (* for one call *)
+    proofLength*: INTEGER;          (* characters in the proof *)
+    proof*: BOOLEAN                 (* FALSE: no proof is kept, and answers have none *)
+  END;
+
+  (** What a call found. The verdict is Satisfiable, Unsatisfiable or Undecided, and reason says why it is undecided.
+      Satisfiable: model has the variables that are true. Formula.IsTrue reads it, and Formula.WithoutHelp takes out help variables.
+      Unsatisfiable: proof is a DRAT proof as text, and core lists assumptions that already contradict the formula: none of them if
+      it has no model at all. Conflicts is the work of this call. *)
+  Answer* = RECORD
+    verdict*, reason*: INTEGER;
+    model*: BitSet.Set;             (* Satisfiable: the variables that are true *)
+    proof*: STRING;                 (* Unsatisfiable: a DRAT proof in text form *)
+    core*: List.List;               (* Unsatisfiable: assumptions that already contradict the formula *)
+    conflicts*: INTEGER             (* in this call *)
+  END;
+
+  Data = RECORD
+    formula: Formula.Formula; loaded: INTEGER;       (* literals of the formula that were read *)
+    variables: INTEGER;
+    clauses, watch: Vector.Vector;                   (* watch: first clause in the list of each literal *)
+    value, level, reason, phase, seen: Vector.Vector;    (* for each variable *)
+    before, after, stamp: Vector.Vector;             (* the queue of variables, last touched last *)
+    last, cursor, clock: INTEGER;                    (* every variable after cursor has a value *)
+    trail, start, marks: Vector.Vector;              (* literals in the order they became true; where each level starts *)
+    head: INTEGER;                                   (* the first in trail that was not propagated *)
+    learnt, touched: Vector.Vector;
+    learned, keep: INTEGER;                          (* learned clauses held, and when to delete some *)
+    broken: BOOLEAN;                                 (* the formula has no model at all *)
+    failed: INTEGER;                                 (* a reason for giving up, or 0 *)
+    logging: BOOLEAN; proof: STRING; block: ARRAY 4096 OF CHAR; used, length, maxLength: INTEGER;  (* LIMITS.md#blocks-of-text-and-bytes *)
+    conflicts: INTEGER
+  END;
+  Engine = POINTER TO Data;
+
+  (** Keeps what it has learnt between calls of Continue. A new one is ready. Close gives its memory back at the end. Do not copy it. *)
+  Solver* = RECORD engine: Engine END;
+
+(** Why the answer is undecided, or that it is not. *)
+PROCEDURE Why*(reason: INTEGER): STRING;
+VAR text: STRING;
+BEGIN
+  IF reason = 0 THEN text := "There is no reason to give: the question is decided, or was not asked yet."
+  ELSIF reason = ConflictLimit THEN text := "The limit on conflicts was reached."
+  ELSIF reason = ProofLimit THEN text := "The limit on the length of the proof was reached, or the limit of its checker."
+  ELSIF reason = TooLarge THEN text := "The formula is too large for the solver with what it learnt, or for the checker of proofs."
+  ELSIF reason = Internal THEN text := "The solver found a wrong model. This is a fault in the solver."
+  ELSE text := Sentences.Describe(reason)
+  END
+RETURN text
+END Why;
+
+(** A million conflicts and a proof of 200 million characters. *)
+PROCEDURE Defaults*(VAR limits: Limits);
+BEGIN limits.conflicts := 1000000; limits.proofLength := 200000000; limits.proof := TRUE      (* LIMITS.md#conflicts-and-length-of-a-proof *)
+END Defaults;
+
+(* ---- The proof ---- *)
+
+PROCEDURE GiveText(VAR text: STRING): STRING;        (* the only reference, so + can extend it in place *)
+VAR result: STRING;
+BEGIN result := text; text := ""
+RETURN result
+END GiveText;
+
+PROCEDURE Flush(VAR e: Data);
+BEGIN e.block[e.used] := 0X; e.used := 0; e.proof := GiveText(e.proof) + STR(e.block)
+END Flush;
+
+PROCEDURE Char(VAR e: Data; c: CHAR);
+BEGIN IF e.used = LEN(e.block) - 1 THEN Flush(e) END; e.block[e.used] := c; INC(e.used); INC(e.length)
+END Char;
+
+PROCEDURE Number(VAR e: Data; literal: INTEGER);
+VAR digit: ARRAY 20 OF INTEGER; n, count: INTEGER;  (* LIMITS.md#whole-numbers-in-64-bits *)
+BEGIN
+  IF literal < 0 THEN Char(e, "-") END; n := ABS(literal); count := 0;
+  REPEAT digit[count] := n MOD 10; n := n DIV 10; INC(count) UNTIL n = 0;
+  WHILE count > 0 DO DEC(count); Char(e, CHR(ORD("0") + digit[count])) END; Char(e, " ")
+END Number;
+
+PROCEDURE EndLine(VAR e: Data);
+BEGIN Char(e, "0"); Char(e, 0AX); IF e.length > e.maxLength THEN e.failed := ProofLimit END
+END EndLine;
+
+PROCEDURE LogUnit(VAR e: Data; literal: INTEGER);
+BEGIN IF e.logging THEN Number(e, literal); EndLine(e) END
+END LogUnit;
+
+PROCEDURE LogLearnt(VAR e: Data);
+VAR i: INTEGER;
+BEGIN IF e.logging THEN FOR i := 0 TO e.learnt.count - 1 DO Number(e, Vector.Get(e.learnt, i)) END; EndLine(e) END
+END LogLearnt;
+
+PROCEDURE LogDeleted(VAR e: Data; c: INTEGER);
+VAR i: INTEGER;
+BEGIN
+  IF e.logging THEN
+    Char(e, "d"); Char(e, " ");
+    FOR i := c + First TO c + First + Vector.Get(e.clauses, c + Size) - 1 DO Number(e, Vector.Get(e.clauses, i)) END; EndLine(e)
+  END
+END LogDeleted;
+
+(* ---- Variables ---- *)
+
+(* 1 for true, -1 for false, 0 for neither. *)
+PROCEDURE Value(VAR e: Data; literal: INTEGER): INTEGER;
+VAR value: INTEGER;
+BEGIN IF literal > 0 THEN value := Vector.Get(e.value, literal) ELSE value := -Vector.Get(e.value, -literal) END
+RETURN value
+END Value;
+
+PROCEDURE Index(literal: INTEGER): INTEGER;
+RETURN 2 * ABS(literal) + ORD(literal < 0)
+END Index;
+
+PROCEDURE Level(VAR e: Data): INTEGER;
+RETURN e.start.count
+END Level;
+
+(* Put a variable at the end of the queue. *)
+PROCEDURE Enqueue(VAR e: Data; v: INTEGER);
+VAR u: INTEGER;
+BEGIN
+  IF e.clock = MaxClock THEN                         (* number the queue again *)
+    e.clock := 0; u := e.last; WHILE u # 0 DO INC(e.clock); u := Vector.Get(e.before, u) END;
+    u := e.last; WHILE u # 0 DO Vector.Set(e.stamp, u, e.clock); DEC(e.clock); u := Vector.Get(e.before, u) END;
+    e.clock := e.variables
+  END;
+  INC(e.clock); Vector.Set(e.stamp, v, e.clock); Vector.Set(e.before, v, e.last); Vector.Set(e.after, v, 0);
+  IF e.last # 0 THEN Vector.Set(e.after, e.last, v) END;
+  e.last := v; IF Vector.Get(e.value, v) = 0 THEN e.cursor := v END
+END Enqueue;
+
+PROCEDURE Touch(VAR e: Data; v: INTEGER);
+VAR before, after: INTEGER;
+BEGIN
+  IF v # e.last THEN
+    before := Vector.Get(e.before, v); after := Vector.Get(e.after, v); Vector.Set(e.before, after, before);
+    IF before # 0 THEN Vector.Set(e.after, before, after) END;
+    IF e.cursor = v THEN e.cursor := after END;
+    Enqueue(e, v)
+  END
+END Touch;
+
+PROCEDURE Sized(VAR v: Vector.Vector; count: INTEGER): BOOLEAN;
+VAR fits: BOOLEAN;
+BEGIN fits := Vector.Reserve(v, count); IF fits THEN v.count := count END
+RETURN fits
+END Sized;
+
+(* Add variables up to count. The least number comes first in a new queue. *)
+PROCEDURE Extend(VAR e: Data; count: INTEGER);
+VAR v, n: INTEGER;
+BEGIN
+  n := count + 1;
+  IF Sized(e.watch, 2 * n) & Sized(e.value, n) & Sized(e.level, n) & Sized(e.reason, n) & Sized(e.phase, n) & Sized(e.seen, n)
+     & Sized(e.before, n) & Sized(e.after, n) & Sized(e.stamp, n) & Sized(e.marks, n) & Vector.Reserve(e.trail, n)
+     & Vector.Reserve(e.learnt, n) & Vector.Reserve(e.touched, n) THEN
+    FOR v := count TO e.variables + 1 BY -1 DO Enqueue(e, v) END; e.variables := count
+  ELSE e.failed := Vector.Refusal(2 * n)
+  END
+END Extend;
+
+PROCEDURE Assign(VAR e: Data; literal, reason: INTEGER);
+VAR v: INTEGER;
+BEGIN
+  v := ABS(literal); Vector.Set(e.value, v, 1 - 2 * ORD(literal < 0)); Vector.Set(e.level, v, Level(e));
+  IF (Level(e) = 0) & (reason # 0) THEN LogUnit(e, literal); reason := 0 END;      (* so that its clause may be deleted *)
+  Vector.Set(e.reason, v, reason); Vector.Add(e.trail, literal)
+END Assign;
+
+(* Take back every assignment above this level. *)
+PROCEDURE Backtrack(VAR e: Data; level: INTEGER);
+VAR i, v, literal: INTEGER;
+BEGIN
+  IF Level(e) > level THEN
+    FOR i := e.trail.count - 1 TO Vector.Get(e.start, level) BY -1 DO
+      literal := Vector.Get(e.trail, i); v := ABS(literal);
+      Vector.Set(e.phase, v, ORD(literal > 0)); Vector.Set(e.value, v, 0);
+      IF Vector.Get(e.stamp, v) > Vector.Get(e.stamp, e.cursor) THEN e.cursor := v END
+    END;
+    e.trail.count := Vector.Get(e.start, level); e.start.count := level; e.head := e.trail.count
+  END
+END Backtrack;
+
+(* A new level. There can be one for each variable and each assumption. *)
+PROCEDURE NewLevel(VAR e: Data);
+BEGIN IF Vector.Reserve(e.start, e.start.count + 1) THEN Vector.Add(e.start, e.trail.count) ELSE e.failed := Vector.Refusal(e.start.count + 1) END
+END NewLevel;
+
+(* ---- Clauses ---- *)
+
+PROCEDURE Link(VAR e: Data; c: INTEGER);
+VAR a, b: INTEGER;
+BEGIN
+  a := Index(Vector.Get(e.clauses, c + First)); b := Index(Vector.Get(e.clauses, c + First + 1));
+  Vector.Set(e.clauses, c + NextA, Vector.Get(e.watch, a)); Vector.Set(e.watch, a, c);
+  Vector.Set(e.clauses, c + NextB, Vector.Get(e.watch, b)); Vector.Set(e.watch, b, c)
+END Link;
+
+(* Store the clause in learnt, with two literals or more, and return its place,
+   or 0 if there is no room for it. *)
+PROCEDURE Store(VAR e: Data; glue: INTEGER): INTEGER;
+VAR c, i: INTEGER;
+BEGIN
+  c := e.clauses.count;
+  IF Vector.Reserve(e.clauses, c + First + e.learnt.count) THEN
+    Vector.Add(e.clauses, e.learnt.count); Vector.Add(e.clauses, glue); Vector.Add(e.clauses, 0); Vector.Add(e.clauses, 0);
+    FOR i := 0 TO e.learnt.count - 1 DO Vector.Add(e.clauses, Vector.Get(e.learnt, i)) END;
+    Link(e, c); IF glue > 0 THEN INC(e.learned) END
+  ELSE e.failed := Vector.Refusal(c + First + e.learnt.count); c := 0
+  END
+RETURN c
+END Store;
+
+(* Read the clauses that the engine has not seen, at level 0. Literals that are
+   false there are left out, and so are clauses that are true there. *)
+PROCEDURE Load(VAR e: Data; f: Formula.Formula);
+VAR i, k, literal, v, dropped: INTEGER; holds: BOOLEAN;
+BEGIN
+  e.formula := f; IF Formula.Variables(f) > e.variables THEN Extend(e, Formula.Variables(f)) END;
+  e.learnt.count := 0; holds := FALSE; dropped := 0; i := e.loaded;
+  WHILE (i < Formula.Length(f)) & (e.failed = 0) & ~e.broken DO
+    literal := Formula.Literal(f, i); INC(i);
+    IF literal # 0 THEN
+      v := ABS(literal);
+      IF (Value(e, literal) = 1) OR (Vector.Get(e.seen, v) = -literal) THEN holds := TRUE
+      ELSIF Value(e, literal) = -1 THEN INC(dropped)
+      ELSIF Vector.Get(e.seen, v) = 0 THEN Vector.Set(e.seen, v, literal); Vector.Add(e.learnt, literal)
+      END
+    ELSE
+      FOR k := 0 TO e.learnt.count - 1 DO Vector.Set(e.seen, ABS(Vector.Get(e.learnt, k)), 0) END;
+      IF holds THEN                                  (* nothing to keep *)
+      ELSIF e.learnt.count = 0 THEN e.broken := TRUE
+      ELSIF e.learnt.count = 1 THEN Assign(e, Vector.Get(e.learnt, 0), dropped)
+      ELSIF Store(e, 0) = 0 THEN                     (* no room: failed is set *)
+      END;
+      e.learnt.count := 0; holds := FALSE; dropped := 0; e.loaded := i
+    END
+  END
+END Load;
+
+(* Give a value to every literal that must be true now. Return a clause whose
+   literals are all false, or 0. *)
+PROCEDURE Propagate(VAR e: Data): INTEGER;
+VAR false, c, next, link, slot, other, k, last, literal, conflict: INTEGER; moved: BOOLEAN;
+BEGIN
+  conflict := 0;
+  WHILE (conflict = 0) & (e.head < e.trail.count) DO
+    false := -Vector.Get(e.trail, e.head); INC(e.head);
+    link := 0; c := Vector.Get(e.watch, Index(false));                   (* link: where the place of c is written, or 0 for watch *)
+    WHILE (c # 0) & (conflict = 0) DO
+      slot := ORD(Vector.Get(e.clauses, c + First) # false);
+      next := Vector.Get(e.clauses, c + NextA + slot); other := Vector.Get(e.clauses, c + First + 1 - slot); moved := FALSE;
+      IF Value(e, other) # 1 THEN
+        k := c + First + 2; last := c + First + Vector.Get(e.clauses, c + Size);
+        WHILE ~moved & (k < last) DO
+          literal := Vector.Get(e.clauses, k);
+          IF Value(e, literal) >= 0 THEN                                 (* watch this one instead *)
+            moved := TRUE; Vector.Set(e.clauses, c + First + slot, literal); Vector.Set(e.clauses, k, false);
+            IF link = 0 THEN Vector.Set(e.watch, Index(false), next) ELSE Vector.Set(e.clauses, link, next) END;
+            Vector.Set(e.clauses, c + NextA + slot, Vector.Get(e.watch, Index(literal))); Vector.Set(e.watch, Index(literal), c)
+          END;
+          INC(k)
+        END;
+        IF ~moved THEN IF Value(e, other) = 0 THEN Assign(e, other, c) ELSE conflict := c END END
+      END;
+      IF ~moved THEN link := c + NextA + slot END;
+      c := next
+    END
+  END
+RETURN conflict
+END Propagate;
+
+(* ---- Learning ---- *)
+
+(* Mark the variables of a clause that have a value from a decision, except
+   the literal the clause gave a value to. Return how many are new on the
+   current level. New ones from below go into learnt. *)
+PROCEDURE Mark(VAR e: Data; c, except: INTEGER): INTEGER;
+VAR i, literal, v, level, count: INTEGER;
+BEGIN
+  count := 0;
+  FOR i := c + First TO c + First + Vector.Get(e.clauses, c + Size) - 1 DO
+    literal := Vector.Get(e.clauses, i); v := ABS(literal); level := Vector.Get(e.level, v);
+    IF (literal # except) & (level > 0) & (Vector.Get(e.seen, v) = 0) THEN
+      Vector.Set(e.seen, v, 1); Vector.Add(e.touched, v);
+      IF level = Level(e) THEN INC(count) ELSE Vector.Add(e.learnt, literal) END
+    END
+  END
+RETURN count
+END Mark;
+
+(* The clause behind this literal says nothing that the learnt one does not. *)
+PROCEDURE Redundant(VAR e: Data; literal: INTEGER): BOOLEAN;
+VAR c, i, last, v: INTEGER;
+BEGIN
+  c := Vector.Get(e.reason, ABS(literal)); i := c + First; last := i;
+  IF c # 0 THEN
+    last := i + Vector.Get(e.clauses, c + Size);
+    WHILE i < last DO
+      v := ABS(Vector.Get(e.clauses, i));
+      IF (Vector.Get(e.seen, v) = 0) & (Vector.Get(e.level, v) > 0) THEN last := -1 ELSE INC(i) END
+    END
+  END
+RETURN (c # 0) & (last >= 0)
+END Redundant;
+
+(* Move the variables that took part to the end of the queue, in the order they
+   have there. *)
+PROCEDURE TouchAll(VAR e: Data);
+VAR gap, i, k, v, stamp: INTEGER;
+BEGIN
+  gap := e.touched.count DIV 2;
+  WHILE gap > 0 DO
+    FOR i := gap TO e.touched.count - 1 DO
+      v := Vector.Get(e.touched, i); stamp := Vector.Get(e.stamp, v); k := i;
+      WHILE k >= gap DO
+        IF Vector.Get(e.stamp, Vector.Get(e.touched, k - gap)) > stamp THEN
+          Vector.Set(e.touched, k, Vector.Get(e.touched, k - gap)); DEC(k, gap); Vector.Set(e.touched, k, v)
+        ELSE k := -1
+        END
+      END
+    END;
+    gap := gap DIV 2
+  END;
+  FOR i := 0 TO e.touched.count - 1 DO v := Vector.Get(e.touched, i); Vector.Set(e.seen, v, 0); Touch(e, v) END;
+  e.touched.count := 0
+END TouchAll;
+
+(* Learn from a clause that failed: the literals that led to it, up to the one
+   literal of this level through which all of them went. Go back to where the
+   learnt clause gives that variable the other value. *)
+PROCEDURE Learn(VAR e: Data; conflict: INTEGER);
+VAR open, at, literal, i, kept, glue, level, back, c: INTEGER;
+BEGIN
+  e.learnt.count := 0; e.touched.count := 0; Vector.Add(e.learnt, 0); at := e.trail.count; literal := 0; c := conflict; open := 0;
+  REPEAT
+    open := open + Mark(e, c, literal);
+    REPEAT DEC(at); literal := Vector.Get(e.trail, at) UNTIL Vector.Get(e.seen, ABS(literal)) = 1;
+    c := Vector.Get(e.reason, ABS(literal)); DEC(open)
+  UNTIL open = 0;
+  Vector.Set(e.learnt, 0, -literal);
+  kept := 1; glue := 1; back := 0;
+  FOR i := 1 TO e.learnt.count - 1 DO
+    literal := Vector.Get(e.learnt, i);
+    IF ~Redundant(e, literal) THEN
+      Vector.Set(e.learnt, kept, literal); level := Vector.Get(e.level, ABS(literal));
+      IF Vector.Get(e.marks, level MOD e.marks.count) # e.conflicts THEN
+        Vector.Set(e.marks, level MOD e.marks.count, e.conflicts); INC(glue)
+      END;
+      IF level > back THEN                             (* the second literal watched is the last to become free *)
+        back := level; Vector.Set(e.learnt, kept, Vector.Get(e.learnt, 1)); Vector.Set(e.learnt, 1, literal)
+      END;
+      INC(kept)
+    END
+  END;
+  e.learnt.count := kept; IF glue > MaxGlue THEN glue := MaxGlue END;
+  TouchAll(e); LogLearnt(e); Backtrack(e, back);
+  IF kept = 1 THEN Assign(e, Vector.Get(e.learnt, 0), 0)
+  ELSE c := Store(e, glue); IF c # 0 THEN Assign(e, Vector.Get(e.learnt, 0), c) END
+  END
+END Learn;
+
+(* At level 0: delete the learned clauses that are true there, and about half
+   of the others, those with the highest glue and then the oldest first.
+   Clauses with a glue of 1 or 2 stay. *)
+PROCEDURE Reduce(VAR e: Data);  (* LIMITS.md#learned-clauses-that-stay *)
+VAR count: ARRAY MaxGlue + 1 OF INTEGER; c, next, to, size, glue, i, top, extra, want: INTEGER; drop: BOOLEAN;
+BEGIN
+  c := 1; want := 0;
+  WHILE c < e.clauses.count DO
+    glue := Vector.Get(e.clauses, c + Glue); IF glue > 2 THEN INC(count[glue]); INC(want) END;
+    c := c + First + Vector.Get(e.clauses, c + Size)
+  END;
+  want := want DIV 2; top := MaxGlue; WHILE (top > 2) & (want >= count[top]) DO want := want - count[top]; DEC(top) END; extra := want;
+  FOR i := 0 TO e.watch.count - 1 DO Vector.Set(e.watch, i, 0) END;
+  c := 1; to := 1; e.learned := 0;
+  WHILE c < e.clauses.count DO
+    size := Vector.Get(e.clauses, c + Size); glue := Vector.Get(e.clauses, c + Glue); next := c + First + size; drop := FALSE;
+    IF glue > 0 THEN
+      IF (glue > top) & (glue > 2) THEN drop := TRUE ELSIF (glue = top) & (extra > 0) THEN drop := TRUE; DEC(extra) END;
+      FOR i := c + First TO next - 1 DO IF Value(e, Vector.Get(e.clauses, i)) = 1 THEN drop := TRUE END END
+    END;
+    IF drop THEN LogDeleted(e, c)
+    ELSE
+      IF glue > 0 THEN INC(e.learned) END;
+      FOR i := 0 TO First + size - 1 DO Vector.Set(e.clauses, to + i, Vector.Get(e.clauses, c + i)) END;
+      Link(e, to); to := to + First + size
+    END;
+    c := next
+  END;
+  e.clauses.count := to; e.keep := e.keep + 500
+END Reduce;
+
+(* ---- Searching ---- *)
+
+(* The runs between restarts are 1, 1, 2, 1, 1, 2, 4, 1, ... times Unit (Luby). *)
+PROCEDURE Luby(i: INTEGER): INTEGER;                 (* i from 1 *)
+VAR size: INTEGER;
+BEGIN
+  size := 1; WHILE size < i DO size := 2 * size + 1 END;
+  WHILE size # i DO size := size DIV 2; IF i > size THEN i := i - size END END
+RETURN (size + 1) DIV 2
+END Luby;
+
+(* Assumption "literal" is false. Find the assumptions that make it so, and
+   write into the proof that not all of them can hold. *)
+PROCEDURE Blame(VAR e: Data; literal: INTEGER; VAR core: List.List);
+VAR i, k, v, c, count: INTEGER; clash: BOOLEAN;
+BEGIN
+  List.Clear(core); List.Add(core, literal); clash := FALSE;
+  IF Vector.Get(e.level, ABS(literal)) > 0 THEN
+    Vector.Set(e.seen, ABS(literal), 1);
+    FOR i := e.trail.count - 1 TO Vector.Get(e.start, 0) BY -1 DO
+      v := ABS(Vector.Get(e.trail, i));
+      IF Vector.Get(e.seen, v) = 1 THEN
+        Vector.Set(e.seen, v, 0); c := Vector.Get(e.reason, v);
+        IF c = 0 THEN List.Add(core, Vector.Get(e.trail, i)); IF v = ABS(literal) THEN clash := TRUE END
+        ELSE
+          FOR k := c + First TO c + First + Vector.Get(e.clauses, c + Size) - 1 DO
+            v := ABS(Vector.Get(e.clauses, k));
+            IF (Vector.Get(e.level, v) > 0) & (v # ABS(Vector.Get(e.trail, i))) THEN Vector.Set(e.seen, v, 1) END
+          END
+        END
+      END
+    END
+  END;
+  IF e.logging & ~clash THEN
+    count := List.Count(core); FOR i := 0 TO count - 1 DO Number(e, -List.Get(core, i)) END; EndLine(e)
+  END
+END Blame;
+
+PROCEDURE Decide(VAR e: Data);
+VAR v: INTEGER;
+BEGIN
+  v := e.cursor; WHILE Vector.Get(e.value, v) # 0 DO v := Vector.Get(e.before, v) END; e.cursor := v;
+  NewLevel(e); IF e.failed = 0 THEN Assign(e, v * (2 * Vector.Get(e.phase, v) - 1), 0) END
+END Decide;
+
+PROCEDURE Model(VAR e: Data; VAR model: BitSet.Set);
+VAR filler: Bits.Filler; word: SET; v: INTEGER;
+BEGIN
+  word := {};
+  FOR v := 0 TO e.variables DO
+    IF (v > 0) & (Vector.Get(e.value, v) = 1) THEN INCL(word, v MOD 64) END;
+    IF (v MOD 64 = 63) OR (v = e.variables) THEN Bits.Fill(filler, word); word := {} END
+  END;
+  Bits.Finish(filler, model)
+END Model;
+
+PROCEDURE Search(VAR e: Data; assumptions: List.List; limit: INTEGER; VAR answer: Answer);
+VAR conflict, literal, run, rest: INTEGER; done: BOOLEAN;
+BEGIN
+  done := FALSE; run := 1; rest := Unit;
+  WHILE ~done DO
+    conflict := 0; IF ~e.broken & (e.failed = 0) THEN conflict := Propagate(e) END;
+    IF e.failed # 0 THEN done := TRUE
+    ELSIF e.broken OR (conflict # 0) & (Level(e) = 0) THEN
+      e.broken := TRUE; done := TRUE; answer.verdict := Unsatisfiable
+    ELSIF conflict # 0 THEN
+      IF answer.conflicts = limit THEN answer.reason := ConflictLimit; done := TRUE
+      ELSE INC(answer.conflicts); INC(e.conflicts); IF e.conflicts = MaxClock THEN e.conflicts := 1 END; DEC(rest); Learn(e, conflict)
+      END
+    ELSIF rest <= 0 THEN
+      Backtrack(e, 0); INC(run); rest := Unit * Luby(run); IF e.learned > e.keep THEN Reduce(e) END
+    ELSIF Level(e) < List.Count(assumptions) THEN
+      literal := List.Get(assumptions, Level(e));
+      IF Value(e, literal) = -1 THEN Blame(e, literal, answer.core); done := TRUE; answer.verdict := Unsatisfiable
+      ELSE NewLevel(e); IF (Value(e, literal) = 0) & (e.failed = 0) THEN Assign(e, literal, 0) END
+      END
+    ELSIF e.trail.count = e.variables THEN
+      Model(e, answer.model); done := TRUE;
+      IF Formula.Satisfied(e.formula, answer.model) THEN answer.verdict := Satisfiable
+      ELSE BitSet.Clear(answer.model); answer.reason := Internal
+      END
+    ELSE Decide(e)
+    END
+  END
+END Search;
+
+(* ---- Calling ---- *)
+
+(** Give back what the solver holds. It can be used again, as new. *)
+PROCEDURE Close*(VAR solver: Solver);
+VAR e: Engine;
+BEGIN
+  e := solver.engine; solver.engine := NIL;
+  IF e # NIL THEN
+    Vector.Free(e.clauses); Vector.Free(e.watch); Vector.Free(e.value); Vector.Free(e.level); Vector.Free(e.reason);
+    Vector.Free(e.phase); Vector.Free(e.seen); Vector.Free(e.before); Vector.Free(e.after); Vector.Free(e.stamp);
+    Vector.Free(e.trail); Vector.Free(e.start); Vector.Free(e.marks); Vector.Free(e.learnt); Vector.Free(e.touched);
+    FREE(e)
+  END
+END Close;
+
+PROCEDURE Open(VAR solver: Solver; logging: BOOLEAN);
+VAR e: Engine;
+BEGIN
+  NEW(e); solver.engine := e;
+  IF e # NIL THEN
+    e.logging := logging; e.keep := 2000;
+    IF Vector.Reserve(e.clauses, 1) THEN Vector.Add(e.clauses, 0) ELSE Close(solver) END     (* so that no clause is at 0 *)
+  END
+END Open;
+
+(** Solve f when all the assumptions, which are literals, hold as well. What was
+    learnt in earlier calls is kept as long as f only grew by new clauses, so a
+    row of similar questions, or a question asked again with a higher limit,
+    takes less time. For another formula the solver starts again by itself.
+    Answers are the same as from a new solver, apart from the choice of the
+    model, the core and the proof.
+    The proof is for f with each literal of answer.core added by Require. An
+    assumption about a help variable of f is a programming error and traps. *)
+PROCEDURE Continue*(VAR solver: Solver; f: Formula.Formula; assumptions: List.List; limits: Limits; VAR answer: Answer): INTEGER;
+VAR new: Answer; grown: Formula.Formula; e: Engine;
+BEGIN
+  grown := f; new.verdict := Undecided;
+  Formula.AtMost(grown, assumptions, List.Count(assumptions));          (* this writes no clause, but declares their variables, and refuses 0 and help variables with the usual words *)
+  IF solver.engine # NIL THEN
+    e := solver.engine;
+    IF (e.logging # limits.proof) OR ~Formula.Extends(grown, e.formula) THEN Close(solver) END
+  END;
+  IF solver.engine = NIL THEN Open(solver, limits.proof) END;
+  e := solver.engine;
+  IF e = NIL THEN new.reason := NoMemory
+  ELSE
+    e.failed := 0; e.maxLength := Arrays.Allowed(limits.proofLength); IF e.length > e.maxLength THEN e.failed := ProofLimit END;
+    Backtrack(e^, 0); Load(e^, grown); Search(e^, assumptions, Arrays.Allowed(limits.conflicts), new);
+    IF e.failed # 0 THEN new.verdict := Undecided; new.reason := e.failed; List.Clear(new.core) END;
+    IF (new.verdict = Unsatisfiable) & e.logging THEN Flush(e^); new.proof := e.proof + "0\n" END;
+    IF (new.reason = NoMemory) OR (new.reason = TooLarge) THEN Close(solver) END
+  END;
+  answer := new
+RETURN new.verdict
+END Continue;
+
+(** The same as Solve, within limits. *)
+PROCEDURE SolveWithin*(f: Formula.Formula; limits: Limits; VAR answer: Answer): INTEGER;
+VAR solver: Solver; none: List.List; verdict: INTEGER;
+BEGIN verdict := Continue(solver, f, none, limits, answer); Close(solver)
+RETURN verdict
+END SolveWithin;
+
+(** Solve f. The result is Satisfiable, Unsatisfiable or Undecided, and answer
+    holds the reason for it.
+    A model is checked against every clause of f before you get it. Unsatisfiable rests on the solver alone, until
+    `Proof.Check(f, answer.proof, errorAt)` says Ok: that is a program of its own, and nobody has run it yet.
+    The limits are those of Defaults. *)
+PROCEDURE Solve*(f: Formula.Formula; VAR answer: Answer): INTEGER;
+VAR limits: Limits;
+BEGIN Defaults(limits)
+RETURN SolveWithin(f, limits, answer)
+END Solve;
+END Numbers.SAT.

@@ -1,0 +1,109 @@
+MODULE Main;
+(* The intervals from ranks, against the list of all differences or means, sorted, and the
+   chances of the ranks, counted by whole numbers. *)
+IMPORT N := Numbers, H := Numbers.Tests, U := Numbers.Statistics, D := Numbers.Distributions, Random;
+VAR x, y: ARRAY 20000 OF REAL; list: ARRAY 40000 OF REAL; ways: ARRAY 11, 11, 101 OF INTEGER; signs: ARRAY 300 OF INTEGER; s: Random.State;
+
+(* ways[m][n][u]: the orders of m and n values with the statistic u. The largest value is
+   one of x and lies above all n of y, or it is one of y. *)
+PROCEDURE Count;
+VAR m, n, u, i: INTEGER;
+BEGIN
+  FOR m := 0 TO 10 DO FOR n := 0 TO 10 DO FOR u := 0 TO 100 DO
+    IF (m = 0) OR (n = 0) THEN ways[m][n][u] := ORD(u = 0) ELSE ways[m][n][u] := ways[m][n - 1][u]; IF u >= n THEN ways[m][n][u] := ways[m][n][u] + ways[m - 1][n][u - n] END END
+  END END END;
+  FOR u := 0 TO 299 DO signs[u] := 0 END; signs[0] := 1; FOR i := 1 TO 12 DO FOR u := 299 TO i BY -1 DO signs[u] := signs[u] + signs[u - i] END END
+END Count;
+
+(* The k-th least and largest of the list, for the largest k whose chance below is at most
+   a tenth on either side: 10 * ways <= all. *)
+PROCEDURE Compare(count, k: INTEGER; status: INTEGER; estimate, low, high: REAL);
+BEGIN
+  IF k = 0 THEN ASSERT(status = N.TooFew)
+  ELSE
+    ASSERT(U.Sort(list, count) = N.Ok); ASSERT(status = N.Ok); ASSERT((low = list[k - 1]) & (high = list[count - k]));
+    ASSERT(estimate = 0.5 * list[(count - 1) DIV 2] + 0.5 * list[count DIV 2])
+  END
+END Compare;
+
+PROCEDURE Draw(ties: BOOLEAN): REAL;
+VAR k: INTEGER;
+BEGIN IF ties THEN ASSERT(Random.Below(s, 9, k)) ELSE ASSERT(Random.Below(s, 1000000007, k)) END RETURN FLT(k) / 7.0 END Draw;
+
+PROCEDURE Small(m, n: INTEGER; ties: BOOLEAN);
+VAR i, j, k, sum, all: INTEGER; e, low, high: REAL;
+BEGIN
+  FOR i := 0 TO m - 1 DO x[i] := Draw(ties) END; FOR j := 0 TO n - 1 DO y[j] := Draw(ties) END;
+  all := 0; FOR k := 0 TO m * n DO all := all + ways[m][n][k] END; k := 0; sum := ways[m][n][0]; WHILE 10 * sum <= all DO INC(k); sum := sum + ways[m][n][k] END;
+  FOR i := 0 TO m - 1 DO FOR j := 0 TO n - 1 DO list[i * n + j] := x[i] - y[j] END END;
+  i := H.ShiftInterval(x, m, y, n, 0.8 - 1.0E-12, e, low, high); Compare(m * n, k, i, e, low, high)
+END Small;
+
+PROCEDURE SmallPaired(ties: BOOLEAN);
+VAR i, j, k, sum: INTEGER; e, low, high: REAL;
+BEGIN
+  FOR i := 0 TO 11 DO x[i] := Draw(ties); y[i] := Draw(ties) END; k := 0; sum := 1; WHILE 10 * sum <= 4096 DO INC(k); sum := sum + signs[k] END;
+  sum := 0; FOR i := 0 TO 11 DO FOR j := i TO 11 DO list[sum] := 0.5 * (x[i] - y[i]) + 0.5 * (x[j] - y[j]); INC(sum) END END;
+  i := H.PairedShiftInterval(x, y, 12, 0.8, e, low, high); Compare(sum, k, i, e, low, high)
+END SmallPaired;
+
+PROCEDURE Failures;
+VAR e, low, high: REAL; i: INTEGER;
+BEGIN
+  e := 1.0; low := 2.0; high := 3.0; FOR i := 0 TO 9 DO x[i] := FLT(i); y[i] := FLT(i * i) END;
+  ASSERT(H.ShiftInterval(x, 0, y, 3, 0.9, e, low, high) = N.TooFew); ASSERT(H.ShiftInterval(x, 3, y, -1, 0.9, e, low, high) = N.InvalidRange); ASSERT(H.ShiftInterval(x, 3, y, 3, 1.0, e, low, high) = N.InvalidRange);
+  ASSERT(H.ShiftInterval(x, 3, y, 3, N.NaN, e, low, high) = N.InvalidRange); ASSERT(H.ShiftInterval(x, 3, y, 3, 0.95, e, low, high) = N.TooFew);
+  ASSERT(H.PairedShiftInterval(x, y, 5, 0.95, e, low, high) = N.TooFew); ASSERT(H.PairedShiftInterval(x, y, 0, 0.5, e, low, high) = N.TooFew); ASSERT(H.PairedShiftInterval(x, y, 5, 0.0, e, low, high) = N.InvalidRange);
+  x[1] := N.NaN; ASSERT(H.ShiftInterval(x, 9, y, 9, 0.9, e, low, high) = N.NotFinite); ASSERT(H.PairedShiftInterval(x, y, 9, 0.9, e, low, high) = N.NotFinite);
+  x[1] := N.MaxReal; y[4] := -N.MaxReal; y[1] := -1.0E+300; ASSERT(H.ShiftInterval(x, 9, y, 9, 0.9, e, low, high) = N.TooLarge); ASSERT(H.PairedShiftInterval(x, y, 9, 0.9, e, low, high) = N.TooLarge);
+  ASSERT((e = 1.0) & (low = 2.0) & (high = 3.0))
+END Failures;
+
+(* With 5 differences the least mean has the chance 1/32 on its side, exactly. *)
+PROCEDURE Edge;
+VAR e, low, high: REAL; i: INTEGER;
+BEGIN
+  FOR i := 0 TO 4 DO x[i] := FLT(i * i); y[i] := 0.0 END;
+  ASSERT(H.PairedShiftInterval(x, y, 5, 0.9375, e, low, high) = N.Ok); ASSERT((low = 0.0) & (high = 16.0) & (e = 5.0)); ASSERT(H.PairedShiftInterval(x, y, 5, 0.938, e, low, high) = N.TooFew)
+END Edge;
+
+PROCEDURE Bigger(a, b: INTEGER): INTEGER;
+BEGIN IF b > a THEN a := b END RETURN a END Bigger;
+
+(* The interval from the ranks is that of the test: moving x by a little less than low
+   leaves p at most 5 percent, a little more leaves it above. For exact and approximate p. *)
+PROCEDURE Dual(m, n: INTEGER);
+VAR i: INTEGER; e, low, high, gap: REAL;
+
+  PROCEDURE P(shift: REAL; m, n: INTEGER): REAL;
+  VAR i: INTEGER; z: ARRAY 1100 OF REAL; r: H.Result;
+  BEGIN
+    FOR i := 0 TO m - 1 DO z[i] := x[i] - shift END;
+    IF n > 0 THEN ASSERT(H.MannWhitney(z, m, y, n, r) = N.Ok) ELSE FOR i := 0 TO m - 1 DO z[i] := z[i] - y[i] END; FOR i := 0 TO m - 1 DO list[i] := 0.0 END; ASSERT(H.Wilcoxon(z, list, m, r) = N.Ok) END
+  RETURN r.p
+  END P;
+
+BEGIN
+  FOR i := 0 TO m - 1 DO x[i] := Draw(FALSE) + 3.0E+7 END; FOR i := 0 TO Bigger(m, n) - 1 DO y[i] := Draw(FALSE) END; gap := 0.01;
+  IF n > 0 THEN ASSERT(H.ShiftInterval(x, m, y, n, 0.95, e, low, high) = N.Ok) ELSE ASSERT(H.PairedShiftInterval(x, y, m, 0.95, e, low, high) = N.Ok) END;
+  ASSERT((low < e) & (e < high)); ASSERT((P(low - gap, m, n) <= 0.05) & (P(low + gap, m, n) > 0.05)); ASSERT((P(high + gap, m, n) <= 0.05) & (P(high - gap, m, n) > 0.05))
+END Dual;
+
+(* Many values: the difference of two normal samples whose centres are 2 apart. *)
+PROCEDURE Many;
+VAR e, low, high: REAL; d: D.Distribution;
+BEGIN
+  ASSERT(D.Normal(5.0, 1.0, d) = N.Ok); ASSERT(D.Fill(s, d, 20000, x) = N.Ok); ASSERT(D.Normal(3.0, 1.0, d) = N.Ok); ASSERT(D.Fill(s, d, 20000, y) = N.Ok);
+  ASSERT(H.ShiftInterval(x, 20000, y, 20000, 0.999, e, low, high) = N.Ok); ASSERT((low < 2.0) & (2.0 < high) & (high - low < 0.08) & (low < e) & (e < high));
+  ASSERT(H.PairedShiftInterval(x, y, 20000, 0.999, e, low, high) = N.Ok); ASSERT((low < 2.0) & (2.0 < high) & (high - low < 0.08) & (low < e) & (e < high))
+END Many;
+
+PROCEDURE main(): INTEGER;
+VAR m, n, i: INTEGER;
+BEGIN
+  Random.Seed(s, 11); Count; Failures; Edge;
+  FOR m := 1 TO 10 DO FOR n := 1 TO 10 DO Small(m, n, FALSE); Small(m, n, TRUE) END END; FOR i := 1 TO 50 DO SmallPaired(FALSE); SmallPaired(TRUE) END;
+  Dual(4, 4); Dual(20, 30); Dual(50, 50); Dual(50, 51); Dual(3, 900); Dual(300, 200); Dual(12, 0); Dual(200, 0); Dual(201, 0); Dual(1000, 0); Many
+RETURN 0
+END main;
+END Main.

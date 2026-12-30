@@ -1,0 +1,122 @@
+MODULE Main;
+(* Numbers.SampleTests gives the bits of Numbers.Tests, which tests/tests compares with exact values. A table instead of
+   a vector stops the program: with an argument it makes the mistake of that number. tests/stops.sh starts it once for each
+   and compares the outcome with stops.txt. *)
+IMPORT N := Numbers, S := Numbers.SampleTests, T := Numbers.Tests, D := Numbers.Distributions, M := Numbers.Matrix, Math,
+  Random, SYSTEM, Process, Text;
+
+CONST Most = 17000; Kept = -12345.0; Calls = 12;
+
+VAR errorAt: INTEGER; a, b: ARRAY Most OF REAL; g: Random.State; seen: ARRAY Calls OF INTEGER;
+
+PROCEDURE Same(x, y: REAL);
+BEGIN ASSERT(SYSTEM.VAL(UINT64, x) = SYSTEM.VAL(UINT64, y)) END Same;
+
+PROCEDURE Vector(values: ARRAY OF REAL; n: INTEGER; row: BOOLEAN; VAR v: M.Matrix);
+VAR i: INTEGER;
+BEGIN
+  IF row THEN M.Zero(1, n, v) ELSE M.Zero(n, 1, v) END; FOR i := 0 TO n - 1 DO M.SetItem(v, i, values[i]) END
+END Vector;
+
+(* Both answers, and what Interval makes of them *)
+PROCEDURE Check(k, status, expected: INTEGER; r, t: T.Result);
+VAR low, high, bottom, top: REAL;
+BEGIN
+  ASSERT(status = expected); IF status = N.Ok THEN INC(seen[k]) END;
+  Same(r.statistic, t.statistic); Same(r.p, t.p); Same(r.less, t.less); Same(r.greater, t.greater); Same(r.degrees, t.degrees);
+  Same(r.degreesBelow, t.degreesBelow); Same(r.estimate, t.estimate); Same(r.smallest, t.smallest); ASSERT(r.exact = t.exact);
+  low := Kept; high := Kept; bottom := Kept; top := Kept;
+  ASSERT(T.Interval(r, 0.9, low, high) = T.Interval(t, 0.9, bottom, top)); Same(low, bottom); Same(high, top)
+END Check;
+
+PROCEDURE Blank(VAR r, t: T.Result);
+VAR x: ARRAY 2 OF REAL;
+BEGIN x[0] := 1.0; x[1] := 4.0; ASSERT(T.OneSample(x, 2, 0.5, r) = N.Ok); t := r END Blank;
+
+(* Every call with n values of a and m of b. A result that is refused stays as it was, in both. *)
+PROCEDURE Compare(n, m: INTEGER; row: BOOLEAN);
+VAR x, y, z: M.Matrix; r, t: T.Result; i, k: INTEGER; d: D.Distribution; e, f, p: ARRAY 3 OF REAL; c: REAL;
+BEGIN
+  Vector(a, n, row, x); Vector(b, m, ~row, y); Vector(b, n, ~row, z);
+  Blank(r, t); i := T.OneSample(a, n, 0.1, t); Check(0, S.OneSample(x, 0.1, r), i, r, t);
+  Blank(r, t); i := T.Paired(a, b, n, t); Check(1, S.Paired(x, z, r), i, r, t);
+  Blank(r, t); i := T.TwoSample(a, n, b, m, t); Check(2, S.TwoSample(x, y, r), i, r, t);
+  Blank(r, t); i := T.Welch(a, n, b, m, t); Check(3, S.Welch(x, y, r), i, r, t);
+  Blank(r, t); i := T.Variance(a, n, 1.5, t); Check(4, S.Variance(x, 1.5, r), i, r, t);
+  Blank(r, t); i := T.VarianceRatio(a, n, b, m, t); Check(5, S.VarianceRatio(x, y, r), i, r, t);
+  Blank(r, t); i := T.MannWhitney(a, n, b, m, t); Check(6, S.MannWhitney(x, y, r), i, r, t);
+  Blank(r, t); i := T.Wilcoxon(a, b, n, t); Check(7, S.Wilcoxon(x, z, r), i, r, t);
+  ASSERT(D.Normal(0.1, 1.2, d) = N.Ok);
+  Blank(r, t); i := T.KolmogorovSmirnov(a, n, d, t); Check(8, S.KolmogorovSmirnov(x, d, r), i, r, t);
+  Blank(r, t); i := T.KolmogorovSmirnovTwo(a, n, b, m, t); Check(9, S.KolmogorovSmirnovTwo(x, y, r), i, r, t);
+  FOR k := 0 TO 2 DO e[k] := Kept; f[k] := Kept; p[k] := Kept END;
+  c := 0.95; IF n < 6 THEN c := 0.5 END;
+  i := T.ShiftInterval(a, n, b, m, c, f[0], f[1], f[2]); ASSERT(S.ShiftInterval(x, y, c, e[0], e[1], e[2]) = i); Same(e[0], f[0]); Same(e[1], f[1]); Same(e[2], f[2]); IF i = N.Ok THEN INC(seen[10]) END;
+  i := T.PairedShiftInterval(a, b, n, c, f[0], f[1], f[2]); ASSERT(S.PairedShiftInterval(x, z, c, e[0], e[1], e[2]) = i); Same(e[0], f[0]); Same(e[1], f[1]); Same(e[2], f[2]); IF i = N.Ok THEN INC(seen[11]) END;
+  ASSERT(S.ShiftInterval(x, y, 1.0, p[0], p[1], p[2]) # N.Ok); ASSERT(S.OneSample(x, N.NaN, r) # N.Ok); ASSERT(S.Variance(x, 0.0, r) # N.Ok);
+  Same(p[0], Kept); Same(p[1], Kept); Same(p[2], Kept)
+END Compare;
+
+PROCEDURE Unit(): REAL;      (* from 0 to 1 *)
+VAR k: INTEGER;
+BEGIN ASSERT(Random.Below(g, 1000000007, k)) RETURN FLT(k) / 1000000007.0 END Unit;
+
+(* kind 0: any values. 1: few different ones, with zeros of both signs. 2: all the same *)
+PROCEDURE Fill(kind: INTEGER);
+VAR i: INTEGER;
+BEGIN
+  FOR i := 0 TO Most - 1 DO
+    b[i] := 3.0 * Unit() - 1.0;
+    CASE kind OF
+      0: a[i] := 4.0 * Unit() - 2.0
+    | 1: a[i] := FLT(FLOOR(5.0 * Unit())) - 2.0; b[i] := FLT(FLOOR(4.0 * Unit())) - 2.0; IF (a[i] = 0.0) & (Unit() < 0.5) THEN a[i] := -a[i] END
+    | 2: a[i] := 0.1; b[i] := 0.1
+    END
+  END
+END Fill;
+
+PROCEDURE All;
+VAR kind, i, k, n: INTEGER; bad: ARRAY 3 OF REAL; empty: M.Matrix; r, t: T.Result; before, after: M.Matrix;
+BEGIN
+  FOR kind := 0 TO 2 DO
+    Fill(kind); FOR n := 0 TO 7 DO Compare(n, 7 - n, n = 3); Compare(n + 6, n, n # 3) END;
+    Compare(60, 40, TRUE); Compare(5, 300, FALSE); Compare(2049, 1025, FALSE); Compare(2048, 100, TRUE)
+  END;
+  Fill(0); Compare(Most, 1100, FALSE); Compare(30, 3000, TRUE);
+  FOR k := 0 TO Calls - 1 DO ASSERT(seen[k] > 12) END;
+  bad[0] := N.NaN; bad[1] := N.Infinity; bad[2] := -N.Infinity;
+  FOR i := 0 TO 2 DO
+    FOR k := Math.Min(i, 1) TO 1 DO Fill(0); n := k * 1100; a[n] := bad[i]; Compare(2101, 1200, k = 1); Fill(0); b[n] := bad[i]; Compare(2101, 1200, k = 1) END
+  END;
+  FOR i := 0 TO 2 DO
+    IF i = 1 THEN M.Zero(0, 1, empty) ELSIF i = 2 THEN M.Zero(1, 0, empty) END;
+    Blank(r, t); Check(0, S.OneSample(empty, 0.0, r), N.TooFew, r, t); Check(1, S.Paired(empty, empty, r), N.TooFew, r, t); Check(6, S.MannWhitney(empty, empty, r), N.TooFew, r, t)
+  END;
+  (* The example of the README *)
+  ASSERT(M.Parse("142; 128; 155; 137; 149; 133", before, errorAt) = M.Ok); ASSERT(M.Parse("138; 125; 149; 135; 144; 131", after, errorAt) = M.Ok);
+  ASSERT(S.Paired(before, after, r) = N.Ok); ASSERT(ABS(r.p - 0.0027) < 0.00005); ASSERT(S.TwoSample(before, after, r) = N.Ok); ASSERT(ABS(r.p - 0.5155) < 0.00005)
+END All;
+
+(* ---- Mistakes ---- *)
+
+PROCEDURE Mistake(k: INTEGER);
+VAR t, x, y: M.Matrix; r: T.Result; i: INTEGER; d: D.Distribution; e, f, h: REAL;
+BEGIN
+  M.Zero(3, 2, t); M.Zero(6, 1, x); M.Zero(1, 4, y); ASSERT(D.Normal(0.0, 1.0, d) = N.Ok);
+  CASE k OF
+    0: i := S.OneSample(t, 0.0, r) | 1: i := S.Paired(t, x, r) | 2: i := S.TwoSample(x, t, r) | 3: i := S.Welch(t, x, r) | 4: i := S.Variance(t, 1.0, r) | 5: i := S.VarianceRatio(x, t, r)
+  | 6: i := S.MannWhitney(t, x, r) | 7: i := S.Wilcoxon(x, t, r) | 8: i := S.KolmogorovSmirnov(t, d, r) | 9: i := S.KolmogorovSmirnovTwo(x, t, r)
+  | 10: i := S.ShiftInterval(t, x, 0.9, e, f, h) | 11: i := S.PairedShiftInterval(x, t, 0.9, e, f, h)
+  | 12: i := S.Paired(x, y, r) | 13: i := S.Wilcoxon(x, y, r) | 14: i := S.PairedShiftInterval(x, y, 0.9, e, f, h)
+  END
+END Mistake;
+
+PROCEDURE main(): INTEGER;
+VAR text: STRING; k, at: INTEGER;
+BEGIN
+  IF Process.ArgumentCount() = 0 THEN Random.Seed(g, 4711); All
+  ELSE ASSERT(Process.Argument(0, text) = Process.Ok); ASSERT(Text.ParseInt(text, k, at) = 0); Mistake(k)
+  END
+RETURN 0
+END main;
+END Main.

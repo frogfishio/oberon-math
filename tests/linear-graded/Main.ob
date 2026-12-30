@@ -1,0 +1,203 @@
+MODULE Main;
+(* Eigenvalues and singular values of graded and badly scaled matrices, whose
+   elements run from about 2^-500 to 2^500. The bounds are those of
+   docs/LINEAR.md. Residuals are formed with about 32 digits. *)
+IMPORT Grid := Numbers.Internal.Grid, M := Numbers.Matrix, L := Numbers.Linear, S := Numbers.Spectrum, Math, Text, IO, C := IO.Console, Store := Numbers.Internal.Store, Lines := Numbers.Internal.Lines;
+
+CONST
+  Ok = S.Ok;
+  Kinds = 8;
+  Unit = 1.1102230246251565E-16;
+
+VAR errorAt: INTEGER; seed: INTEGER; worst: ARRAY 8 OF REAL;     (* SVD, its vectors, symmetric, its vectors, general, small values, the same in two ways, determinants *)
+
+PROCEDURE Uniform(): REAL;                      (* from -1 to 1 *)
+BEGIN seed := (seed * 1103515245 + 12345) MOD 2147483648
+RETURN FLT(seed) / 1073741824.0 - 1.0
+END Uniform;
+
+PROCEDURE Note(k: INTEGER; x, limit: REAL);
+BEGIN IF ~(x <= worst[k]) THEN worst[k] := x END; ASSERT(x <= limit) END Note;
+
+(* The largest element of |a * x - y * diag(d) - z * diag(e)|, over u * n * size. *)
+PROCEDURE Residual(a, x, y, d, z, e: M.Matrix; size: REAL): REAL;
+VAR g, h, p, q: Grid.Grid; i, j: INTEGER; hi, lo, most: REAL;
+BEGIN
+  Store.Load(a, FALSE, g); DEFER Grid.Close(g); Store.Load(x, TRUE, h); DEFER Grid.Close(h);
+  Store.Load(y, FALSE, p); DEFER Grid.Close(p); Store.Load(z, FALSE, q); DEFER Grid.Close(q); most := 0.0;
+  FOR i := 0 TO g.lines - 1 DO
+    FOR j := 0 TO h.lines - 1 DO
+      hi := 0.0; lo := 0.0; Grid.AddProduct(-Grid.Get(p, i, j), M.Item(d, j), hi, lo); Grid.AddProduct(-Grid.Get(q, i, j), M.Item(e, j), hi, lo);
+      Grid.WideDot(g, i, h, j, hi, lo); hi := ABS(hi + lo); IF ~(hi <= most) THEN most := hi END
+    END
+  END;
+  IF most # 0.0 THEN most := most / size / Unit / FLT(Math.Max(1, Math.Max(g.lines, g.size))) END
+RETURN most
+END Residual;
+
+(* How far the columns of q are from orthonormal. *)
+PROCEDURE Skew(q: M.Matrix): REAL;
+VAR t, one, d, zero: M.Matrix;
+BEGIN
+  M.Transpose(q, t); M.Identity(M.Columns(q), one); M.Zero(M.Columns(q), 1, zero); M.Diagonal(one, d)
+RETURN Residual(t, q, one, d, one, zero, 1.0)
+END Skew;
+
+PROCEDURE CheckSVD(a: M.Matrix);
+VAR u, s, v, t, zero: M.Matrix;
+BEGIN
+  M.Zero(Math.Min(M.Rows(a), M.Columns(a)), 1, zero); M.Transpose(a, t); ASSERT(S.SVD(a, u, s, v) = Ok);
+  Note(1, Skew(u), 4.0); Note(1, Skew(v), 4.0);
+  Note(0, Residual(a, v, u, s, u, zero, M.Largest(a)), 4.0); Note(0, Residual(t, u, v, s, v, zero, M.Largest(a)), 4.0)
+END CheckSVD;
+
+PROCEDURE CheckSymmetric(a: M.Matrix);
+VAR v, w, t, b, zero: M.Matrix;
+BEGIN
+  M.Transpose(a, t); M.Add(a, t, b); M.Zero(M.Rows(a), 1, zero); ASSERT(S.Symmetric(b, w, v) = Ok);
+  Note(3, Skew(v), 4.0); Note(2, Residual(b, v, v, w, v, zero, M.Largest(b)), 4.0)
+END CheckSymmetric;
+
+PROCEDURE CheckGeneral(a: M.Matrix);
+VAR w, re, im, x, y, minus: M.Matrix; size: REAL;
+BEGIN
+  ASSERT(S.General(a, w, re, im) = Ok); size := M.Largest(a);
+  M.Column(w, 0, x); M.Column(w, 1, y); M.Scale(-1.0, y, minus);
+  Note(4, Residual(a, re, re, x, im, minus, size), 8.0); Note(4, Residual(a, im, re, y, im, x, size), 8.0)
+END CheckGeneral;
+
+(* Rows, columns, both, the lower right corner, or every element by itself *)
+PROCEDURE Make(kind, m, n, step: INTEGER; VAR a: M.Matrix);
+VAR i, j: INTEGER; x: REAL;
+BEGIN
+  M.Zero(m, n, a);
+  FOR i := 0 TO m - 1 DO
+    FOR j := 0 TO n - 1 DO
+      x := 0.999 * Uniform();
+      IF kind = 0 THEN PACK(x, -step * i) ELSIF kind = 1 THEN PACK(x, -step * j) ELSIF kind = 2 THEN PACK(x, step * (j - i)) ELSIF kind = 3 THEN PACK(x, step * (i - j))
+      ELSIF kind = 4 THEN PACK(x, -step * Math.Max(i, j)) ELSIF kind = 5 THEN PACK(x, -(step MOD 60) * Math.Max(i, j))
+      ELSIF kind = 6 THEN PACK(x, FLOOR(Uniform() * 500.0)) ELSE PACK(x, FLOOR(Uniform() * 40.0))
+      END;
+      M.Set(a, i, j, x)
+    END
+  END
+END Make;
+
+PROCEDURE Families(count: INTEGER);
+VAR kind, k, m, n: INTEGER; a: M.Matrix;
+BEGIN
+  FOR kind := 0 TO Kinds - 1 DO
+    FOR k := 0 TO count - 1 DO
+      n := 2 + k MOD 9; m := n; IF k MOD 7 = 4 THEN m := n + 3 END;
+      Make(kind, m, n, FLOOR((Uniform() + 1.0) * 500.0 / FLT(m)), a); CheckSVD(a);
+      IF m = n THEN CheckGeneral(a); CheckSymmetric(a) ELSE M.Transpose(a, a); CheckSVD(a) END
+    END
+  END
+END Families;
+
+(* What was reported, and small values beside large ones. *)
+PROCEDURE Cases;
+VAR a, u, s, v, w, re, im: M.Matrix; e, i: INTEGER; t: REAL;
+BEGIN
+  ASSERT(M.Parse("0.6132593303073333 -651615623.793761 6.101321711693788e+17; 2.930802530572658e-10 0.9509184222082816 -239888634.48879123; 4.453902459027188e-19 6.406635458693014e-10 -0.24185471438491768", a, errorAt) = M.Ok); CheckGeneral(a);
+  (* Two nearly parallel columns that are tiny beside the first *)
+  FOR i := 0 TO 8 DO
+    e := 200 + 50 * i; t := 1.0; PACK(t, -e); M.Zero(3, 3, a); M.Set(a, 0, 0, 1.0);
+    M.Set(a, 1, 1, t); M.Set(a, 1, 2, t); M.Set(a, 2, 1, t); M.Set(a, 2, 2, t * 1.00000095367431640625); CheckSVD(a)
+  END;
+  (* Exchanged without a turn, the first two lines leave the pair of the first and the last out. *)
+  ASSERT(M.Parse("3.1587178958612577e-128 1.1548514697119621e-45 4.712324502523306e91; -2.462462048515572e-22 -1.523303520091024e-11 -0.00020301042626670097; -6.602274979277468e57 -3.96931628117319e-82 -2.125452223625492e-145", a, errorAt) = M.Ok); CheckSVD(a);
+  (* A small number beside a large one keeps all its digits. *)
+  ASSERT(M.Parse("1e300 0; 0 1.234567890123456e-20", a, errorAt) = M.Ok);
+  ASSERT(S.Symmetric(a, w, v) = Ok); ASSERT(M.Format(w) = "1.234567890123456e-20; 1e300");
+  ASSERT(S.SVD(a, u, s, v) = Ok); ASSERT(M.Item(s, 0) = 1.0E+300); Note(5, ABS(M.Item(s, 1) / 1.234567890123456E-20 - 1.0) / Unit, 4.0);
+  ASSERT(S.General(a, w, re, im) = Ok); ASSERT(M.Format(w) = "1.234567890123456e-20 0.0; 1e300 0.0")
+END Cases;
+
+(* From 16 lines on, and if their sizes are alike, Symmetric goes by way of three
+   diagonals: ordinary matrices, many zeros, few independent lines, equal eigenvalues,
+   some that fall apart, and the ends of the range *)
+PROCEDURE Plain(kind, n: INTEGER; VAR a: M.Matrix);
+VAR i, j: INTEGER; x: REAL; g: Grid.Grid; v: ARRAY 100 OF REAL;
+BEGIN
+  Grid.Open(g, n, n); FOR i := 0 TO n - 1 DO v[i] := Uniform() END;
+  FOR i := 0 TO n - 1 DO
+    FOR j := 0 TO n - 1 DO
+      x := Uniform();
+      IF kind = 1 THEN x := FLT(FLOOR(x + 1.0)) ELSIF kind = 2 THEN x := FLT(FLOOR(4.0 * v[i]) * FLOOR(4.0 * v[j]) + (i MOD 3) * (j MOD 3)) ELSIF kind = 3 THEN x := FLT((i + 1) * (j + 1) + ORD(x > 0.8))
+      ELSIF kind = 4 THEN x := v[i] * v[j]; IF i = j THEN x := x + 3.0 END ELSIF kind = 5 THEN x := 0.0; IF i = j THEN x := 2.0 ELSIF ABS(i - j) = 1 THEN x := -1.0 END
+      ELSIF kind = 6 THEN IF x < 0.8 THEN x := 0.0 END ELSIF kind = 7 THEN PACK(x, 900) ELSIF kind = 8 THEN PACK(x, -900)
+      ELSIF kind = 9 THEN IF i DIV 5 # j DIV 5 THEN x := 0.0 END ELSIF kind = 10 THEN x := FLT(ORD(i = j)) ELSIF kind = 11 THEN x := 0.0 END;
+      Grid.Put(g, i, j, x)
+    END
+  END;
+  Store.Save(g, FALSE, a); Grid.Close(g)
+END Plain;
+
+(* Small eigenvalues to all their digits, for lines from 1 down to about 1E-6. The same
+   matrix with one line more that is much smaller is not alike, and goes by Jacobi. *)
+PROCEDURE Two(n: INTEGER);
+VAR a, b, v, x, y: M.Matrix; g, h: Grid.Grid; i, j: INTEGER; t: REAL;
+BEGIN
+  Grid.Open(g, n, n); Grid.Open(h, n + 1, n + 1); Grid.Put(h, n, n, 1.0E-40);
+  FOR i := 0 TO n - 1 DO FOR j := 0 TO i DO
+    t := 0.5 / FLT(n) * Uniform(); IF i = j THEN t := 1.0 + t END; PACK(t, -(18 * (i + j)) DIV (n - 1));
+    Grid.Put(g, i, j, t); Grid.Put(g, j, i, t); Grid.Put(h, i, j, t); Grid.Put(h, j, i, t)
+  END END;
+  Store.Save(g, FALSE, a); Store.Save(h, FALSE, b); Grid.Close(g); Grid.Close(h);
+  ASSERT(S.Symmetric(a, x, v) = Ok); ASSERT(S.Symmetric(b, y, v) = Ok); ASSERT(M.Item(x, 0) < 1.0E-10);
+  FOR i := 0 TO n - 1 DO Note(6, ABS(M.Item(x, i) / M.Item(y, i + 1) - 1.0) / Unit, 8.0) END
+END Two;
+
+(* Eigenvalues from 1 down to about 2^-50: only the turns of Jacobi find the smallest.
+   Their product is the determinant, which has 32 digits to begin with. *)
+PROCEDURE Steep(n: INTEGER);
+VAR a, v, w: M.Matrix; i, j, e, all: INTEGER; t, p, q: REAL;
+BEGIN
+  M.Zero(n, n, a);
+  FOR i := 0 TO n - 1 DO FOR j := 0 TO i DO
+    t := 0.5 / FLT(n) * Uniform(); IF i = j THEN t := 1.0 + t END; PACK(t, -(25 * (i + j)) DIV n); M.Set(a, i, j, t); M.Set(a, j, i, t)
+  END END;
+  ASSERT(S.Symmetric(a, w, v) = Ok); p := 1.0; all := 0;
+  FOR i := 0 TO n - 1 DO p := p * M.Item(w, i); IF p > 0.0 THEN e := Lines.Exponent(p); PACK(p, -e); INC(all, e) END END;
+  q := L.DeterminantParts(a, e); PACK(q, e - all); Note(7, ABS(p / q - 1.0) / Unit / FLT(n), 8.0)
+END Steep;
+
+(* Elements with any powers of two, one by one, by lines, or falling along the lines, many zeros, and lines of ones that
+   differ by almost nothing. A line of the triangle can then vanish at one turn beside all that rounding has
+   done to it. *)
+PROCEDURE Wild(count: INTEGER);
+VAR a: M.Matrix; k, i, j, n, most, step, e: INTEGER; x: REAL; row, column: ARRAY 8 OF INTEGER;
+  PROCEDURE Power(most: INTEGER): INTEGER; RETURN FLOOR(Uniform() * FLT(most)) END Power;
+BEGIN
+  FOR k := 0 TO count - 1 DO
+    n := 2 + k DIV 7 MOD 7; most := 10; IF ODD(k DIV 7) THEN most := 490 END; step := 1 + ABS(Power(59)); M.Zero(n, n, a);
+    FOR i := 0 TO n - 1 DO row[i] := Power(most); column[i] := Power(most) END;
+    FOR i := 0 TO n - 1 DO FOR j := 0 TO n - 1 DO
+      e := Power(most); IF k MOD 7 = 1 THEN e := row[i] + column[j] ELSIF k MOD 7 = 2 THEN e := step * (j - i) ELSIF k MOD 7 = 3 THEN e := -step * (i + j) END;
+      x := Uniform(); PACK(x, e); IF (k MOD 7 = 4) & (Uniform() < 0.0) THEN x := 0.0 END;
+      IF k MOD 7 >= 5 THEN x := 1.0; IF Uniform() < -0.4 THEN x := 1.0E-300 ELSIF Uniform() < -0.8 THEN x := 1.0E-160 END; IF (j < i) & (k MOD 7 = 5) THEN x := 0.0 END END;
+      M.Set(a, i, j, x)
+    END END;
+    CheckSVD(a); IF k MOD 4 = 0 THEN CheckGeneral(a); CheckSymmetric(a) END
+  END
+END Wild;
+
+PROCEDURE Large;
+VAR k, kind: INTEGER; a: M.Matrix;
+BEGIN
+  FOR k := 0 TO 59 DO kind := k MOD 12; Plain(kind, 16 + k DIV 3, a); CheckSymmetric(a) END;
+  FOR k := 0 TO 23 DO Make(k MOD Kinds, 16 + k, 16 + k, 1 + k MOD 7, a); CheckSymmetric(a) END;
+  FOR k := 0 TO 35 DO Plain(k MOD 12, 20 + k DIV 2, a); CheckSVD(a) END;
+  FOR k := 0 TO 34 DO Plain(1 + k MOD 5 + ORD(k MOD 7 = 4), 40 + 10 * (k DIV 5), a); CheckSVD(a) END;
+  FOR k := 16 TO 25 DO Two(k); Steep(k) END
+END Large;
+
+PROCEDURE main(): INTEGER;
+VAR k: INTEGER; line: STRING;
+BEGIN
+  seed := 5; Cases; Families(150); Wild(3000); Large; line := "largest residuals over u * n:";
+  FOR k := 0 TO 7 DO line := line + (" " + Text.FromReal(worst[k])) END; ASSERT(C.PrintLine(line) = IO.Ok)
+RETURN 0
+END main;
+END Main.

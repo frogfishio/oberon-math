@@ -1,0 +1,446 @@
+(** Systems of differential equations y' = f(t, y) from a given start.
+
+   Start gives a Path its first state. Solve follows the equations to another
+   time, forwards or backwards. Then State gives the solution at any time
+   between.
+
+   The method is that of Dormand and Prince, of order 5 with a comparison of
+   order 4 that chooses the steps. The same path is followed twice at once, the
+   second time with every step cut in half. The answer is the second one. The
+   error is the largest difference of the two, and what the single steps add to
+   it. If that is more than the tolerance allows, the whole is done again with
+   smaller steps.
+
+   So the error covers what the steps before have done to the later ones. It is
+   an estimate and not a proof all the same: something in f that is over between
+   two of the times it was asked for goes unnoticed. *)
+MODULE Numbers.Differential;
+IMPORT Math, Grid := Numbers.Internal.Grid, N := Numbers, Words := Numbers.Text, M := Numbers.Matrix, F := Numbers.Functions, Tables := Numbers.Internal.Tables, Store := Numbers.Internal.Store, Mistake := Numbers.Internal.Mistake;
+
+CONST
+  (** The estimated error of each element is within the tolerance on the whole path. *)
+  Ok* = M.Ok;
+  (** The tolerance is negative, a NaN or more than 1, or a time is outside the path. *)
+  InvalidRange* = M.InvalidRange;
+  (** A state with more than MaxSize elements. *)
+  TooLarge* = M.TooLarge;
+  (** A state without an element. *)
+  TooFew* = M.TooFew;
+  (** The equations gave no finite number at the start or near the place reached, an element of the slope was not set, or the solution goes to
+      infinity. *)
+  NotFinite* = M.NotFinite;
+  (** The limit of steps was reached first. *)
+  Unfinished* = M.Unfinished;
+  (** The tolerance is out of reach. *)
+  NotSettled* = M.NotSettled;
+  (** The system refuses the memory that the work would take. Nothing was changed. On macOS this cannot always be told before. *)
+  NoMemory* = M.NoMemory;
+
+  (** The most equations in a system. *)
+  MaxSize* = 256;  (* LIMITS.md#equations-of-a-path *)
+  (* STOPGAP: states are arrays of this fixed size. Grids would replace them. *)
+  UsualSteps = 50000;  (* LIMITS.md#steps-of-a-path *)
+  (* Without a limit a call would not come back for equations that are stiff or chaotic.
+     This many take less than a second for a few plain equations, so that such a mistake
+     shows at once. When it is reached the status is Unfinished, and the caller can
+     allow more. *)
+  (** What a tolerance of 0 stands for. *)
+  DefaultTolerance* = 1.0E-8;
+  Unit = 1.1102230246251565E-16;        (* 2^-53. LIMITS.md#form-of-a-real *)
+  Infinity = N.Infinity;
+  Early = 500;                          (* so many steps without an idea of the sizes to come, then a look ahead. It refuses nothing. LIMITS.md#two-ways-to-the-same-result *)
+
+TYPE
+  (** The equations: set dy[i] for each i of the system to the slope of y[i] at
+     the time t. Both arrays have MaxSize elements, and those behind the system
+     do not matter. A dy[i] that is not set gives NotFinite. *)
+  Field* = PROCEDURE(t: REAL; y: ARRAY OF REAL; VAR dy: ARRAY OF REAL);
+  (** The same with numbers of your own in the context c. Numbers.Functions shows how one is made. *)
+  FieldWith* = PROCEDURE(t: REAL; y: ARRAY OF REAL; VAR dy: ARRAY OF REAL; VAR c: F.Context);
+
+  (** A solution from its start to `end` of the last call, a plain value. Before `Solve`, tolerance may be set, and 0 stands for DefaultTolerance.
+      Afterwards steps counts the steps, calls the calls of the equations in all tries, and error is the largest estimate of all elements.
+      `At`, `State`, `Time` and `Error` read the rest. *)
+  Path* = RECORD
+    tolerance*: REAL; error*: REAL; steps*, calls*: INTEGER;
+    begin, end: REAL;
+    first, errors: M.Matrix;
+    nodes: M.Matrix             (* in each line a time, the state and its slope. There are 2 * steps + 1 *)
+  END;
+
+  (** steps: how many steps a path may have. 0 or less allows nothing. Some tries end too far from the tolerance: all together take three times as many at
+      most. *)
+  Limits* = RECORD steps*: INTEGER END;
+
+  Plain = RECORD (F.Context) f: Field END;
+  Numbers = ARRAY MaxSize OF REAL;
+  Stages = ARRAY 7 OF Numbers;  (* LIMITS.md#terms-of-a-method *)
+  Run = RECORD y, low: Numbers; k: Stages END;   (* the state with 32 digits, and in k[0] its slope *)
+
+PROCEDURE Larger(x, y: REAL): REAL;
+BEGIN IF y > x THEN x := y END
+RETURN x
+END Larger;
+
+(* What the sum s = a + b lost by rounding *)
+PROCEDURE Rest(a, b, s: REAL): REAL;
+VAR t: REAL;
+BEGIN t := s - a
+RETURN (a - (s - t)) + (b - t)
+END Rest;
+
+(* By how much the next step may be longer, when the last one had the error x in
+   units of what is allowed *)
+PROCEDURE Factor(x: REAL): REAL;
+VAR y: REAL;
+BEGIN
+  y := 5.0; IF x > 1.0E+10 THEN y := 0.1 ELSIF x > 1.0E-4 THEN y := 0.9 * Math.Exp(-0.2 * Math.Log(x)) END;  (* LIMITS.md#next-step-of-a-path *)
+  IF y > 5.0 THEN y := 5.0 ELSIF y < 0.1 THEN y := 0.1 END  (* LIMITS.md#next-step-of-a-path *)
+RETURN y
+END Factor;
+
+(** A path that stands at the state first, a vector, at the time t. TooFew without
+   an element, TooLarge with more than MaxSize, NotFinite if a number is not
+   finite. The tolerance stays as it was set. *)
+PROCEDURE Start*(t: REAL; first: M.Matrix; VAR path: Path): INTEGER;
+VAR p: Path; status: INTEGER;
+BEGIN
+  IF (M.Columns(first) # 1) & (M.Rows(first) > 0) THEN Mistake.Stop("Differential.Start", "a state has 1 column, not the size " + M.Shape(first)) END;
+  status := Ok; IF M.Rows(first) = 0 THEN status := TooFew ELSIF M.Rows(first) > MaxSize THEN status := TooLarge ELSIF ~Math.IsFinite(t) OR ~M.IsFinite(first) THEN status := NotFinite END;
+  IF status = Ok THEN
+    p.tolerance := path.tolerance; p.error := 0.0; p.steps := 0; p.calls := 0; p.begin := t; p.end := t; p.first := first; M.Zero(M.Rows(first), 1, p.errors); path := p
+  END
+RETURN status
+END Start;
+
+(** The limits that the other calls use: 50000 steps. *)
+PROCEDURE Defaults*(VAR limits: Limits);
+BEGIN limits.steps := UsualSteps END Defaults;
+
+(** A sentence for a status of this module. *)
+PROCEDURE Describe*(status: INTEGER): STRING;
+VAR text: STRING;
+BEGIN IF status = Unfinished THEN text := "The limit of steps was reached. Raise limits.steps and call SolveWithin. If the end stays far, the equations have parts that fade fast (they are stiff), and this method is not for them." ELSE text := Words.Describe(status) END
+RETURN text
+END Describe;
+
+(** Follow the equations f with a context from the start of the path to the
+   time end. A path that was solved before starts from its beginning again.
+
+   Ok means that for each element the error is at most the tolerance times the
+   largest magnitude the element had, or is lost in the rounding of the largest
+   element.
+   Unfinished: limits.steps was reached first. That is also how equations end that have parts
+   that fade so fast that this method is not for them. NotSettled: the tolerance is out of reach. The solution
+   may react to small changes too strongly.
+   InvalidRange: the tolerance is negative, a NaN or more than 1. NotFinite: f returned no finite number at the
+   start, or everywhere near the place reached, or the solution goes to infinity.
+
+   The error is an estimate. It can be too low where the right side has a kink or
+   a jump: 3 times in 1200 tests, by up to 4.2 times. If you know when that is,
+   solve up to there and start again. A push that is over between two of the times f was asked for is not in the
+   error at all.
+
+   The error counts from the first state, which is taken as exact. A path without
+   a state stops the program. *)
+PROCEDURE SolveWithin*(VAR path: Path; f: FieldWith; VAR context: F.Context; end: REAL; limits: Limits): INTEGER;  (* LIMITS.md#terms-of-a-method, LIMITS.md#counts-of-the-method *)
+VAR
+  p: Path; g, bigger: Grid.Grid; n, i, j, status, calls, steps, limit, most, all: INTEGER; tolerance, local, span, t, next, h, half, ratio, top, x: REAL; done, strange, scout: BOOLEAN;
+  rough, fine, old, other, probe: Run;  (* the path in whole steps and in halves, copies of the two, and a whole step from the second *)
+  known: Numbers;                       (* what sizes to expect, or 0 *)
+  second: Numbers; middle: Run;      (* the gaps and the slopes of the first half *)
+  chance: REAL;
+  start, size, off, dust, alone: Numbers;       (* of each element: at first, the largest so far, the largest difference, what rounding can do, and the errors of the single steps *)
+
+  PROCEDURE Ask(t: REAL; y: Numbers; VAR dy: Numbers): BOOLEAN;
+  VAR i: INTEGER; good: BOOLEAN;
+  BEGIN
+    FOR i := 0 TO n - 1 DO dy[i] := Infinity END; INC(calls); f(t, y, dy, context); good := TRUE;
+    FOR i := 0 TO n - 1 DO IF ~Math.IsFinite(dy[i]) THEN good := FALSE END END
+  RETURN good
+  END Ask;
+
+  (* The slopes of a step from t to next, the last of them at the new state,
+     which is left in r. FALSE if something is not finite. *)
+  PROCEDURE Step(t, next: REAL; VAR r: Run): BOOLEAN;
+  VAR s, i, j: INTEGER; h, d, e, x: REAL; at: Numbers; good: BOOLEAN;
+  BEGIN
+    h := next - t; good := TRUE; s := 1;
+    WHILE good & (s < 6) DO
+      FOR i := 0 TO n - 1 DO d := 0.0; FOR j := 0 TO s - 1 DO d := d + Tables.a[s, j] * r.k[j][i] END; at[i] := r.y[i] + h * d; IF ~Math.IsFinite(at[i]) THEN good := FALSE END END;
+      IF good THEN x := t + Tables.c[s] * h; IF s = 5 THEN x := next END; good := Ask(x, at, r.k[s]) END; INC(s)
+    END;
+    IF good THEN
+      FOR i := 0 TO n - 1 DO
+        d := r.low[i]; e := 0.0; FOR j := 0 TO 5 DO e := e + Tables.a[6, j] * r.k[j][i] END; d := d + h * e;
+        e := r.y[i] + d; r.low[i] := Rest(r.y[i], d, e); r.y[i] := e; IF ~Math.IsFinite(e) THEN good := FALSE END
+      END;
+      IF good THEN good := Ask(next, r.y, r.k[6]) END
+    END
+  RETURN good
+  END Step;
+
+  (* to := from, only as much as the system needs *)
+  PROCEDURE Copy(from: Run; VAR to: Run);
+  VAR i, j: INTEGER;
+  BEGIN
+    FOR i := 0 TO n - 1 DO to.y[i] := from.y[i]; to.low[i] := from.low[i] END;
+    FOR j := 0 TO 6 DO FOR i := 0 TO n - 1 DO to.k[j][i] := from.k[j][i] END END
+  END Copy;
+
+  PROCEDURE Last(VAR r: Run);                   (* the last slope of a step is the first of the next *)
+  VAR i: INTEGER;
+  BEGIN FOR i := 0 TO n - 1 DO r.k[0][i] := r.k[6][i] END END Last;
+
+  (* What the result of order 5 and that of order 4 differ in element i *)
+  PROCEDURE Gap(r: Run; h: REAL; i: INTEGER): REAL;
+  VAR j: INTEGER; d: REAL;
+  BEGIN d := 0.0; FOR j := 0 TO 6 DO d := d + Tables.e[j] * r.k[j][i] END
+  RETURN ABS(h * d)
+  END Gap;
+
+  PROCEDURE Steepest(r: Run; i: INTEGER): REAL;
+  VAR j: INTEGER; x: REAL;
+  BEGIN x := 0.0; FOR j := 0 TO 6 DO x := Larger(x, ABS(r.k[j][i])) END
+  RETURN x
+  END Steepest;
+
+  (* The largest gap of the step in units of what is allowed. An element that
+     has been about 0 so far is measured by what its slope makes of it, or by a tenth
+     of the size it is known to reach. *)
+  PROCEDURE Judge(h: REAL): REAL;
+  VAR i: INTEGER; d, x, k, worst: REAL;
+  BEGIN
+    top := 0.0; worst := 0.0;
+    FOR i := 0 TO n - 1 DO top := Larger(top, Larger(size[i], ABS(rough.y[i]))) END;
+    FOR i := 0 TO n - 1 DO
+      d := Gap(rough, h, i);
+      IF d > 0.0 THEN
+        x := Larger(size[i], ABS(rough.y[i])); k := Steepest(rough, i); IF size[i] < ABS(h) * k THEN x := Larger(x, 0.01 * ABS(span) * k) END;
+        x := Larger(local * Larger(x, 0.1 * known[i]), 2.0 * Unit * top); IF x > 0.0 THEN worst := Larger(worst, d / x) ELSE worst := Infinity END
+      END
+    END
+  RETURN worst
+  END Judge;
+
+  (* Add up the error of the step h, as probe and other took it from the same
+     state. On a smooth solution both gaps are tiny beside what the slope varies
+     in the step, or the halves have a far smaller one than the whole, and the
+     two results are much closer than the gap. If not, f has a kink or a jump
+     there, and the difference may be small by chance. Then the step counts with
+     a tenth of what the slope varies in it, and the difference of the two paths
+     with a factor that makes up for the chance. *)
+  PROCEDURE Weigh(h: REAL);
+  VAR i, j: INTEGER; d, gap, low, high, x: REAL;
+  BEGIN
+    FOR i := 0 TO n - 1 DO
+      d := ABS((probe.y[i] - other.y[i]) + (probe.low[i] - other.low[i])); gap := Gap(probe, h, i); second[i] := second[i] + Gap(other, 0.5 * h, i);
+      low := Infinity; high := -Infinity;
+      FOR j := 0 TO 6 DO
+        x := probe.k[j][i]; IF x < low THEN low := x END; IF x > high THEN high := x END; x := other.k[j][i]; IF x < low THEN low := x END; IF x > high THEN high := x END;
+        x := middle.k[j][i]; IF x < low THEN low := x END; IF x > high THEN high := x END
+      END;
+      x := ABS(h) * (high - low);
+      IF (gap + second[i] > 0.001 * x) & (gap + second[i] > 80.0 * Unit * (ABS(h) * Steepest(probe, i) + ABS(other.y[i]))) & ((second[i] > 0.2 * gap) OR (d > 0.3 * gap)) THEN
+        x := 0.1 * x; IF x > d THEN IF x > chance * d THEN IF d > 0.0 THEN chance := Larger(chance, x / d) ELSE chance := 1.0E+6 END END; d := x END
+      END;
+      alone[i] := alone[i] + d
+    END
+  END Weigh;
+
+  PROCEDURE Keep(line: INTEGER; t: REAL; y, dy: Numbers);
+  VAR i: INTEGER;
+  BEGIN Grid.Put(g, line, 0, t); FOR i := 0 TO n - 1 DO Grid.Put(g, line, 1 + i, y[i]); Grid.Put(g, line, 1 + n + i, dy[i]) END END Keep;
+
+  (* The error of element i, and its share of what is allowed *)
+  PROCEDURE Total(i: INTEGER): REAL;
+  RETURN chance * off[i] + alone[i] + dust[i] + 2.0 * Unit * size[i]
+  END Total;
+
+  PROCEDURE Share(i: INTEGER): REAL;
+  VAR x, y: REAL;
+  BEGIN x := Total(i); IF x > 0.0 THEN y := 1.0E-13; IF tolerance < y THEN y := tolerance END; x := x / Larger(tolerance * size[i], y * top) END  (* LIMITS.md#next-step-of-a-path *)
+  RETURN x
+  END Share;
+
+  (* A length to begin with: a hundredth of what the slopes need to change the
+     state by its own size *)
+  PROCEDURE FirstStep(): REAL;
+  VAR i: INTEGER; h, x: REAL;
+  BEGIN
+    h := ABS(span) / 100.0;
+    FOR i := 0 TO n - 1 DO IF (start[i] # 0.0) & (rough.k[0][i] # 0.0) THEN x := 0.01 * ABS(start[i]) / ABS(rough.k[0][i]); IF (x < h) & (x > 1.0E-6 * h) THEN h := x END END END;
+    IF span < 0.0 THEN h := -h END
+  RETURN h
+  END FirstStep;
+
+BEGIN
+  n := M.Rows(path.first); IF n = 0 THEN Mistake.Stop("Differential.Solve", "the path has no state yet, call Start") END;
+  p := path; status := Ok; calls := 0; tolerance := p.tolerance; IF tolerance = 0.0 THEN tolerance := DefaultTolerance END; most := limits.steps; span := end - p.begin;
+  IF ~Math.IsFinite(end) OR ~Math.IsFinite(span) THEN status := NotFinite ELSIF ~(tolerance > 0.0) OR (tolerance > 1.0) THEN status := InvalidRange ELSIF (most <= 0) & (span # 0.0) THEN status := Unfinished END;
+  IF status = Ok THEN
+    FOR i := 0 TO n - 1 DO start[i] := M.Item(p.first, i); known[i] := 0.0 END;
+    Grid.Open(g, 65, 2 * n + 1); all := 0; limit := Math.Min(Early, most); scout := FALSE; local := 0.1 * tolerance; done := FALSE;
+    WHILE ~done & (status = Ok) DO
+      steps := 0; t := p.begin; ratio := 0.0;
+      FOR i := 0 TO n - 1 DO rough.y[i] := start[i]; rough.low[i] := 0.0; size[i] := ABS(start[i]); off[i] := 0.0; dust[i] := 0.0; alone[i] := 0.0 END;
+      chance := 1.0;
+      IF ~Ask(t, start, rough.k[0]) THEN status := NotFinite ELSE Copy(rough, fine); Keep(0, t, start, rough.k[0]); h := FirstStep(); IF scout THEN h := span / FLT(Early) END END;
+      WHILE (status = Ok) & (t # end) & (steps < limit) DO
+        IF ABS(h) > 0.05 * ABS(span) THEN h := 0.05 * span END;
+        next := t + h; IF ABS(end - t) <= 1.01 * ABS(h) THEN next := end END; half := t + 0.5 * (next - t);  (* LIMITS.md#next-step-of-a-path *)
+        strange := FALSE; x := Infinity; Copy(rough, old);
+        IF Step(t, next, rough) THEN x := Judge(next - t); IF scout THEN x := 1.0 END ELSE strange := TRUE END;
+        IF x <= 1.0 THEN
+          (* fine moves on only if both halves are good *)
+          Copy(fine, other);
+          IF Step(t, half, other) THEN
+            Keep(2 * steps + 1, half, other.y, other.k[6]); FOR i := 0 TO n - 1 DO second[i] := Gap(other, half - t, i) END; Copy(other, middle);
+            Last(other); Copy(fine, probe); IF ~Step(half, next, other) OR ~Step(t, next, probe) THEN strange := TRUE ELSE Weigh(next - t) END
+          ELSE strange := TRUE
+          END
+        END;
+        IF (x <= 1.0) & ~strange THEN
+          Copy(other, fine); Keep(2 * steps + 2, next, fine.y, fine.k[6]); Last(fine); Last(rough); INC(steps); h := next - t; t := next;
+          IF (t # end) & (2 * steps + 2 >= g.lines) THEN              (* room for the next steps, and for the matrix that keeps them *)
+            IF Grid.Room(4 * g.lines * (2 * n + 1)) THEN Grid.More(g, 2 * g.lines) ELSE status := NoMemory END
+          END;
+          top := 0.0; FOR i := 0 TO n - 1 DO size[i] := Larger(size[i], ABS(fine.y[i])); top := Larger(top, size[i]) END;
+          FOR i := 0 TO n - 1 DO
+            off[i] := Larger(off[i], ABS((rough.y[i] - fine.y[i]) + (rough.low[i] - fine.low[i]))); dust[i] := dust[i] + 2.0 * Unit * ABS(h * fine.k[0][i])
+          END;
+          IF ~scout THEN h := h * Factor(x) END
+        ELSIF scout THEN limit := 0            (* it fails: nothing is known *)
+        ELSE
+          Copy(old, rough); IF strange THEN h := 0.2 * (next - t) ELSE h := (next - t) * Factor(x) END;
+          IF ABS(h) <= 16.0 * Unit * Larger(ABS(t), ABS(span) * 1.0E-6) THEN IF strange THEN status := NotFinite ELSE status := NotSettled END END
+        END
+      END;
+      all := all + steps;
+      IF scout THEN                             (* sizes that both paths agree on *)
+        FOR i := 0 TO n - 1 DO IF (t = end) & (off[i] < 0.1 * size[i]) THEN known[i] := size[i] END END; scout := FALSE; limit := most  (* LIMITS.md#next-step-of-a-path *)
+      ELSIF status = Ok THEN
+        IF t # end THEN                         (* a small beginning can take all the steps: look ahead with equal ones *)
+          IF (limit = Early) & (most > Early) THEN scout := TRUE; limit := Early + 1 ELSE status := Unfinished END
+        ELSE
+          FOR i := 0 TO n - 1 DO ratio := Larger(ratio, Share(i)) END;
+          IF ratio <= 1.0 THEN done := TRUE; FOR i := 0 TO n - 1 DO IF ~Math.IsFinite(Total(i)) THEN done := FALSE; status := NotFinite END END        (* a NaN never counts as the larger one *)
+          ELSIF local < Unit THEN status := NotSettled
+          ELSIF all > most THEN status := Unfinished
+          ELSE local := local * Larger(0.001, 0.3 / ratio)
+          END
+        END
+      END
+    END;
+    IF done THEN
+      Grid.Open(bigger, 2 * steps + 1, 2 * n + 1); FOR i := 0 TO 2 * steps DO Grid.Copy(bigger, i, g, i, 0) END; Store.Save(bigger, FALSE, p.nodes); Grid.Close(bigger);
+      Grid.Open(bigger, 1, n); p.error := 0.0; FOR i := 0 TO n - 1 DO x := Total(i); Grid.Put(bigger, 0, i, x); p.error := Larger(p.error, x) END; Store.Save(bigger, TRUE, p.errors); Grid.Close(bigger);
+      p.steps := steps; p.calls := calls; p.end := end; path := p
+    END;
+    Grid.Close(g)
+  END
+RETURN status
+END SolveWithin;
+
+(** SolveWithin with the limits of Defaults. *)
+PROCEDURE SolveWith*(VAR path: Path; f: FieldWith; VAR context: F.Context; end: REAL): INTEGER;
+VAR limits: Limits;
+BEGIN Defaults(limits)
+RETURN SolveWithin(path, f, context, end, limits)
+END SolveWith;
+
+PROCEDURE Pass(t: REAL; y: ARRAY OF REAL; VAR dy: ARRAY OF REAL; VAR c: F.Context);
+BEGIN c(Plain).f(t, y, dy) END Pass;
+
+(** Follow the equations f from the start of the path to the time end, forwards or backwards, with an error within path.tolerance on the
+    whole way. `SolveWithin` explains the statuses. On failure path stays as it was.
+
+    Ok rests on an estimate. f is asked at some hundred times at least, and what happens between two of them goes unnoticed. Measured
+    with short bell-shaped pushes beside nine ordinary slopes, on ways of length 0.01 to 100: at the preset tolerance none was missed with a deviation
+    of 1/1000 of the way, some were with 1/2000, and with 1/10000 most. That is no promise. A looser tolerance makes the steps longer: with 1e-3
+    one of 1/1000 was missed too. If you know when something happens, solve to a time shortly before it, then in a second call to one shortly after
+    it, and go on from there: each call takes 20 steps or more on its own way. *)
+PROCEDURE Solve*(VAR path: Path; f: Field; end: REAL): INTEGER;
+VAR c: Plain;
+BEGIN c.f := f
+RETURN SolveWith(path, Pass, c, end)
+END Solve;
+
+(** The number of equations of a path, 0 for a path that no call has made. *)
+PROCEDURE Equations*(path: Path): INTEGER;
+RETURN M.Rows(path.first)
+END Equations;
+
+PROCEDURE CheckElement(call: STRING; path: Path; i: INTEGER);
+BEGIN IF (i < 0) OR (i >= M.Rows(path.first)) THEN Mistake.Stop(call, "there is no such element, the state is " + M.Shape(path.first)) END END CheckElement;
+
+(** The estimate for element i, the largest on the whole path. It can be too low if
+   the right side has kinks or jumps. *)
+PROCEDURE Error*(path: Path; i: INTEGER): REAL;
+BEGIN CheckElement("Differential.Error", path, i)
+RETURN M.Item(path.errors, i)
+END Error;
+
+(** The time after k steps, for 0 <= k <= path.steps. For a list or a drawing:
+   the times lie closer where the solution changes faster. *)
+PROCEDURE Time*(path: Path; k: INTEGER): REAL;
+VAR t: REAL;
+BEGIN
+  IF (k < 0) OR (k > path.steps) THEN Mistake.Stop("Differential.Time", "there is no such step") END;
+  t := path.begin; IF k > 0 THEN t := M.Get(path.nodes, 2 * k, 0) END
+RETURN t
+END Time;
+
+(* The step that t lies in, or -1 outside the path. *)
+PROCEDURE Find(path: Path; t: REAL): INTEGER;
+VAR low, high, m: INTEGER; back: BOOLEAN;
+BEGIN
+  low := 0; high := path.steps; back := path.end < path.begin;
+  IF ~((t >= path.begin) & (t <= path.end) OR (t <= path.begin) & (t >= path.end)) THEN low := -1
+  ELSE WHILE high - low > 1 DO m := (low + high) DIV 2; IF (M.Get(path.nodes, 2 * m, 0) <= t) # back THEN low := m ELSE high := m END END
+  END
+RETURN low
+END Find;
+
+(* Element i in step k: the polynomial of degree 5 with the values and the slopes
+   at both ends and in the middle. *)
+PROCEDURE Between(path: Path; k: INTEGER; t: REAL; i: INTEGER): REAL;
+VAR u, h, y, a, b, left, middle, right: REAL; n: INTEGER;
+BEGIN
+  n := M.Rows(path.first);
+  IF path.steps = 0 THEN y := M.Item(path.first, i)
+  ELSE
+    k := 2 * k; left := M.Get(path.nodes, k, 1 + i); middle := M.Get(path.nodes, k + 1, 1 + i); right := M.Get(path.nodes, k + 2, 1 + i);
+    IF t = M.Get(path.nodes, k, 0) THEN y := left ELSIF t = M.Get(path.nodes, k + 2, 0) THEN y := right
+    ELSE
+      h := 0.5 * (M.Get(path.nodes, k + 2, 0) - M.Get(path.nodes, k, 0)); u := (t - M.Get(path.nodes, k + 1, 0)) / h;
+      a := 0.25 * u * u * (u + 1.0) * (u + 1.0); b := 0.25 * u * u * (u - 1.0) * (u - 1.0);
+      y := (a * (4.0 - 3.0 * u)) * (right - middle) + (b * (4.0 + 3.0 * u)) * (left - middle);
+      y := y + h * (a * (u - 1.0) * M.Get(path.nodes, k + 2, 1 + n + i) + b * (u + 1.0) * M.Get(path.nodes, k, 1 + n + i)
+        + u * (1.0 - u * u) * (1.0 - u * u) * M.Get(path.nodes, k + 1, 1 + n + i));
+      y := middle + y
+    END
+  END
+RETURN y
+END Between;
+
+(** Element i of the state at the time t, or a NaN outside the path. *)
+PROCEDURE At*(path: Path; t: REAL; i: INTEGER): REAL;
+VAR k: INTEGER; y: REAL;
+BEGIN CheckElement("Differential.At", path, i); k := Find(path, t); y := Infinity - Infinity; IF k >= 0 THEN y := Between(path, k, t, i) END
+RETURN y
+END At;
+
+(** The whole state at the time t, as a vector. InvalidRange outside the path, TooFew for a path without a start. Then state stays as it was. *)
+PROCEDURE State*(path: Path; t: REAL; VAR state: M.Matrix): INTEGER;
+VAR g: Grid.Grid; i, k, status: INTEGER;
+BEGIN
+  status := Ok; k := Find(path, t);
+  IF k < 0 THEN status := InvalidRange
+  ELSIF M.Rows(path.first) = 0 THEN status := TooFew
+  ELSE Grid.Open(g, 1, M.Rows(path.first)); FOR i := 0 TO M.Rows(path.first) - 1 DO Grid.Put(g, 0, i, Between(path, k, t, i)) END; Store.Save(g, TRUE, state); Grid.Close(g)
+  END
+RETURN status
+END State;
+
+END Numbers.Differential.

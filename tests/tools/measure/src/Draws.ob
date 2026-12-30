@@ -1,0 +1,56 @@
+MODULE Draws;
+(* Random REALs that find weak spots. The same seed gives the same ones. *)
+IMPORT Random, Math;
+
+VAR state*: Random.State;
+
+PROCEDURE Seed*(seed: INTEGER);
+BEGIN Random.Seed(state, seed) END Seed;
+
+PROCEDURE Whole*(low, high: INTEGER): INTEGER;      (* both ends included *)
+VAR k: INTEGER;
+BEGIN ASSERT(Random.Below(state, high - low + 1, k)) RETURN low + k END Whole;
+
+PROCEDURE Even*(low, high: REAL): REAL;
+BEGIN RETURN low + (high - low) * (FLT(Whole(0, 9007199254740991)) / 9007199254740992.0) END Even;
+
+(* Evenly spread on the scale of the logarithm. *)
+PROCEDURE Scaled*(low, high: REAL): REAL;
+BEGIN RETURN Math.Exp(Even(Math.Log(low), Math.Log(high))) END Scaled;
+
+PROCEDURE Sign*(): REAL;
+BEGIN RETURN FLT(2 * Whole(0, 1) - 1) END Sign;
+
+PROCEDURE Normal*(): REAL;      (* after Box and Muller *)
+VAR u: REAL;
+BEGIN u := 1.0 - Even(0.0, 1.0) RETURN Math.Sqrt(-2.0 * Math.Log(u)) * Math.Sin(6.283185307179586 * Even(0.0, 1.0)) END Normal;
+
+PROCEDURE Chance*(): REAL;      (* tails near 0 and near 1 too *)
+VAR x: REAL;
+BEGIN
+  CASE Whole(0, 4) OF 0, 1: x := Even(0.0, 1.0) | 2: x := Scaled(1.0E-20, 1.0) | 3: x := Scaled(1.0E-300, 1.0) | 4: x := 1.0 - Scaled(1.0E-15, 1.0) END
+RETURN x
+END Chance;
+
+(* A place at some deviations from the centre of the gamma density for a. *)
+PROCEDURE NearGamma*(a: REAL): REAL;
+VAR x: REAL;
+BEGIN
+  IF a > 5.0 THEN x := a + Normal() * 3.0 * Math.Sqrt(a); IF Whole(0, 2) = 0 THEN x := a + (x - a) * 6.0 END; IF x <= 0.0 THEN x := a * Even(0.0, 1.0) END
+  ELSIF Whole(0, 2) = 0 THEN x := Scaled(1.0E-6, 1.0); x := x * x * a
+  ELSE x := Even(0.0, 6.0 * a + 6.0)
+  END
+RETURN x
+END NearGamma;
+
+(* The same for the beta density for a and b, and sometimes anywhere. *)
+PROCEDURE NearBeta*(a, b: REAL; anywhere: BOOLEAN): REAL;
+VAR x, m, s: REAL;
+BEGIN
+  m := a / (a + b); s := Math.Sqrt(m * (b / (a + b)) / (a + b + 1.0)); x := m + 4.0 * Normal() * s;
+  IF anywhere & (Whole(0, 4) = 0) THEN x := Scaled(1.0E-12, 1.0) ELSIF anywhere & (Whole(0, 4) = 0) THEN x := 1.0 - Scaled(1.0E-12, 1.0) END;
+  IF (x <= 0.0) OR (x >= 1.0) THEN x := Even(0.0, 1.0) END
+RETURN x
+END NearBeta;
+
+END Draws.

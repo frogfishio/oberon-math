@@ -1,0 +1,237 @@
+MODULE Numbers.Internal.Pieces;
+(* Private to this package; it may change in any version. How the elements of a matrix are divided into pieces of BYTES, and a
+   tray in which one piece lies open for reading and change. A tray is a pointer
+   to a box of the right size, so it belongs to one variable, which closes it.
+   Running out of memory traps, as it does for STRING and BYTES. *)
+IMPORT SYSTEM, Grid := Numbers.Internal.Grid;
+
+CONST
+  Most* = 64;                   (* pieces of a matrix. LIMITS.md#pages-of-a-table *)
+  Block* = Grid.Cells;          (* REALs moved at a time *)
+
+TYPE
+  BoxS = POINTER TO RECORD r: ARRAY 16 OF REAL END;  (* LIMITS.md#sizes-of-working-arrays *)
+  BoxT = POINTER TO RECORD r: ARRAY 128 OF REAL END;  (* LIMITS.md#sizes-of-working-arrays *)
+  BoxU = POINTER TO RECORD r: ARRAY 1024 OF REAL END;  (* LIMITS.md#sizes-of-working-arrays *)
+  BoxA = POINTER TO RECORD r: ARRAY 8192 OF REAL END;  (* LIMITS.md#sizes-of-working-arrays *)
+  BoxB = POINTER TO RECORD r: ARRAY 131072 OF REAL END;  (* LIMITS.md#sizes-of-working-arrays *)
+  BoxC = POINTER TO RECORD r: ARRAY 1048576 OF REAL END;  (* LIMITS.md#sizes-of-working-arrays *)
+  BoxD = POINTER TO RECORD r: ARRAY 8388608 OF REAL END;  (* LIMITS.md#sizes-of-working-arrays *)
+  BoxE = POINTER TO RECORD r: ARRAY 67108864 OF REAL END;  (* LIMITS.md#sizes-of-working-arrays *)
+  BoxF = POINTER TO RECORD r: ARRAY 536870912 OF REAL END;  (* LIMITS.md#sizes-of-working-arrays *)
+  (* The same sizes in bytes, since only BYTE arrays become BYTES and back *)
+  RawS = POINTER TO RECORD b: ARRAY 128 OF BYTE END;  (* LIMITS.md#sizes-of-working-arrays *)
+  RawT = POINTER TO RECORD b: ARRAY 1024 OF BYTE END;  (* LIMITS.md#sizes-of-working-arrays *)
+  RawU = POINTER TO RECORD b: ARRAY 8192 OF BYTE END;  (* LIMITS.md#sizes-of-working-arrays *)
+  RawA = POINTER TO RECORD b: ARRAY 65536 OF BYTE END;  (* LIMITS.md#sizes-of-working-arrays *)
+  RawB = POINTER TO RECORD b: ARRAY 1048576 OF BYTE END;  (* LIMITS.md#sizes-of-working-arrays *)
+  RawC = POINTER TO RECORD b: ARRAY 8388608 OF BYTE END;  (* LIMITS.md#sizes-of-working-arrays *)
+  RawD = POINTER TO RECORD b: ARRAY 67108864 OF BYTE END;  (* LIMITS.md#sizes-of-working-arrays *)
+  RawE = POINTER TO RECORD b: ARRAY 536870912 OF BYTE END;  (* LIMITS.md#sizes-of-working-arrays *)
+  RawF = POINTER TO RECORD b: ARRAY 4294967296 OF BYTE END;  (* LIMITS.md#sizes-of-working-arrays *)
+
+  (* unit is the number of REALs and tells which box is in use. 0: the tray is closed. *)
+  Tray* = RECORD
+    unit*: INTEGER;
+    s: BoxS; t: BoxT; u: BoxU; a: BoxA; b: BoxB; c: BoxC; d: BoxD; e: BoxE; f: BoxF
+  END;
+
+(* The next larger unit *)
+PROCEDURE Larger*(unit: INTEGER): INTEGER;
+BEGIN IF unit = 8192 THEN unit := 131072 ELSE unit := 8 * unit END
+RETURN unit
+END Larger;
+
+(* The smallest unit with room for as many elements *)
+PROCEDURE Unit*(count: INTEGER): INTEGER;
+VAR unit: INTEGER;
+BEGIN unit := 16; WHILE count > Most * unit DO unit := Larger(unit) END
+RETURN unit
+END Unit;
+
+(* A box for so many REALs, all 0 *)
+PROCEDURE Open*(VAR tray: Tray; unit: INTEGER);
+VAR new: Tray;
+BEGIN
+  new.unit := unit;
+  IF unit = 0 THEN              (* a matrix that was only declared *)
+  ELSIF unit = 131072 THEN NEW(new.b); ASSERT(new.b # NIL)
+  ELSIF unit = 16 THEN NEW(new.s); ASSERT(new.s # NIL)
+  ELSIF unit = 128 THEN NEW(new.t); ASSERT(new.t # NIL)
+  ELSIF unit = 1024 THEN NEW(new.u); ASSERT(new.u # NIL)
+  ELSIF unit = 8192 THEN NEW(new.a); ASSERT(new.a # NIL)
+  ELSIF unit = 1048576 THEN NEW(new.c); ASSERT(new.c # NIL)
+  ELSIF unit = 8388608 THEN NEW(new.d); ASSERT(new.d # NIL)
+  ELSIF unit = 67108864 THEN NEW(new.e); ASSERT(new.e # NIL)
+  ELSE ASSERT(unit = 536870912); NEW(new.f); ASSERT(new.f # NIL)
+  END;
+  tray := new
+END Open;
+
+PROCEDURE Close*(VAR tray: Tray);
+VAR closed: Tray;
+BEGIN
+  FREE(tray.s); FREE(tray.t); FREE(tray.u); FREE(tray.a); FREE(tray.b); FREE(tray.c); FREE(tray.d); FREE(tray.e); FREE(tray.f);
+  tray := closed
+END Close;
+
+(* A piece to the box and back. They go by way of a box of bytes, which takes as much
+   room again while it lasts. An empty piece holds zeros. *)
+PROCEDURE Lift*(VAR tray: Tray; piece: BYTES);  (* LIMITS.md#sizes-of-working-arrays *)
+VAR i: INTEGER; rawS: RawS; rawT: RawT; rawU: RawU; rawA: RawA; rawB: RawB; rawC: RawC; rawD: RawD; rawE: RawE; rawF: RawF;
+BEGIN
+  IF tray.unit = 131072 THEN
+    IF LEN(piece) = 0 THEN FOR i := 0 TO 131072 - 1 DO tray.b.r[i] := 0.0 END
+    ELSE NEW(rawB); ASSERT(rawB # NIL); rawB.b := piece; SYSTEM.COPY(SYSTEM.ADR(tray.b.r), SYSTEM.ADR(rawB.b), 1048576); FREE(rawB)
+    END
+  ELSIF tray.unit = 16 THEN
+    IF LEN(piece) = 0 THEN FOR i := 0 TO 16 - 1 DO tray.s.r[i] := 0.0 END
+    ELSE NEW(rawS); ASSERT(rawS # NIL); rawS.b := piece; SYSTEM.COPY(SYSTEM.ADR(tray.s.r), SYSTEM.ADR(rawS.b), 128); FREE(rawS)
+    END
+  ELSIF tray.unit = 128 THEN
+    IF LEN(piece) = 0 THEN FOR i := 0 TO 128 - 1 DO tray.t.r[i] := 0.0 END
+    ELSE NEW(rawT); ASSERT(rawT # NIL); rawT.b := piece; SYSTEM.COPY(SYSTEM.ADR(tray.t.r), SYSTEM.ADR(rawT.b), 1024); FREE(rawT)
+    END
+  ELSIF tray.unit = 1024 THEN
+    IF LEN(piece) = 0 THEN FOR i := 0 TO 1024 - 1 DO tray.u.r[i] := 0.0 END
+    ELSE NEW(rawU); ASSERT(rawU # NIL); rawU.b := piece; SYSTEM.COPY(SYSTEM.ADR(tray.u.r), SYSTEM.ADR(rawU.b), 8192); FREE(rawU)
+    END
+  ELSIF tray.unit = 8192 THEN
+    IF LEN(piece) = 0 THEN FOR i := 0 TO 8192 - 1 DO tray.a.r[i] := 0.0 END
+    ELSE NEW(rawA); ASSERT(rawA # NIL); rawA.b := piece; SYSTEM.COPY(SYSTEM.ADR(tray.a.r), SYSTEM.ADR(rawA.b), 65536); FREE(rawA)
+    END
+  ELSIF tray.unit = 1048576 THEN
+    IF LEN(piece) = 0 THEN FOR i := 0 TO 1048576 - 1 DO tray.c.r[i] := 0.0 END
+    ELSE NEW(rawC); ASSERT(rawC # NIL); rawC.b := piece; SYSTEM.COPY(SYSTEM.ADR(tray.c.r), SYSTEM.ADR(rawC.b), 8388608); FREE(rawC)
+    END
+  ELSIF tray.unit = 8388608 THEN
+    IF LEN(piece) = 0 THEN FOR i := 0 TO 8388608 - 1 DO tray.d.r[i] := 0.0 END
+    ELSE NEW(rawD); ASSERT(rawD # NIL); rawD.b := piece; SYSTEM.COPY(SYSTEM.ADR(tray.d.r), SYSTEM.ADR(rawD.b), 67108864); FREE(rawD)
+    END
+  ELSIF tray.unit = 67108864 THEN
+    IF LEN(piece) = 0 THEN FOR i := 0 TO 67108864 - 1 DO tray.e.r[i] := 0.0 END
+    ELSE NEW(rawE); ASSERT(rawE # NIL); rawE.b := piece; SYSTEM.COPY(SYSTEM.ADR(tray.e.r), SYSTEM.ADR(rawE.b), 536870912); FREE(rawE)
+    END
+  ELSE
+    IF LEN(piece) = 0 THEN FOR i := 0 TO 536870911 DO tray.f.r[i] := 0.0 END
+    ELSE NEW(rawF); ASSERT(rawF # NIL); rawF.b := piece; SYSTEM.COPY(SYSTEM.ADR(tray.f.r), SYSTEM.ADR(rawF.b), 4294967296); FREE(rawF)
+    END
+  END
+END Lift;
+
+PROCEDURE Lower*(VAR tray: Tray; VAR piece: BYTES);
+VAR rawS: RawS; rawT: RawT; rawU: RawU; rawA: RawA; rawB: RawB; rawC: RawC; rawD: RawD; rawE: RawE; rawF: RawF;
+BEGIN
+  IF tray.unit = 131072 THEN NEW(rawB); ASSERT(rawB # NIL); SYSTEM.COPY(SYSTEM.ADR(rawB.b), SYSTEM.ADR(tray.b.r), 1048576); piece := BYTES(rawB.b); FREE(rawB)
+  ELSIF tray.unit = 16 THEN NEW(rawS); ASSERT(rawS # NIL); SYSTEM.COPY(SYSTEM.ADR(rawS.b), SYSTEM.ADR(tray.s.r), 128); piece := BYTES(rawS.b); FREE(rawS)
+  ELSIF tray.unit = 128 THEN NEW(rawT); ASSERT(rawT # NIL); SYSTEM.COPY(SYSTEM.ADR(rawT.b), SYSTEM.ADR(tray.t.r), 1024); piece := BYTES(rawT.b); FREE(rawT)
+  ELSIF tray.unit = 1024 THEN NEW(rawU); ASSERT(rawU # NIL); SYSTEM.COPY(SYSTEM.ADR(rawU.b), SYSTEM.ADR(tray.u.r), 8192); piece := BYTES(rawU.b); FREE(rawU)
+  ELSIF tray.unit = 8192 THEN NEW(rawA); ASSERT(rawA # NIL); SYSTEM.COPY(SYSTEM.ADR(rawA.b), SYSTEM.ADR(tray.a.r), 65536); piece := BYTES(rawA.b); FREE(rawA)
+  ELSIF tray.unit = 1048576 THEN NEW(rawC); ASSERT(rawC # NIL); SYSTEM.COPY(SYSTEM.ADR(rawC.b), SYSTEM.ADR(tray.c.r), 8388608); piece := BYTES(rawC.b); FREE(rawC)
+  ELSIF tray.unit = 8388608 THEN NEW(rawD); ASSERT(rawD # NIL); SYSTEM.COPY(SYSTEM.ADR(rawD.b), SYSTEM.ADR(tray.d.r), 67108864); piece := BYTES(rawD.b); FREE(rawD)
+  ELSIF tray.unit = 67108864 THEN NEW(rawE); ASSERT(rawE # NIL); SYSTEM.COPY(SYSTEM.ADR(rawE.b), SYSTEM.ADR(tray.e.r), 536870912); piece := BYTES(rawE.b); FREE(rawE)
+  ELSE NEW(rawF); ASSERT(rawF # NIL); SYSTEM.COPY(SYSTEM.ADR(rawF.b), SYSTEM.ADR(tray.f.r), 4294967296); piece := BYTES(rawF.b); FREE(rawF)
+  END
+END Lower;
+
+(* REAL number k of the box, 0 <= k < unit. The size of large matrices comes first. *)
+PROCEDURE Put*(VAR tray: Tray; k: INTEGER; value: REAL);
+BEGIN
+  IF tray.unit = 131072 THEN tray.b.r[k] := value
+  ELSIF tray.unit = 16 THEN tray.s.r[k] := value
+  ELSIF tray.unit = 128 THEN tray.t.r[k] := value
+  ELSIF tray.unit = 1024 THEN tray.u.r[k] := value
+  ELSIF tray.unit = 8192 THEN tray.a.r[k] := value
+  ELSIF tray.unit = 1048576 THEN tray.c.r[k] := value
+  ELSIF tray.unit = 8388608 THEN tray.d.r[k] := value
+  ELSIF tray.unit = 67108864 THEN tray.e.r[k] := value
+  ELSE tray.f.r[k] := value
+  END
+END Put;
+
+PROCEDURE Get*(VAR tray: Tray; k: INTEGER): REAL;
+VAR x: REAL;
+BEGIN
+  IF tray.unit = 131072 THEN x := tray.b.r[k]
+  ELSIF tray.unit = 16 THEN x := tray.s.r[k]
+  ELSIF tray.unit = 128 THEN x := tray.t.r[k]
+  ELSIF tray.unit = 1024 THEN x := tray.u.r[k]
+  ELSIF tray.unit = 8192 THEN x := tray.a.r[k]
+  ELSIF tray.unit = 1048576 THEN x := tray.c.r[k]
+  ELSIF tray.unit = 8388608 THEN x := tray.d.r[k]
+  ELSIF tray.unit = 67108864 THEN x := tray.e.r[k]
+  ELSE x := tray.f.r[k]
+  END
+RETURN x
+END Get;
+
+(* So many bytes from another place to REAL number k of the box. An address holds only while
+   the call that took it lasts, and only a whole array of fixed size has one, so each way
+   names all boxes. *)
+PROCEDURE Bring(VAR tray: Tray; k, count: INTEGER; other: SYSTEM.ADDRESS);
+BEGIN
+  IF tray.unit = 131072 THEN SYSTEM.COPY(SYSTEM.OFFSET(SYSTEM.ADR(tray.b.r), 8 * k), other, count)
+  ELSIF tray.unit = 16 THEN SYSTEM.COPY(SYSTEM.OFFSET(SYSTEM.ADR(tray.s.r), 8 * k), other, count)
+  ELSIF tray.unit = 128 THEN SYSTEM.COPY(SYSTEM.OFFSET(SYSTEM.ADR(tray.t.r), 8 * k), other, count)
+  ELSIF tray.unit = 1024 THEN SYSTEM.COPY(SYSTEM.OFFSET(SYSTEM.ADR(tray.u.r), 8 * k), other, count)
+  ELSIF tray.unit = 8192 THEN SYSTEM.COPY(SYSTEM.OFFSET(SYSTEM.ADR(tray.a.r), 8 * k), other, count)
+  ELSIF tray.unit = 1048576 THEN SYSTEM.COPY(SYSTEM.OFFSET(SYSTEM.ADR(tray.c.r), 8 * k), other, count)
+  ELSIF tray.unit = 8388608 THEN SYSTEM.COPY(SYSTEM.OFFSET(SYSTEM.ADR(tray.d.r), 8 * k), other, count)
+  ELSIF tray.unit = 67108864 THEN SYSTEM.COPY(SYSTEM.OFFSET(SYSTEM.ADR(tray.e.r), 8 * k), other, count)
+  ELSE SYSTEM.COPY(SYSTEM.OFFSET(SYSTEM.ADR(tray.f.r), 8 * k), other, count)
+  END
+END Bring;
+
+(* The first count REALs of the cell to the box, from number k on, and back *)
+PROCEDURE Write*(VAR tray: Tray; k, count: INTEGER; VAR cell: Grid.Cell);
+BEGIN
+  ASSERT((k >= 0) & (count >= 0) & (count <= Block) & (k <= tray.unit - count));
+  IF count > 0 THEN Bring(tray, k, 8 * count, SYSTEM.ADR(cell)) END
+END Write;
+
+PROCEDURE Read*(VAR tray: Tray; k, count: INTEGER; VAR cell: Grid.Cell);
+BEGIN
+  ASSERT((k >= 0) & (count >= 0) & (count <= Block) & (k <= tray.unit - count));
+  IF count = 0 THEN
+  ELSIF tray.unit = 131072 THEN SYSTEM.COPY(SYSTEM.ADR(cell), SYSTEM.OFFSET(SYSTEM.ADR(tray.b.r), 8 * k), 8 * count)
+  ELSIF tray.unit = 16 THEN SYSTEM.COPY(SYSTEM.ADR(cell), SYSTEM.OFFSET(SYSTEM.ADR(tray.s.r), 8 * k), 8 * count)
+  ELSIF tray.unit = 128 THEN SYSTEM.COPY(SYSTEM.ADR(cell), SYSTEM.OFFSET(SYSTEM.ADR(tray.t.r), 8 * k), 8 * count)
+  ELSIF tray.unit = 1024 THEN SYSTEM.COPY(SYSTEM.ADR(cell), SYSTEM.OFFSET(SYSTEM.ADR(tray.u.r), 8 * k), 8 * count)
+  ELSIF tray.unit = 8192 THEN SYSTEM.COPY(SYSTEM.ADR(cell), SYSTEM.OFFSET(SYSTEM.ADR(tray.a.r), 8 * k), 8 * count)
+  ELSIF tray.unit = 1048576 THEN SYSTEM.COPY(SYSTEM.ADR(cell), SYSTEM.OFFSET(SYSTEM.ADR(tray.c.r), 8 * k), 8 * count)
+  ELSIF tray.unit = 8388608 THEN SYSTEM.COPY(SYSTEM.ADR(cell), SYSTEM.OFFSET(SYSTEM.ADR(tray.d.r), 8 * k), 8 * count)
+  ELSIF tray.unit = 67108864 THEN SYSTEM.COPY(SYSTEM.ADR(cell), SYSTEM.OFFSET(SYSTEM.ADR(tray.e.r), 8 * k), 8 * count)
+  ELSE SYSTEM.COPY(SYSTEM.ADR(cell), SYSTEM.OFFSET(SYSTEM.ADR(tray.f.r), 8 * k), 8 * count)
+  END
+END Read;
+
+(* The whole small box to the place of number k in a larger one *)
+PROCEDURE Join*(VAR small, large: Tray; k: INTEGER);
+BEGIN
+  ASSERT((k >= 0) & (k <= large.unit - small.unit));
+  IF small.unit = 131072 THEN Bring(large, k, 8 * small.unit, SYSTEM.ADR(small.b.r))
+  ELSIF small.unit = 16 THEN Bring(large, k, 8 * small.unit, SYSTEM.ADR(small.s.r))
+  ELSIF small.unit = 128 THEN Bring(large, k, 8 * small.unit, SYSTEM.ADR(small.t.r))
+  ELSIF small.unit = 1024 THEN Bring(large, k, 8 * small.unit, SYSTEM.ADR(small.u.r))
+  ELSIF small.unit = 8192 THEN Bring(large, k, 8 * small.unit, SYSTEM.ADR(small.a.r))
+  ELSIF small.unit = 1048576 THEN Bring(large, k, 8 * small.unit, SYSTEM.ADR(small.c.r))
+  ELSIF small.unit = 8388608 THEN Bring(large, k, 8 * small.unit, SYSTEM.ADR(small.d.r))
+  ELSIF small.unit = 67108864 THEN Bring(large, k, 8 * small.unit, SYSTEM.ADR(small.e.r))
+  ELSE Bring(large, k, 8 * small.unit, SYSTEM.ADR(small.f.r))
+  END
+END Join;
+
+(* The REAL whose 8 bytes begin at byte 8 * k of the piece. An empty piece holds zeros. *)
+PROCEDURE Word*(piece: BYTES; k: INTEGER): REAL;
+VAR u: UINT64; i: INTEGER; x: REAL;
+BEGIN
+  x := 0.0; k := 8 * k;
+  IF LEN(piece) > 0 THEN
+    u := SYSTEM.VAL(UINT64, piece[k + 7]);
+    FOR i := 6 TO 0 BY -1 DO u := SYSTEM.ADD64(SYSTEM.ROL64(u, 8), SYSTEM.VAL(UINT64, piece[k + i])) END;
+    x := SYSTEM.VAL(REAL, u)
+  END
+RETURN x
+END Word;
+
+END Numbers.Internal.Pieces.

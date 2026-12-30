@@ -1,0 +1,903 @@
+(** Sparse matrices: large ones in which most elements are 0. Only the others are
+   stored. A matrix is built from a list of its elements, is a plain value like
+   Matrix.Matrix, and does not change afterwards. Rows and columns count from 0.
+   Vectors are Matrix.Matrix.
+
+   Solve makes factors, which gives an estimate of the error for any system.
+   Iterate needs hardly more memory than the matrix, for systems whose factors do
+   not fit. Lowest, Highest and Near find some eigenvalues of a symmetric matrix
+   and count them, so that a missing one is noticed.
+
+   Results come last, and a result may also be an operand. A place outside the
+   matrix, or sizes that do not fit, are mistakes in the program and stop it, as
+   in Numbers.Matrix. *)
+MODULE Numbers.Sparse;
+IMPORT SYSTEM, Bytes, Math, Text, Managed := Bytes.Managed, Grid := Numbers.Internal.Grid, N := Numbers, Words := Numbers.Text, M := Numbers.Matrix, Wide := Numbers.Internal.Wide, T := Numbers.Internal.Table, Factors := Numbers.Internal.SparseFactors, Steps := Numbers.Internal.Steps, Modes := Numbers.Internal.Modes, R := Numbers.Internal.Region, Store := Numbers.Internal.Store, Mistake := Numbers.Internal.Mistake, Lines := Numbers.Internal.Lines;
+
+CONST
+  (** The result is there, with the accuracy that the call promises. *)
+  Ok* = M.Ok;
+  (** The tolerance is negative or a NaN, or more eigenvalues are asked for than there are. *)
+  InvalidRange* = M.InvalidRange;
+  (** A number passes the largest REAL, or there are more elements than there is room for. *)
+  TooLarge* = M.TooLarge;
+  (** An operand holds a NaN or an infinity. *)
+  NotFinite* = M.NotFinite;
+  (** The matrix is singular, or so close to it that the answer would mean little. *)
+  Singular* = M.Singular;
+  (** Eigenvalues: the matrix is not symmetric to the last bit. Numbers.Spectrum takes others. *)
+  NotSymmetric* = M.NotSymmetric;
+  (** A limit was reached first: `limits.steps` or `limits.fill`. *)
+  Unfinished* = M.Unfinished;
+  (** More steps do not help. The result holds the best that was reached. *)
+  NotSettled* = M.NotSettled;
+  (** Eigenvalues were found, but the count shows that others may lie among them. *)
+  NotCounted* = M.NotCounted;
+  (** The system refuses the memory that the work would take. Nothing was changed. On macOS this cannot always be told before. *)
+  NoMemory* = M.NoMemory;
+
+  (** The most elements that are not 0, and also the most rows or columns: 34359738367. *)
+  MaxElements* = M.MaxElements - 1;
+  UsualFill = 64000000;                 (* elements in the factors, 16 bytes each: 1 GB. LIMITS.md#room-for-factors *)
+  (* Factors that fill up can take all the memory there is and hours. They are counted before
+     any is taken, so a call that needs more than this says so soon, and the caller, who
+     knows the computer, can allow more. *)
+  UsualSteps = 20000;  (* LIMITS.md#steps-of-an-iteration *)
+  (* Without a limit a call that creeps would not come back. The caller can allow more.
+     STOPGAP: how long this many take depends on the matrix, and nothing here looks at that. *)
+  (** What a tolerance of 0 stands for in `Iterate`. *)
+  DefaultTolerance* = 1.0E-12;  (* LIMITS.md#digits-of-an-iteration *)
+
+  (* Why a search ended *)
+  (** Reason, Solve: more steps would not change the last digits. *)
+  Settled* = 88;
+  (** Reason, Iterate: the tolerance was reached. *)
+  Reached* = 89;
+  (** Reason, Iterate: the steps do not help any more. *)
+  Stuck* = 81;
+  (** Reason: the limit of steps was reached. *)
+  Limited* = 80;
+  (** Reason, Iterate: the tolerance was reached, but x may be far from the answer. *)
+  Vague* = 90;
+  (** Reason, eigenvalues: found, and none is missing. *)
+  Counted* = 91;
+  (** Reason, eigenvalues: the count says that there are others, which were not found. *)
+  Missing* = 92;
+  (** Reason, eigenvalues: found, but they could not be counted. *)
+  Unclear* = 93;
+
+  Unit = 1.1102230246251565E-16;        (* 2^-53. LIMITS.md#form-of-a-real *)
+  Block = 128;                          (* elements of a list kept back before they are packed. LIMITS.md#blocks-of-text-and-bytes *)
+  Cell = 24;                            (* bytes of an element in a list. LIMITS.md#whole-numbers-in-64-bits *)
+  Infinity = N.Infinity;
+
+TYPE
+  (** steps: how many products with a Iterate may take for each column of b, and as many
+     again for the proof of its error; and how often the calls for eigenvalues may solve a
+     system. fill: how many elements the factors may have together, 16 bytes each.
+     0 or less allows nothing. *)
+  Limits* = RECORD steps*, fill*: INTEGER END;
+
+  (** A list of elements to build a matrix from: `Start`, `Add` in any order, `Finish`. A plain value, and nothing has to be closed. *)
+  Triplets* = RECORD
+    rows, columns, count: INTEGER; finite: BOOLEAN;
+    last: ARRAY Block * Cell OF BYTE; packed: BYTES
+  END;
+
+  (** A matrix of which only the elements that are not 0 are stored. A plain value: assigning one costs the same at any size. It does not change
+      once it is built. *)
+  Matrix* = RECORD rows, columns, count: INTEGER; starts, places, values: M.Matrix END;
+
+  (** Factors of a matrix, for many right-hand sides. fill is how many elements they have. *)
+  Solver* = RECORD
+    fill*: INTEGER;
+    a: Matrix; ready: BOOLEAN; rowShift, columnShift, row, column, lowStart, lowPlace, lowValue, highStart, highPlace, highValue: M.Matrix
+  END;
+
+  (** The answer x to a x = b, with a column for each column of b. In the following,
+     each number is the worst over the columns.
+
+     residual: the largest element of |b - a x|, summed with about 32 digits.
+     backward: x solves exactly a system in which each element of a and of b
+     differs from the one given by at most this part of itself.
+
+     error: the largest distance of an element of x from the exact answer,
+     divided by the largest element of x. After Solve it is an estimate made with
+     the factors, and not a proof. After Iterate it is proved, up to rounding in
+     its own last digits, or infinite, which means not known.
+     condition: if the elements of a and b are changed by a small part p of
+     themselves, x changes by about condition * p at most, measured like error.
+     So numbers that were rounded when they were given leave an error of about
+     condition * 1.1E-16, which "error" does not hold. An estimate, and infinite
+     after Iterate.
+
+     steps counts the products with a, and fill the elements in the factors.
+     tolerance may be set before Iterate: what backward must reach. 0 stands for
+     DefaultTolerance: no error of a REAL can be asked to be 0, so nothing is lost.
+
+     Text.FromReal stops the program on an infinity. Print an answer with Report,
+     or a number with Matrix.Number. *)
+  Answer* = RECORD
+    tolerance*: REAL;
+    x*: M.Matrix; residual*, backward*, error*, condition*: REAL; steps*, fill*, reason*: INTEGER
+  END;
+
+  (** Eigenvalues of a symmetric matrix. Column i of vectors belongs to item i of
+     values and has the length 1, but for the last digits.
+
+     errors[i] bounds a distance. Whatever the status, some eigenvalue lies
+     within errors[i] of values[i]: for a vector v of length 1 there is one within
+     the length of a v - value * v. That does not say which. With Ok, after
+     Lowest and Highest, it is the i-th one, counted with repetitions from 0.
+     After Near no eigenvalue is missing that is closer than the last by more
+     than its error.
+
+     steps counts how often a system was solved. *)
+  Pairs* = RECORD
+    values*, vectors*, errors*: M.Matrix; steps*, reason*: INTEGER
+  END;
+
+(** The reason in words. *)
+PROCEDURE Why*(reason: INTEGER): STRING;
+VAR text: STRING;
+BEGIN
+  IF reason = Settled THEN text := "Solved: more steps would change the last digits only."
+  ELSIF reason = Reached THEN text := "The tolerance was reached."
+  ELSIF reason = Stuck THEN text := "The tolerance was not reached, and more steps do not help."
+  ELSIF reason = Limited THEN text := "The limit of steps was reached. Raise limits.steps and call the form that ends in Within."
+  ELSIF reason = Vague THEN text := "The tolerance was reached, but x may be far from the answer."
+  ELSIF reason = Counted THEN text := "All found, and counted: none is missing."
+  ELSIF reason = Missing THEN text := "One may have been missed: the count says that there are others."
+  ELSIF reason = Unclear THEN text := "One may have been missed: they could not be counted."
+  ELSE text := "Unknown reason."
+  END
+RETURN text
+END Why;
+
+(** The limits that the other calls use: 20000 steps, and 64 million elements in factors, which take 1 GB. *)
+PROCEDURE Defaults*(VAR limits: Limits);
+BEGIN limits.steps := UsualSteps; limits.fill := UsualFill (* LIMITS.md#room-for-factors *) END Defaults;
+
+(** A sentence for a status of this module. *)
+PROCEDURE Describe*(status: INTEGER): STRING;
+VAR text: STRING;
+BEGIN
+  text := Words.Describe(status);
+  IF status = Unfinished THEN text := "A limit was reached: limits.steps in Iterate, and limits.fill or limits.steps in the other calls. Raise it and call the form that ends in Within." END
+RETURN text
+END Describe;
+
+(* ---- Building ---- *)
+
+PROCEDURE Pair(rows, columns: INTEGER): STRING;
+RETURN Text.FromInt(rows) + " by " + Text.FromInt(columns)
+END Pair;
+
+(** An empty list for a matrix of that size. *)
+PROCEDURE Start*(rows, columns: INTEGER; VAR list: Triplets);
+VAR new: Triplets;
+BEGIN
+  IF (rows < 0) OR (columns < 0) THEN Mistake.Stop("Sparse.Start", "a size is negative")
+  ELSIF (rows > MaxElements) OR (columns > MaxElements) THEN Mistake.Stop("Sparse.Start", Pair(rows, columns) + " is more than MaxElements")
+  END;
+  new.rows := rows; new.columns := columns; new.finite := TRUE; list := new
+END Start;
+
+PROCEDURE Word(VAR b: ARRAY OF BYTE; at, word: INTEGER);
+VAR part: ARRAY 8 OF BYTE; i: INTEGER;  (* LIMITS.md#whole-numbers-in-64-bits *)
+BEGIN SYSTEM.COPY(SYSTEM.ADR(part), SYSTEM.ADR(word), 8); FOR i := 0 TO 7 DO b[at + i] := part[i] END END Word;  (* LIMITS.md#whole-numbers-in-64-bits *)
+
+(** Add value to the element at that place. The same place may come more than
+   once, in any order, and the values are added up. A NaN or an infinity makes
+   Finish refuse the list. *)
+PROCEDURE Add*(VAR list: Triplets; row, column: INTEGER; value: REAL);
+VAR at, word: INTEGER; part: BYTES;
+BEGIN
+  IF (row < 0) OR (row >= list.rows) OR (column < 0) OR (column >= list.columns) THEN
+    Mistake.Stop("Sparse.Add", "there is no place " + Text.FromInt(row) + ", " + Text.FromInt(column) + " in a " + Pair(list.rows, list.columns) + " matrix")
+  END;
+  IF ~Math.IsFinite(value) THEN list.finite := FALSE END;
+  IF list.count <= M.MaxElements THEN           (* one more than allowed is enough for Finish to see it *)
+    at := list.count MOD Block * Cell; SYSTEM.COPY(SYSTEM.ADR(word), SYSTEM.ADR(value), 8);
+    Word(list.last, at, row); Word(list.last, at + 8, column); Word(list.last, at + 16, word); INC(list.count);
+    IF list.count MOD Block = 0 THEN ASSERT(Managed.Freeze(list.last, Block * Cell, part) = Managed.Ok); list.packed := list.packed + part END
+  END
+END Add;
+
+PROCEDURE Load(a: Matrix; VAR t: T.Table);
+BEGIN
+  IF a.rows = 0 THEN T.Open(t, 0, a.columns, 0)
+  ELSE t.lines := a.rows; t.size := a.columns; t.count := a.count; Store.Load(a.starts, TRUE, t.start); Store.Load(a.places, TRUE, t.place); Store.Load(a.values, TRUE, t.value)
+  END
+END Load;
+
+PROCEDURE Save(VAR t: T.Table; VAR a: Matrix);
+VAR new: Matrix;
+BEGIN
+  T.Trim(t); new.rows := t.lines; new.columns := t.size; new.count := t.count;
+  Store.Save(t.start, TRUE, new.starts); Store.Save(t.place, TRUE, new.places); Store.Save(t.value, TRUE, new.values); a := new
+END Save;
+
+(* The sum of the values from .. to - 1, with about 32 digits before it is
+   rounded. Only the sum itself can overflow. *)
+PROCEDURE Total(t: T.Table; from, to: INTEGER): REAL;
+VAR k: INTEGER; s: Wide.Real; x: REAL;
+BEGIN
+  Wide.Set(0.0, 0.0, s); FOR k := from TO to - 1 DO Wide.AddReal(s, T.Value(t, k), s) END; x := s.hi + s.lo;
+  IF ~Math.IsFinite(x) THEN Wide.Set(0.0, 0.0, s); FOR k := from TO to - 1 DO Wide.AddReal(s, T.Shift(T.Value(t, k), -60), s) END; x := T.Shift(s.hi + s.lo, 60) END
+RETURN x
+END Total;
+
+(** The matrix of the list. Values at the same place are added with about 32
+   digits, so their order makes no difference to speak of. A place where they add
+   up to 0 is not stored, and Count does not count it. The list stays as it was, and
+   more can follow.
+
+   NotFinite if a NaN or an infinity was added. TooLarge if a sum passes the
+   largest REAL, or if the list has more than MaxElements + 1 elements. *)
+PROCEDURE Finish*(list: Triplets; VAR a: Matrix): INTEGER;  (* LIMITS.md#whole-numbers-in-64-bits *)
+VAR t, u, v: T.Table; next, rows, places, values: Grid.Grid; k, i, j, at, n, status: INTEGER; x: REAL;
+
+  PROCEDURE Read(k, part: INTEGER; VAR word: INTEGER);
+  VAR b: ARRAY 8 OF BYTE; i, at: INTEGER;  (* LIMITS.md#whole-numbers-in-64-bits *)
+  BEGIN
+    at := k * Cell + 8 * part;
+    IF at < LEN(list.packed) THEN FOR i := 0 TO 7 DO b[i] := list.packed[at + i] END ELSE at := at - LEN(list.packed); FOR i := 0 TO 7 DO b[i] := list.last[at + i] END END;
+    SYSTEM.COPY(SYSTEM.ADR(word), SYSTEM.ADR(b), 8)
+  END Read;
+
+BEGIN
+  status := Ok; n := list.count;
+  IF ~list.finite & (list.rows > 0) THEN status := NotFinite
+  ELSIF n > M.MaxElements THEN status := TooLarge
+  ELSIF ~Grid.Room(8 * n + 8 * (list.rows + list.columns)) THEN status := NoMemory
+  ELSE
+    T.Open(t, list.rows, list.columns, n); t.count := n; T.List(next, list.rows + 1); DEFER Grid.Close(next);
+    FOR k := 0 TO n - 1 DO Read(k, 0, i); T.SetInt(next, i, T.Int(next, i) + 1) END;
+    at := 0; FOR i := 0 TO list.rows DO k := T.Int(next, i); T.SetInt(next, i, at); T.SetInt(t.start, i, at); at := at + k END;
+    FOR k := 0 TO n - 1 DO
+      Read(k, 0, i); at := T.Int(next, i); T.SetInt(next, i, at + 1); Read(k, 1, j); T.SetInt(t.place, at, j); Read(k, 2, j); SYSTEM.COPY(SYSTEM.ADR(x), SYSTEM.ADR(j), 8); T.SetAt(t.value, at, x)
+    END;
+    T.Turn(t, u); T.Close(t); T.Turn(u, t); T.Close(u); T.Open(v, list.rows, list.columns, n);        (* now each row is in order *)
+    FOR i := 0 TO list.rows - 1 DO
+      k := T.First(t, i);
+      WHILE k < T.First(t, i + 1) DO
+        at := k; j := T.Place(t, k); WHILE (k < T.First(t, i + 1)) & (T.Place(t, k) = j) DO INC(k) END;
+        x := Total(t, at, k); IF ~Math.IsFinite(x) THEN status := TooLarge END; IF x # 0.0 THEN T.Add(v, j, x) END
+      END;
+      T.EndLine(v, i)
+    END;
+    T.Close(t); IF status = Ok THEN IF v.count > MaxElements THEN status := TooLarge ELSE Save(v, a) END END; T.Close(v)
+  END
+RETURN status
+END Finish;
+
+(** The elements of a that are not 0. NotFinite if one is a NaN or an infinity. *)
+PROCEDURE FromDense*(a: M.Matrix; VAR b: Matrix): INTEGER;
+VAR g: Grid.Grid; t: T.Table; i, j, n, status: INTEGER;
+BEGIN
+  status := Ok;
+  IF ~M.IsFinite(a) THEN status := NotFinite
+  ELSE
+    Store.Load(a, FALSE, g); DEFER Grid.Close(g); n := 0; FOR i := 0 TO g.lines - 1 DO FOR j := 0 TO g.size - 1 DO IF Grid.Get(g, i, j) # 0.0 THEN INC(n) END END END;
+    IF (n > MaxElements) OR (g.lines > MaxElements) OR (g.size > MaxElements) THEN status := TooLarge
+    ELSE
+      T.Open(t, g.lines, g.size, n); FOR i := 0 TO g.lines - 1 DO FOR j := 0 TO g.size - 1 DO IF Grid.Get(g, i, j) # 0.0 THEN T.Add(t, j, Grid.Get(g, i, j)) END END; T.EndLine(t, i) END;
+      Save(t, b); T.Close(t)
+    END
+  END
+RETURN status
+END FromDense;
+
+(** With every 0 written out. TooLarge if that is more than Matrix.MaxElements. *)
+PROCEDURE ToDense*(a: Matrix; VAR b: M.Matrix): INTEGER;
+VAR t: T.Table; g: Grid.Grid; i, k, status: INTEGER;
+BEGIN
+  status := Ok;
+  IF (a.columns > 0) & (a.rows > M.MaxElements DIV Math.Max(1, a.columns)) THEN status := TooLarge
+  ELSIF ~Grid.Room(2 * a.rows * a.columns) THEN status := NoMemory
+  ELSE
+    Load(a, t); DEFER T.Close(t); Grid.Open(g, a.rows, a.columns); DEFER Grid.Close(g);
+    FOR i := 0 TO a.rows - 1 DO FOR k := T.First(t, i) TO T.First(t, i + 1) - 1 DO Grid.Put(g, i, T.Place(t, k), T.Value(t, k)) END END; Store.Save(g, FALSE, b)
+  END
+RETURN status
+END ToDense;
+
+(* ---- Reading ---- *)
+
+(** The number of rows. *)
+PROCEDURE Rows*(a: Matrix): INTEGER;
+RETURN a.rows
+END Rows;
+
+(** The number of columns. *)
+PROCEDURE Columns*(a: Matrix): INTEGER;
+RETURN a.columns
+END Columns;
+
+(** How many elements are not 0. *)
+PROCEDURE Count*(a: Matrix): INTEGER;
+RETURN a.count
+END Count;
+
+PROCEDURE Shape(a: Matrix): STRING;
+RETURN Pair(a.rows, a.columns)
+END Shape;
+
+(* The last place in the part low .. high - 1 of a list that goes up which holds
+   at most x. *)
+PROCEDURE Search(list: M.Matrix; low, high, x: INTEGER): INTEGER;
+VAR middle: INTEGER;
+BEGIN WHILE high - low > 1 DO middle := (low + high) DIV 2; IF FLOOR(M.Item(list, middle)) <= x THEN low := middle ELSE high := middle END END
+RETURN low
+END Search;
+
+(** The element at this place, 0 if none is stored there. A place outside the matrix stops the program. *)
+PROCEDURE Get*(a: Matrix; row, column: INTEGER): REAL;
+VAR from, to, k: INTEGER; x: REAL;
+BEGIN
+  IF (row < 0) OR (row >= a.rows) OR (column < 0) OR (column >= a.columns) THEN Mistake.Stop("Sparse.Get", "there is no place " + Text.FromInt(row) + ", " + Text.FromInt(column) + " in a " + Shape(a) + " matrix") END;
+  from := FLOOR(M.Item(a.starts, row)); to := FLOOR(M.Item(a.starts, row + 1)); x := 0.0;
+  IF from < to THEN k := Search(a.places, from, to, column); IF FLOOR(M.Item(a.places, k)) = column THEN x := M.Item(a.values, k) END END
+RETURN x
+END Get;
+
+(** Element k of those that are not 0, for k from 0 to Count(a) - 1. They come row
+   by row, and in each row with the columns going up. *)
+PROCEDURE Entry*(a: Matrix; k: INTEGER; VAR row, column: INTEGER; VAR value: REAL);
+BEGIN
+  IF (k < 0) OR (k >= a.count) THEN Mistake.Stop("Sparse.Entry", "there is no element " + Text.FromInt(k) + " of " + Text.FromInt(a.count)) END;
+  row := Search(a.starts, 0, a.rows + 1, k); column := FLOOR(M.Item(a.places, k)); value := M.Item(a.values, k)
+END Entry;
+
+PROCEDURE Same(t, u: T.Table): BOOLEAN;
+VAR k: INTEGER; same: BOOLEAN;
+BEGIN
+  same := (t.lines = u.lines) & (t.size = u.size) & (t.count = u.count); k := 0; WHILE same & (k <= t.lines) DO same := T.First(t, k) = T.First(u, k); INC(k) END;
+  k := 0; WHILE same & (k < t.count) DO same := (T.Place(t, k) = T.Place(u, k)) & (T.Value(t, k) = T.Value(u, k)); INC(k) END
+RETURN same
+END Same;
+
+(** TRUE if a is square and equal to a turned, to the last bit. *)
+PROCEDURE IsSymmetric*(a: Matrix): BOOLEAN;
+VAR t, u: T.Table;
+BEGIN Load(a, t); DEFER T.Close(t); T.Turn(t, u); DEFER T.Close(u)
+RETURN Same(t, u)
+END IsSymmetric;
+
+(* ---- Calculating ---- *)
+
+(** y := a * x, for a vector or for each column of x. Each sum is added with about
+   32 digits and rounded once. An element that is not stored counts for nothing,
+   also where x holds an infinity or a NaN. *)
+PROCEDURE Multiply*(a: Matrix; x: M.Matrix; VAR y: M.Matrix);
+VAR t: T.Table; g, r: Grid.Grid; i, j, k: INTEGER; p, q, hi, lo, plain: REAL;
+BEGIN
+  IF a.columns # M.Rows(x) THEN Mistake.Stop("Sparse.Multiply", "the sizes " + Shape(a) + " and " + M.Shape(x) + " do not fit") END;
+  Load(a, t); DEFER T.Close(t); Store.Load(x, TRUE, g); DEFER Grid.Close(g);
+  IF (g.lines > 0) & (a.rows > M.MaxElements DIV Math.Max(1, g.lines)) THEN Mistake.Stop("Sparse.Multiply", "the product has more than MaxElements") END;
+  Grid.Open(r, g.lines, a.rows); DEFER Grid.Close(r);
+  FOR j := 0 TO g.lines - 1 DO
+    FOR i := 0 TO a.rows - 1 DO
+      hi := 0.0; lo := 0.0; plain := 0.0;
+      FOR k := T.First(t, i) TO T.First(t, i + 1) - 1 DO p := T.Value(t, k); q := Grid.Get(g, j, T.Place(t, k)); Grid.AddProduct(p, q, hi, lo); plain := plain + p * q END;
+      p := hi + lo; IF ~Math.IsFinite(p) THEN p := plain END; Grid.Put(r, j, i, p)
+    END
+  END;
+  Store.Save(r, TRUE, y)
+END Multiply;
+
+(** c := a * b, with each sum as in Multiply. TooLarge if an element passes the
+   largest REAL, or if the product has more than MaxElements that are not 0. *)
+PROCEDURE Product*(a, b: Matrix; VAR c: Matrix): INTEGER;
+VAR t, u, v, w: T.Table; high, low, plain, mark, line: Grid.Grid; i, j, k, p, q, n, status: INTEGER; x, y, hi, lo: REAL;
+BEGIN
+  IF a.columns # b.rows THEN Mistake.Stop("Sparse.Product", "the sizes " + Shape(a) + " and " + Shape(b) + " do not fit") END;
+  Load(a, t); DEFER T.Close(t); Load(b, u); DEFER T.Close(u); T.Open(v, a.rows, b.columns, a.count + b.count); status := Ok;
+  T.List(high, b.columns); DEFER Grid.Close(high); T.List(low, b.columns); DEFER Grid.Close(low); T.List(plain, b.columns); DEFER Grid.Close(plain);
+  T.List(mark, b.columns); DEFER Grid.Close(mark); T.List(line, b.columns); DEFER Grid.Close(line); T.Fill(mark, -1);
+  FOR i := 0 TO a.rows - 1 DO
+    n := 0;
+    FOR k := T.First(t, i) TO T.First(t, i + 1) - 1 DO
+      p := T.Place(t, k); x := T.Value(t, k);
+      FOR q := T.First(u, p) TO T.First(u, p + 1) - 1 DO
+        j := T.Place(u, q); y := T.Value(u, q); hi := 0.0; lo := 0.0;
+        IF T.Int(mark, j) # i THEN T.SetInt(mark, j, i); T.SetInt(line, n, j); INC(n); T.SetAt(plain, j, 0.0) ELSE hi := T.At(high, j); lo := T.At(low, j) END;
+        Grid.AddProduct(x, y, hi, lo); T.SetAt(high, j, hi); T.SetAt(low, j, lo); T.SetAt(plain, j, T.At(plain, j) + x * y)
+      END
+    END;
+    IF (status = Ok) & ~T.Room(v, n, MaxElements) THEN status := T.Refusal(v, n, MaxElements) END;
+    FOR k := 0 TO n - 1 DO
+      j := T.Int(line, k); x := T.At(high, j) + T.At(low, j); IF ~Math.IsFinite(x) THEN x := T.At(plain, j) END; IF ~Math.IsFinite(x) THEN status := TooLarge END;
+      IF (x # 0.0) & (status = Ok) THEN T.Add(v, j, x) END
+    END;
+    T.EndLine(v, i)
+  END;
+  IF status = Ok THEN T.Turn(v, w); T.Close(v); T.Turn(w, v); T.Close(w); Save(v, c) END; T.Close(v)
+RETURN status
+END Product;
+
+(* x = itself * 2^n with a magnitude from 1 to 2 *)
+PROCEDURE Even(VAR x: REAL; VAR n: INTEGER);
+BEGIN n := Lines.Exponent(ABS(x)); x := T.Shift(x, -n) END Even;
+
+(* s * a + t * b, rounded once unless nearly everything cancels *)
+PROCEDURE Blend(s, a, t, b: REAL): REAL;
+VAR p, q, r: Wide.Real; m, n, k: INTEGER; x: REAL;
+BEGIN
+  IF (s = 0.0) OR (a = 0.0) THEN x := t * b ELSIF (t = 0.0) OR (b = 0.0) THEN x := s * a
+  ELSE
+    Even(s, m); Even(a, k); INC(m, k); Even(t, n); Even(b, k); INC(n, k); k := Math.Max(m, n); Wide.Product(s, a, p); Wide.Product(t, b, q);
+    p.hi := T.Shift(p.hi, m - k); p.lo := T.Shift(p.lo, m - k); q.hi := T.Shift(q.hi, n - k); q.lo := T.Shift(q.lo, n - k); Wide.Add(p, q, r); x := T.Shift(r.hi + r.lo, k)
+  END
+RETURN x
+END Blend;
+
+(** c := s * a + t * b. NotFinite if s or t is not finite, and TooLarge if an
+   element passes the largest REAL or if there are more than MaxElements. *)
+PROCEDURE Combine*(s: REAL; a: Matrix; t: REAL; b: Matrix; VAR c: Matrix): INTEGER;
+VAR g, h, v: T.Table; i, p, q, k, m, status: INTEGER; x, y: REAL;
+BEGIN
+  IF (a.rows # b.rows) OR (a.columns # b.columns) THEN Mistake.Stop("Sparse.Combine", "the sizes " + Shape(a) + " and " + Shape(b) + " do not fit") END; status := Ok;
+  IF ~Math.IsFinite(s) OR ~Math.IsFinite(t) THEN status := NotFinite
+  ELSE
+    Load(a, g); DEFER T.Close(g); Load(b, h); DEFER T.Close(h); T.Open(v, a.rows, a.columns, Math.Min(a.count + b.count, MaxElements));
+    FOR i := 0 TO a.rows - 1 DO
+      p := T.First(g, i); q := T.First(h, i);
+      WHILE (p < T.First(g, i + 1)) OR (q < T.First(h, i + 1)) DO
+        k := a.columns; m := k; IF p < T.First(g, i + 1) THEN k := T.Place(g, p) END; IF q < T.First(h, i + 1) THEN m := T.Place(h, q) END; x := 0.0; y := 0.0;
+        IF k <= m THEN x := T.Value(g, p); INC(p) END; IF m <= k THEN y := T.Value(h, q); INC(q) END; x := Blend(s, x, t, y);
+        IF ~Math.IsFinite(x) OR (v.count = v.place.size) THEN status := TooLarge ELSIF x # 0.0 THEN T.Add(v, Math.Min(k, m), x) END
+      END;
+      T.EndLine(v, i)
+    END;
+    IF status = Ok THEN Save(v, c) END; T.Close(v)
+  END
+RETURN status
+END Combine;
+
+(** Rows become columns. *)
+PROCEDURE Transpose*(a: Matrix; VAR b: Matrix);
+VAR t, u: T.Table;
+BEGIN Load(a, t); T.Turn(t, u); T.Close(t); Save(u, b); T.Close(u) END Transpose;
+
+(* ---- Solving with factors ---- *)
+
+PROCEDURE NeedSystem(call: STRING; a: Matrix; b: M.Matrix);
+BEGIN
+  IF a.rows # a.columns THEN Mistake.Stop(call, "a " + Shape(a) + " matrix is not square")
+  ELSIF M.Rows(b) # a.rows THEN Mistake.Stop(call, "the sizes " + Shape(a) + " and " + M.Shape(b) + " do not fit")
+  END
+END NeedSystem;
+
+(* x * 2^n. What goes missing below 2^-1022, as a part of x, raises lost. *)
+PROCEDURE Move(x: REAL; n: INTEGER; VAR lost: REAL): REAL;
+VAR y: REAL;
+BEGIN
+  y := T.Shift(x, n); IF (x # 0.0) & (ABS(y) < 2.2250738585072014E-308) THEN lost := R.Larger(lost, ABS((T.Shift(y, -n) - x) / x)) END  (* LIMITS.md#form-of-a-real *)
+RETURN y
+END Move;
+
+PROCEDURE Scale(VAR t: T.Table; rows, columns: Grid.Grid; VAR lost: REAL);
+VAR i, k: INTEGER;
+BEGIN FOR i := 0 TO t.lines - 1 DO FOR k := T.First(t, i) TO T.First(t, i + 1) - 1 DO T.SetAt(t.value, k, Move(T.Value(t, k), T.Int(rows, i) + T.Int(columns, T.Place(t, k)), lost)) END END END Scale;
+
+(* Multiply rows and columns by powers of 2, so that the largest element of each
+   is from 1 to 2, or about so for the rows. With alike the row and the column of
+   the same number get the same power, and a symmetric table stays symmetric.
+   Both powers are found before an element changes, so that none is scaled twice
+   and loses digits between. FALSE if a row or a column is empty; it is left as it
+   is. lost is the largest part of itself that an element lost all the same. *)
+PROCEDURE Balance(VAR t: T.Table; alike: BOOLEAN; VAR rows, columns: Grid.Grid; VAR lost: REAL): BOOLEAN;
+VAR i, k: INTEGER; most: Grid.Grid; x: REAL; full: BOOLEAN;
+BEGIN
+  T.List(rows, t.lines); T.List(columns, t.size); T.List(most, t.size); DEFER Grid.Close(most); full := TRUE;
+  FOR i := 0 TO t.lines - 1 DO
+    x := 0.0; FOR k := T.First(t, i) TO T.First(t, i + 1) - 1 DO x := R.Larger(x, ABS(T.Value(t, k))) END;
+    IF x = 0.0 THEN full := FALSE ELSIF alike THEN T.SetInt(rows, i, -(Lines.Exponent(x) DIV 2)); T.SetInt(columns, i, -(Lines.Exponent(x) DIV 2)) ELSE T.SetInt(rows, i, -Lines.Exponent(x)) END
+  END;
+  IF ~alike THEN
+    (* most is 0 for an empty column, else 9999 + the largest power of 2 in it *)
+    FOR i := 0 TO t.lines - 1 DO FOR k := T.First(t, i) TO T.First(t, i + 1) - 1 DO x := ABS(T.Value(t, k)); IF x > 0.0 THEN T.SetAt(most, T.Place(t, k), R.Larger(T.At(most, T.Place(t, k)), FLT(9999 + Lines.Exponent(x) + T.Int(rows, i)))) END END END;
+    FOR i := 0 TO t.size - 1 DO IF T.At(most, i) = 0.0 THEN full := FALSE ELSE T.SetInt(columns, i, 9999 - T.Int(most, i)) END END
+  END;
+  lost := 0.0; Scale(t, rows, columns, lost)
+RETURN full
+END Balance;
+
+(* How many elements of t have one at the mirrored place. t is u
+   turned, and the places in the lines of both go up. *)
+PROCEDURE Mirrored(t, u: T.Table): INTEGER;
+VAR i, p, q, both: INTEGER;
+BEGIN
+  both := 0;
+  FOR i := 0 TO t.lines - 1 DO
+    p := T.First(t, i); q := T.First(u, i);
+    WHILE (p < T.First(t, i + 1)) & (q < T.First(u, i + 1)) DO
+      IF T.Place(t, p) < T.Place(u, q) THEN INC(p) ELSIF T.Place(t, p) > T.Place(u, q) THEN INC(q) ELSE INC(both); INC(p); INC(q) END
+    END
+  END
+RETURN both
+END Mirrored;
+
+(** Make the factors of a, to solve for many right-hand sides.
+
+   Singular if a is singular, or if a pivot cannot be found. A matrix that is
+   only close to singular may pass here, and SolveWith tells. TooLarge if the
+   factors do not fit in the tables, and Unfinished if they would have more than
+   limits.fill elements. If the places are symmetric they
+   are counted before the work begins, and always again as they grow. No memory
+   is taken for what is over the limit. *)
+PROCEDURE PrepareWithin*(a: Matrix; limits: Limits; VAR s: Solver): INTEGER;  (* LIMITS.md#two-ways-to-the-same-result *)
+VAR t, u: T.Table; rows, columns, order: Grid.Grid; f: Factors.Pair; new: Solver; n, fill, status: INTEGER; lost: REAL; alike: BOOLEAN;
+BEGIN
+  IF a.rows # a.columns THEN Mistake.Stop("Sparse.Prepare", "a " + Shape(a) + " matrix is not square") END;
+  status := Ok; new.a := a;
+  IF a.rows > 0 THEN
+    Load(a, t); DEFER T.Close(t); IF ~Balance(t, FALSE, rows, columns, lost) THEN status := Singular END; DEFER Grid.Close(rows); DEFER Grid.Close(columns);
+    IF status = Ok THEN
+      T.Turn(t, u); DEFER T.Close(u); T.List(order, a.rows); DEFER Grid.Close(order); n := Mirrored(t, u); alike := 2 * n >= t.count; Factors.Order(u, t, alike, order, fill);
+      IF (n = t.count) & (2 * (fill + a.rows) > limits.fill) THEN status := Unfinished ELSE status := Factors.Split(u, order, limits.fill, f) END;
+      IF status = Ok THEN
+        new.fill := f.low.count + f.high.count; T.Trim(f.low); T.Trim(f.high); Store.Save(rows, TRUE, new.rowShift); Store.Save(columns, TRUE, new.columnShift); Store.Save(f.row, TRUE, new.row); Store.Save(f.column, TRUE, new.column);
+        Store.Save(f.low.start, TRUE, new.lowStart); Store.Save(f.low.place, TRUE, new.lowPlace); Store.Save(f.low.value, TRUE, new.lowValue);
+        Store.Save(f.high.start, TRUE, new.highStart); Store.Save(f.high.place, TRUE, new.highPlace); Store.Save(f.high.value, TRUE, new.highValue); Factors.Close(f)
+      END
+    END
+  END;
+  IF status = Ok THEN new.ready := TRUE; s := new END
+RETURN status
+END PrepareWithin;
+
+(** PrepareWithin with the limits of Defaults. *)
+PROCEDURE Prepare*(a: Matrix; VAR s: Solver): INTEGER;
+VAR limits: Limits;
+BEGIN Defaults(limits)
+RETURN PrepareWithin(a, limits, s)
+END Prepare;
+
+(* rest := b - t * x with about 32 digits, and size := |b| + |t| |x| *)
+PROCEDURE Remains(t: T.Table; b, x: Grid.Grid; VAR rest, size: Grid.Grid);
+VAR i, k: INTEGER; hi, lo, p, q, s: REAL;
+BEGIN
+  FOR i := 0 TO t.lines - 1 DO
+    hi := T.At(b, i); lo := 0.0; s := ABS(hi);
+    FOR k := T.First(t, i) TO T.First(t, i + 1) - 1 DO p := T.Value(t, k); q := T.At(x, T.Place(t, k)); Grid.AddProduct(-p, q, hi, lo); s := s + ABS(p * q) END;
+    T.SetAt(rest, i, hi + lo); T.SetAt(size, i, s)
+  END
+END Remains;
+
+(* The largest |rest| / size, where 0 / 0 is 0 *)
+PROCEDURE Backward(rest, size: Grid.Grid): REAL;
+VAR i: INTEGER; most, x: REAL;
+BEGIN most := 0.0; FOR i := 0 TO rest.size - 1 DO x := ABS(T.At(rest, i)); IF x # 0.0 THEN x := x / T.At(size, i); IF ~(x <= most) THEN most := x END END END
+RETURN most
+END Backward;
+
+(* The largest element of D |inverse of a| part, for the matrix a of the factors,
+   a diagonal D = weight and part >= 0: the estimate of Hager and Higham. It is
+   never too large but for rounding, and seldom more than 3 times too small. *)
+PROCEDURE Stretch(f: Factors.Pair; weight, part: Grid.Grid): REAL;
+VAR n, i, j, turn: INTEGER; x, y, z: Grid.Grid; best, sum, most: REAL; done: BOOLEAN;
+
+  PROCEDURE Down;                               (* y := part * (a turned)^-1 * weight * x, and the sum of magnitudes *)
+  VAR i: INTEGER;
+  BEGIN
+    FOR i := 0 TO n - 1 DO T.SetAt(y, i, T.At(weight, i) * T.At(x, i)) END; Factors.Solve(f, TRUE, y); sum := 0.0;
+    FOR i := 0 TO n - 1 DO T.SetAt(y, i, T.At(part, i) * T.At(y, i)); sum := sum + ABS(T.At(y, i)) END
+  END Down;
+
+BEGIN
+  n := f.n; T.List(x, n); DEFER Grid.Close(x); T.List(y, n); DEFER Grid.Close(y); T.List(z, n); DEFER Grid.Close(z);
+  FOR i := 0 TO n - 1 DO T.SetAt(x, i, 1.0 / FLT(n)) END; Down; best := sum; done := FALSE; turn := 0;
+  WHILE ~done & (turn < 5) DO  (* LIMITS.md#corrections-of-a-sparse-answer *)
+    FOR i := 0 TO n - 1 DO IF T.At(y, i) < 0.0 THEN T.SetAt(z, i, -T.At(part, i)) ELSE T.SetAt(z, i, T.At(part, i)) END END; Factors.Solve(f, FALSE, z);
+    j := 0; most := -1.0; FOR i := 0 TO n - 1 DO IF ABS(T.At(z, i) * T.At(weight, i)) > most THEN most := ABS(T.At(z, i) * T.At(weight, i)); j := i END END;
+    T.Fill(x, 0); T.SetAt(x, j, 1.0); Down; IF sum > best THEN best := sum ELSE done := TRUE END; INC(turn)
+  END;
+  FOR i := 0 TO n - 1 DO T.SetAt(x, i, 1.0 + FLT(i) / FLT(Math.Max(1, n - 1))); IF ODD(i) THEN T.SetAt(x, i, -T.At(x, i)) END END; Down;
+  best := R.Larger(best, 2.0 * sum / (3.0 * FLT(n))); IF ~Math.IsFinite(best) THEN best := Infinity END
+RETURN best
+END Stretch;
+
+(* weight := the powers of 2 that turn y into parts of the largest element of the
+   answer y * 2^shift. That element as a part of itself, from 1 to 2, or 0. *)
+PROCEDURE Weigh(y, shift: Grid.Grid; VAR weight: Grid.Grid): REAL;
+VAR i, top: INTEGER; most: REAL; any: BOOLEAN;
+BEGIN
+  any := FALSE; top := 0; most := 0.0;
+  FOR i := 0 TO y.size - 1 DO IF T.At(y, i) # 0.0 THEN IF ~any OR (Lines.Exponent(ABS(T.At(y, i))) + T.Int(shift, i) > top) THEN top := Lines.Exponent(ABS(T.At(y, i))) + T.Int(shift, i); any := TRUE END END END;
+  FOR i := 0 TO y.size - 1 DO T.SetAt(weight, i, T.Shift(1.0, T.Int(shift, i) - top)); most := R.Larger(most, ABS(T.At(y, i)) * T.At(weight, i)) END
+RETURN most
+END Weigh;
+
+(* part := column j of b in the balanced system, divided by 2^the result *)
+PROCEDURE Pick(b: Grid.Grid; j: INTEGER; rows: Grid.Grid; VAR part: Grid.Grid; VAR lost: REAL): INTEGER;
+VAR i, top: INTEGER; any: BOOLEAN; x: REAL;
+BEGIN
+  any := FALSE; top := 0;
+  FOR i := 0 TO b.size - 1 DO x := ABS(Grid.Get(b, j, i)); IF x # 0.0 THEN IF ~any OR (Lines.Exponent(x) + T.Int(rows, i) > top) THEN top := Lines.Exponent(x) + T.Int(rows, i); any := TRUE END END END;
+  FOR i := 0 TO b.size - 1 DO T.SetAt(part, i, Move(Grid.Get(b, j, i), T.Int(rows, i) - top, lost)) END
+RETURN top
+END Pick;
+
+(* Column j of the answer from the balanced one y, and the largest residual *)
+PROCEDURE Unbalance(y, rest, rows, columns: Grid.Grid; top, j: INTEGER; VAR x: Grid.Grid; VAR answer: Answer);
+VAR i: INTEGER;
+BEGIN FOR i := 0 TO y.size - 1 DO Grid.Put(x, j, i, T.Shift(T.At(y, i), T.Int(columns, i) + top)); answer.residual := R.Larger(answer.residual, T.Shift(ABS(T.At(rest, i)), top - T.Int(rows, i))) END END Unbalance;
+
+(** Find x with a * x = b, for the matrix a that s was prepared for, whether it is
+   symmetric or not, and positive or not. The answer is improved with residuals
+   of about 32 digits until its last digits settle.
+
+   Singular if a is so close to singular that x would mean little: an error
+   estimate above 1E-6, or a condition above 1E14. This holds too for a singular
+   system that has answers. TooLarge if an element of x passes the largest REAL,
+   and NotFinite if b is not finite. After all of these answer stays as it was. *)
+PROCEDURE SolveWith*(s: Solver; b: M.Matrix; VAR answer: Answer): INTEGER;
+VAR
+  t: T.Table; f: Factors.Pair; g, h, rows, columns, part, y, rest, size, weight, change: Grid.Grid; new: Answer; n, i, j, top, turn, status: INTEGER;
+  most, last, step, lost, loose: REAL; done: BOOLEAN;
+BEGIN
+  IF ~s.ready THEN Mistake.Stop("Sparse.SolveWith", "the solver was not prepared") END; NeedSystem("Sparse.SolveWith", s.a, b); status := Ok; n := s.a.rows;
+  new.tolerance := answer.tolerance; new.fill := s.fill; new.reason := Settled;
+  IF ~M.IsFinite(b) THEN status := NotFinite
+  ELSIF n = 0 THEN new.x := b
+  ELSE
+    Store.Load(s.rowShift, TRUE, rows); DEFER Grid.Close(rows); Store.Load(s.columnShift, TRUE, columns); DEFER Grid.Close(columns); Load(s.a, t); DEFER T.Close(t);
+    lost := 0.0; Scale(t, rows, columns, lost);
+    f.n := n; Store.Load(s.row, TRUE, f.row); Store.Load(s.column, TRUE, f.column); f.low.lines := n; f.low.size := n; f.low.count := M.Rows(s.lowPlace); f.high.lines := n; f.high.size := n; f.high.count := M.Rows(s.highPlace);
+    Store.Load(s.lowStart, TRUE, f.low.start); Store.Load(s.lowPlace, TRUE, f.low.place); Store.Load(s.lowValue, TRUE, f.low.value);
+    Store.Load(s.highStart, TRUE, f.high.start); Store.Load(s.highPlace, TRUE, f.high.place); Store.Load(s.highValue, TRUE, f.high.value); DEFER Factors.Close(f);
+    Store.Load(b, TRUE, g); DEFER Grid.Close(g); Grid.Open(h, g.lines, n); DEFER Grid.Close(h); T.List(part, n); DEFER Grid.Close(part); T.List(y, n); DEFER Grid.Close(y);
+    T.List(rest, n); DEFER Grid.Close(rest); T.List(size, n); DEFER Grid.Close(size); T.List(weight, n); DEFER Grid.Close(weight); T.List(change, n); DEFER Grid.Close(change);
+    FOR j := 0 TO g.lines - 1 DO
+      IF status = Ok THEN
+        top := Pick(g, j, rows, part, lost); T.Fill(y, 0); Grid.Copy(rest, 0, part, 0, 0); last := Infinity; done := FALSE; turn := 0; most := 0.0;
+        WHILE ~done DO
+          Grid.Copy(change, 0, rest, 0, 0); Factors.Solve(f, FALSE, change); FOR i := 0 TO n - 1 DO T.SetAt(y, i, T.At(y, i) + T.At(change, i)) END; INC(turn);
+          Remains(t, part, y, rest, size); most := Weigh(y, columns, weight); step := 0.0; FOR i := 0 TO n - 1 DO step := R.Larger(step, ABS(T.At(change, i)) * T.At(weight, i)) END;
+          done := ~(step > 0.25 * Unit) OR ~(step < 0.5 * last) OR (turn = 40); last := step  (* LIMITS.md#corrections-of-a-sparse-answer *)
+        END;
+        new.steps := new.steps + turn;
+        IF ~Math.IsFinite(Grid.Largest(y, 0, 0)) THEN status := Singular
+        ELSIF most > 0.0 THEN
+          (* What the scaling lost is below 2^-1074 for each element. *)
+          loose := 0.0; IF lost > 0.0 THEN loose := 5.0E-324 * Grid.Total(y, 0) + 5.0E-324 END;
+          new.backward := R.Larger(new.backward, R.Larger(lost, Backward(rest, size))); new.condition := R.Larger(new.condition, Stretch(f, weight, size) / most);
+          FOR i := 0 TO n - 1 DO T.SetAt(change, i, ABS(T.At(rest, i)) + 1.0E-30 * T.At(size, i) + loose) END; new.error := R.Larger(new.error, 2.0 * Stretch(f, weight, change) / most + Unit);
+          IF ~(new.error <= 1.0E-6) OR ~(new.condition <= 1.0E+14) THEN status := Singular END  (* LIMITS.md#system-that-counts-as-singular *)
+        END;
+        Unbalance(y, rest, rows, columns, top, j, h, new)
+      END
+    END;
+    Store.Save(h, TRUE, new.x); IF (status = Ok) & ~M.IsFinite(new.x) THEN status := TooLarge END
+  END;
+  IF status = Ok THEN answer := new END
+RETURN status
+END SolveWith;
+
+(** Find x with a * x = b, for a square matrix a. Prepare and SolveWith say what
+   the status means. *)
+PROCEDURE SolveWithin*(a: Matrix; b: M.Matrix; limits: Limits; VAR answer: Answer): INTEGER;
+VAR s: Solver; status: INTEGER;
+BEGIN
+  NeedSystem("Sparse.Solve", a, b); status := NotFinite;
+  IF M.IsFinite(b) THEN status := PrepareWithin(a, limits, s); IF status = Ok THEN status := SolveWith(s, b, answer) END END
+RETURN status
+END SolveWithin;
+
+(** SolveWithin with the limits of Defaults. *)
+PROCEDURE Solve*(a: Matrix; b: M.Matrix; VAR answer: Answer): INTEGER;
+VAR limits: Limits;
+BEGIN Defaults(limits)
+RETURN SolveWithin(a, b, limits, answer)
+END Solve;
+
+(* ---- Solving by steps ---- *)
+
+(** Find x with a * x = b without factors. Memory is needed for about 70 vectors at
+   most, or 20 if a is symmetric. Symmetric matrices need not be positive.
+
+   Ok means that answer.backward is at most the tolerance: x solves exactly a
+   system that differs from this one by no more than that. How far x is from the
+   exact answer is another question, and answer.error is infinite where it is not
+   known. A bound is proved where it can be: make the diagonal of a positive and
+   all other elements negative; if the inverse of that has no negative element,
+   it bounds the inverse of a. This holds for networks, for heat, and wherever the
+   diagonal outweighs the rest of its row. Nothing is assumed about the sign of
+   the eigenvalues.
+
+   NotSettled if the tolerance was not reached. Also if x may be far off all the
+   same: the proved bound for the error is a tenth of x or more, or there is none
+   and b - a x stays above a millionth of b (or 100 times the tolerance, if that
+   is more; with the rows scaled alike). This happens where a system has no
+   answer and x grows without end. Then answer still holds the best x, with its
+   numbers. Solve can do better if the factors fit. A singular system that has
+   answers is no trouble here: x is one of them, and the error is not known.
+   Unfinished if limits.steps was reached first. Then answer too holds the best x.
+   NotFinite if b is not finite, InvalidRange if the tolerance is a NaN or
+   negative, TooLarge if an element of x passes the largest REAL. *)
+PROCEDURE IterateWithin*(a: Matrix; b: M.Matrix; limits: Limits; VAR answer: Answer): INTEGER;
+VAR
+  t, u, rough: T.Table; g, h, rows, columns, part, y, best, rest, size, weight, change, middle, safe, spare: Grid.Grid; new: Answer; n, i, j, top, steps, poor, reason, status: INTEGER;
+  tolerance, back, least, most, loose, bound, lost: REAL; alike, near, known, fits: BOOLEAN;
+
+  PROCEDURE Improve(t: T.Table; r: Grid.Grid);  (* change := roughly the answer of t * change = r *)
+  BEGIN IF alike THEN Steps.Minres(t, r, limits.steps, change, steps) ELSE Steps.Gmres(t, rough, middle, near, r, limits.steps, change, steps) END END Improve;
+
+  (* If C has the magnitudes of the diagonal of t, the negated magnitudes of the
+     rest, and C d > 0 for some d > 0, then |inverse of t| r <= d * the largest
+     r / (C d). Look for a d with C d = 1, and check it with 32 digits. *)
+  PROCEDURE Prove;
+  VAR c, v: T.Table; i, k, turn: INTEGER; x: REAL;
+  BEGIN
+    T.Turn(t, v); DEFER T.Close(v); T.Turn(v, c); DEFER T.Close(c); known := TRUE;
+    FOR i := 0 TO n - 1 DO
+      x := 0.0; FOR k := T.First(c, i) TO T.First(c, i + 1) - 1 DO IF T.Place(c, k) = i THEN x := 1.0; T.SetAt(c.value, k, ABS(T.Value(c, k))) ELSE T.SetAt(c.value, k, -ABS(T.Value(c, k))) END END;
+      IF x = 0.0 THEN known := FALSE END
+    END;
+    IF known THEN
+      T.Turn(v, rough); FOR i := 0 TO c.count - 1 DO T.SetAt(rough.value, i, T.Value(c, i)) END; near := Steps.Rough(rough, middle);
+      T.Fill(safe, 0); T.Fill(part, 1); T.Fill(rest, 1); known := FALSE; turn := 0; steps := 0;
+      WHILE ~known & (turn < 8) & (steps < limits.steps) DO  (* LIMITS.md#rounds-of-an-iteration *)
+        Improve(c, rest); Grid.AddScaled(safe, 0, 1.0, change, 0, 0); Remains(c, part, safe, rest, size); known := TRUE; INC(turn);
+        FOR i := 0 TO n - 1 DO x := 1.0 - T.At(rest, i) - loose * T.At(size, i) - 1.0E-12; T.SetAt(spare, i, x); IF ~(T.At(safe, i) > 0.0) OR ~(x > 0.0) THEN known := FALSE END END
+      END;
+      T.Close(rough)
+    END
+  END Prove;
+
+  (* The bound for the error of best, as a part of its largest element *)
+  PROCEDURE Bound(): REAL;
+  VAR i: INTEGER; worst, x, most, back: REAL;
+  BEGIN
+    Remains(t, part, best, rest, size); most := Weigh(best, columns, weight); worst := 0.0; x := 0.0; back := Infinity;
+    IF known THEN
+      FOR i := 0 TO n - 1 DO worst := R.Larger(worst, (ABS(T.At(rest, i)) + loose * T.At(size, i)) / T.At(spare, i)) END;
+      FOR i := 0 TO n - 1 DO x := R.Larger(x, T.At(safe, i) * T.At(weight, i)) END; back := x * worst * (1.0 + 1.0E-12); IF back > 0.0 THEN back := back / most END; IF ~Math.IsFinite(back) THEN back := Infinity END
+    END
+  RETURN back
+  END Bound;
+
+BEGIN
+  NeedSystem("Sparse.Iterate", a, b); status := Ok; n := a.rows; tolerance := answer.tolerance; IF tolerance = 0.0 THEN tolerance := DefaultTolerance END;
+  new.tolerance := answer.tolerance; new.reason := Reached;
+  IF ~M.IsFinite(b) THEN status := NotFinite
+  ELSIF ~(tolerance > 0.0) THEN status := InvalidRange
+  ELSIF n = 0 THEN new.x := b
+  ELSE
+    Load(a, t); DEFER T.Close(t); T.Turn(t, u); alike := Same(t, u); T.Close(u); near := Balance(t, alike, rows, columns, lost); DEFER Grid.Close(rows); DEFER Grid.Close(columns);
+    Store.Load(b, TRUE, g); DEFER Grid.Close(g); Grid.Open(h, g.lines, n); DEFER Grid.Close(h); T.List(part, n); DEFER Grid.Close(part); T.List(y, n); DEFER Grid.Close(y); T.List(best, n); DEFER Grid.Close(best);
+    T.List(rest, n); DEFER Grid.Close(rest); T.List(size, n); DEFER Grid.Close(size); T.List(weight, n); DEFER Grid.Close(weight); T.List(change, n); DEFER Grid.Close(change); T.List(middle, n); DEFER Grid.Close(middle);
+    T.List(safe, n); DEFER Grid.Close(safe); T.List(spare, n); DEFER Grid.Close(spare);
+    i := 0; FOR j := 0 TO n - 1 DO i := Math.Max(i, T.First(t, j + 1) - T.First(t, j)) END; loose := 1.0E-31 * FLT(i + 4) * FLT(i + 4); (* of the sums with 32 digits *)
+    Prove; T.Turn(t, u); T.Turn(u, rough); T.Close(u); DEFER T.Close(rough); near := ~alike; IF near THEN near := Steps.Rough(rough, middle) END;
+    FOR j := 0 TO g.lines - 1 DO
+      top := Pick(g, j, rows, part, lost); T.Fill(y, 0); T.Fill(best, 0); Grid.Copy(rest, 0, part, 0, 0); steps := 0; poor := 0; reason := 0; fits := FALSE; least := 1.0; IF Grid.Largest(part, 0, 0) = 0.0 THEN least := 0.0; reason := Reached END;
+      WHILE reason = 0 DO
+        Improve(t, rest); Grid.AddScaled(y, 0, 1.0, change, 0, 0); Remains(t, part, y, rest, size); back := R.Larger(lost, Backward(rest, size)); IF back < 0.5 * least THEN poor := 0 ELSE INC(poor) END;
+        IF back < least THEN least := back; Grid.Copy(best, 0, y, 0, 0); fits := known OR (Grid.Largest(rest, 0, 0) <= R.Larger(1.0E-6, 100.0 * tolerance) * Grid.Largest(part, 0, 0)) END;  (* LIMITS.md#rounds-of-an-iteration *)
+        IF (least <= tolerance) & fits THEN reason := Reached ELSIF (steps >= limits.steps) OR (poor >= 12) THEN IF least <= tolerance THEN reason := Vague ELSIF steps >= limits.steps THEN reason := Limited ELSE reason := Stuck END  (* LIMITS.md#rounds-of-an-iteration *)
+        ELSIF ~Math.IsFinite(back) THEN Grid.Copy(y, 0, best, 0, 0); Remains(t, part, y, rest, size) END
+      END;
+      new.steps := new.steps + steps; new.backward := R.Larger(new.backward, least); bound := Bound(); new.error := R.Larger(new.error, bound);
+      IF (reason = Reached) & (bound >= 0.1) & (bound < Infinity) THEN reason := Vague END; IF reason = Limited THEN new.reason := reason; status := Unfinished ELSIF reason # Reached THEN new.reason := reason; status := NotSettled END;  (* LIMITS.md#rounds-of-an-iteration *)
+      Unbalance(best, rest, rows, columns, top, j, h, new)
+    END;
+    new.condition := Infinity; Store.Save(h, TRUE, new.x); IF ~M.IsFinite(new.x) THEN status := TooLarge END
+  END;
+  IF (status = Ok) OR (status = NotSettled) OR (status = Unfinished) THEN answer := new END
+RETURN status
+END IterateWithin;
+
+(** IterateWithin with the limits of Defaults. *)
+PROCEDURE Iterate*(a: Matrix; b: M.Matrix; VAR answer: Answer): INTEGER;
+VAR limits: Limits;
+BEGIN Defaults(limits)
+RETURN IterateWithin(a, b, limits, answer)
+END Iterate;
+
+(** An answer in a few lines, with "unknown" for an error that is not known. *)
+PROCEDURE Report*(answer: Answer): STRING;
+VAR text: STRING;
+
+  PROCEDURE Show(name: STRING; x: REAL);
+  BEGIN IF x < Infinity THEN text := text + (name + M.Number(x)) ELSE text := text + (name + "unknown") END END Show;
+
+BEGIN
+  IF answer.reason = 0 THEN text := "Nothing was solved yet."
+  ELSE
+    text := Why(answer.reason); Show("\nlargest error, relative to x: ", answer.error); Show("\nlargest residual: ", answer.residual); Show("\nbackward error: ", answer.backward); Show("\ncondition: ", answer.condition);
+    text := text + ("\nsteps: " + Text.FromInt(answer.steps)); IF answer.fill > 0 THEN text := text + (", elements in the factors: " + Text.FromInt(answer.fill)) END
+  END
+RETURN text
+END Report;
+
+(* ---- Eigenvalues ---- *)
+
+PROCEDURE Find(call: STRING; a: Matrix; kind: INTEGER; at: REAL; count: INTEGER; limits: Limits; VAR pairs: Pairs): INTEGER;
+VAR t, u: T.Table; new: Pairs; values, vectors, errors: Grid.Grid; status, scale, i: INTEGER; most: REAL; alike: BOOLEAN;
+BEGIN
+  IF a.rows # a.columns THEN Mistake.Stop(call, "a " + Shape(a) + " matrix is not square") END; status := Ok;
+  Load(a, t); DEFER T.Close(t); T.Turn(t, u); alike := Same(t, u); T.Close(u);
+  IF ~Math.IsFinite(at) THEN status := NotFinite
+  ELSIF (count < 0) OR (count > a.rows) THEN status := InvalidRange
+  ELSIF ~alike THEN status := NotSymmetric
+  ELSIF count = 0 THEN new.reason := Counted
+  ELSE
+    most := Grid.Largest(t.value, 0, 0); scale := 0; IF most > 0.0 THEN scale := Lines.Exponent(most) END; IF kind = Modes.Highest THEN most := -1.0 ELSE most := 1.0 END;
+    FOR i := 0 TO t.count - 1 DO T.SetAt(t.value, i, most * T.Shift(T.Value(t, i), -scale)) END;
+    status := Modes.Find(t, kind = Modes.Near, T.Shift(at, -scale), count, limits.fill, limits.steps, values, vectors, errors, new.steps); DEFER Grid.Close(values); DEFER Grid.Close(vectors); DEFER Grid.Close(errors);
+    IF status = Ok THEN new.reason := Counted ELSIF status = NotSettled THEN new.reason := Stuck ELSIF (status = Unfinished) & (new.steps > 0) THEN new.reason := Limited ELSIF status = Modes.Missing THEN new.reason := Missing; status := NotCounted ELSIF status = NotCounted THEN new.reason := Unclear END;
+    IF new.reason > 0 THEN
+      FOR i := 0 TO count - 1 DO T.SetAt(values, i, most * T.Shift(T.At(values, i), scale)); T.SetAt(errors, i, T.Shift(T.At(errors, i), scale)) END;
+      Store.Save(values, TRUE, new.values); Store.Save(errors, TRUE, new.errors); Store.Save(vectors, TRUE, new.vectors); IF ~M.IsFinite(new.values) THEN status := TooLarge END
+    END
+  END;
+  IF (status # TooLarge) & (new.reason > 0) THEN pairs := new END
+RETURN status
+END Find;
+
+(** The smallest eigenvalues, going up. An eigenvalue that is there twice comes
+   twice, with two vectors.
+
+   Ok if they are found and counted. NotCounted if they are found, but the count
+   shows that others may lie among them; pairs says which are found, and each
+   error still bounds the distance to some eigenvalue. NotSettled if more steps do not
+   help; pairs then holds the best so far, with honest errors. Unfinished if a limit was
+   reached: with limits.steps pairs holds the best so far too, if there is any, and
+   its reason is Limited. With limits.fill it stays as it was. What suffices to find them
+   suffices to count them.
+   A matrix that is small beside count is solved directly, which takes neither.
+   NotSymmetric if a is not symmetric to the last bit; eigenvalues of such
+   matrices are for Numbers.Spectrum. InvalidRange if count is negative or more
+   than there are. TooLarge if there is no
+   room for some 2 * count + 23 vectors. *)
+PROCEDURE LowestWithin*(a: Matrix; count: INTEGER; limits: Limits; VAR pairs: Pairs): INTEGER;
+RETURN Find("Sparse.Lowest", a, Modes.Lowest, 0.0, count, limits, pairs)
+END LowestWithin;
+
+(** LowestWithin with the limits of Defaults. *)
+PROCEDURE Lowest*(a: Matrix; count: INTEGER; VAR pairs: Pairs): INTEGER;
+VAR limits: Limits;
+BEGIN Defaults(limits)
+RETURN LowestWithin(a, count, limits, pairs)
+END Lowest;
+
+(** The largest eigenvalues, going down. The rest is as in Lowest. *)
+PROCEDURE HighestWithin*(a: Matrix; count: INTEGER; limits: Limits; VAR pairs: Pairs): INTEGER;
+RETURN Find("Sparse.Highest", a, Modes.Highest, 0.0, count, limits, pairs)
+END HighestWithin;
+
+(** HighestWithin with the limits of Defaults. *)
+PROCEDURE Highest*(a: Matrix; count: INTEGER; VAR pairs: Pairs): INTEGER;
+VAR limits: Limits;
+BEGIN Defaults(limits)
+RETURN HighestWithin(a, count, limits, pairs)
+END Highest;
+
+(** The eigenvalues closest to the number at, the closest first. NotFinite if at is
+   not finite. The rest is as in Lowest. *)
+PROCEDURE NearWithin*(a: Matrix; at: REAL; count: INTEGER; limits: Limits; VAR pairs: Pairs): INTEGER;
+RETURN Find("Sparse.Near", a, Modes.Near, at, count, limits, pairs)
+END NearWithin;
+
+(** NearWithin with the limits of Defaults. *)
+PROCEDURE Near*(a: Matrix; at: REAL; count: INTEGER; VAR pairs: Pairs): INTEGER;
+VAR limits: Limits;
+BEGIN Defaults(limits)
+RETURN NearWithin(a, at, count, limits, pairs)
+END Near;
+
+(** The eigenvalues and their errors, one on each line. *)
+PROCEDURE ReportPairs*(pairs: Pairs): STRING;
+VAR text: STRING; i: INTEGER;
+BEGIN
+  IF pairs.reason = 0 THEN text := "Nothing was found yet."
+  ELSE text := Why(pairs.reason); FOR i := 0 TO M.Rows(pairs.values) - 1 DO text := text + ("\n" + R.Line("value " + Text.FromInt(i), M.Item(pairs.values, i), M.Item(pairs.errors, i), "error")) END
+  END
+RETURN text
+END ReportPairs;
+
+END Numbers.Sparse.

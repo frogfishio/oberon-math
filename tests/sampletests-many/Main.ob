@@ -1,0 +1,28 @@
+MODULE Main;
+(* The tests that sort, on millions of values of which most are equal, against a formula of their own. *)
+IMPORT N := Numbers, S := Numbers.SampleTests, T := Numbers.Tests, D := Numbers.Distributions, M := Numbers.Matrix, Math;
+
+PROCEDURE Succ(x: REAL): REAL;
+BEGIN RETURN x + 1.0 END Succ;
+
+(* x holds zeros and then ones, and so does y. For two values the variance of U is
+   countX countY zeros ones / (4 (count - 1)), without any third power. *)
+PROCEDURE Many(zerosX, onesX, zerosY, onesY: INTEGER);
+VAR x, y, part: M.Matrix; r: T.Result; d: D.Distribution; u, middle, spread, nx, ny, p: REAL;
+BEGIN
+  M.Zero(onesX, 1, part); M.Map(part, Succ, part); M.Zero(zerosX, 1, x); M.Stack(x, part, x);
+  M.Zero(onesY, 1, part); M.Map(part, Succ, part); M.Zero(zerosY, 1, y); M.Stack(part, y, y);
+  nx := FLT(zerosX + onesX); ny := FLT(zerosY + onesY); u := FLT(onesX) * FLT(zerosY) + 0.5 * (FLT(zerosX) * FLT(zerosY) + FLT(onesX) * FLT(onesY));
+  middle := 0.5 * nx * ny; spread := Math.Sqrt(nx * ny / (nx + ny - 1.0) * FLT(zerosX + zerosY) * FLT(onesX + onesY) / 4.0);
+  ASSERT(D.Normal(0.0, 1.0, d) = N.Ok);
+  ASSERT(S.MannWhitney(x, y, r) = N.Ok); ASSERT(r.statistic = u); ASSERT(~r.exact);
+  p := D.Lower(d, (u - middle + 0.5) / spread); ASSERT(ABS(r.less - p) <= 1.0E-9 * p);
+  (* the largest distance lies between the two values *)
+  ASSERT(S.KolmogorovSmirnovTwo(x, y, r) = N.Ok); ASSERT(ABS(r.statistic - ABS(FLT(zerosX) / nx - FLT(zerosY) / ny)) < 1.0E-15)
+END Many;
+
+PROCEDURE main(): INTEGER;
+BEGIN Many(1500000, 300000, 1200000, 239000); Many(900000, 200000, 100, 25)
+RETURN 0
+END main;
+END Main.

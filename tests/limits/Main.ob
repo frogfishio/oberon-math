@@ -1,0 +1,143 @@
+MODULE Main;
+(* Every call that takes limits: a small limit stops an input that would take
+   very long, soon, and wherever a limit stops a call, there is an honest
+   status, the result is as it was, and nothing traps. *)
+IMPORT A := Numbers.Algebra, Bits := Numbers.BitSet, Breaking := Numbers.Breaking, Cases := Numbers.Cases, Catalogue := Numbers.Catalogue, Certificate := Numbers.Certificate, Clique := Numbers.Clique, D := Numbers.DIMACS, X := Numbers.Expression,
+  Factors := Numbers.Factors, F := Numbers.Formula, G := Numbers.Groebner, Graph := Numbers.Graph, List := Numbers.List, Optimum := Numbers.Optimum, Program := Numbers.Program, Proof := Numbers.Proof, Rational := Numbers.Rational, Roots := Numbers.Roots,
+  SAT := Numbers.SAT, Symmetry := Numbers.Symmetry, Text, Time;
+
+CONST Long = 20;                    (* seconds. Each call takes far less than one; this is for a busy machine and a slow build. *)
+
+VAR clock: Time.Clock; from: Time.Instant;
+
+PROCEDURE Start;
+BEGIN Time.Now(clock, from)
+END Start;
+
+PROCEDURE Soon(good: BOOLEAN);
+VAR passed: Time.Duration;
+BEGIN ASSERT(good); ASSERT(Time.Since(clock, from, passed)); ASSERT(Time.InNanoseconds(passed) DIV 1000000000 < Long); Start
+END Soon;
+
+PROCEDURE Read(text: STRING; VAR p: A.Polynomial);
+VAR at: INTEGER;
+BEGIN ASSERT(A.Parse(text, p, at) = A.Ok)
+END Read;
+
+PROCEDURE ReadFormula(text: STRING; VAR e: X.Expression);
+VAR at: INTEGER;
+BEGIN ASSERT(X.Parse(text, e, at) = X.Ok)
+END ReadFormula;
+
+PROCEDURE ReadList(text: STRING; VAR list: A.List);
+VAR scan: Text.Scanner; part: STRING; p: A.Polynomial;
+BEGIN A.Clear(list); IF Text.Fields(text, ";", scan) THEN WHILE Text.NextField(scan, part) DO Read(part, p); A.AddTo(list, p) END END
+END ReadList;
+
+PROCEDURE Pigeons(holes: INTEGER; VAR f: F.Formula);
+VAR i, j: INTEGER; group, none: List.List; new: F.Formula;
+BEGIN
+  FOR i := 0 TO holes DO group := none; FOR j := 1 TO holes DO List.Add(group, i * holes + j) END; F.Clause(new, group) END;
+  FOR j := 1 TO holes DO group := none; FOR i := 0 TO holes DO List.Add(group, i * holes + j) END; F.AtMostOne(new, group) END;
+  f := new
+END Pigeons;
+
+(* ---- Small limits and large inputs ---- *)
+
+PROCEDURE Polynomials;
+CONST Stop = A.Unfinished;
+VAR limits: A.Limits; p, q, c, s, t, g, u, v: A.Polynomial; at, count: INTEGER; f: Factors.Factors; list, basis: A.List; roots: Roots.List; low, high: Rational.Number;
+BEGIN
+  A.Defaults(limits); limits.steps := 20000;
+  Read("(x + y + z + 1)^10", p); Read("(x - y + 2 z + 3)^10", q); Read("(x + y z - 5)^4", c); ASSERT(A.Multiply(p, c, s) = A.Ok); ASSERT(A.Multiply(q, c, t) = A.Ok); Read("(x + 1)^150 + 7", u); Read("(x - 3)^150 + 5 x^3 - 1", v);
+  Start; Soon(A.GCDWithin(s, t, limits, g) = Stop); Soon(A.ExtendedGCDWithin(u, v, limits, s, t, g) = Stop); Soon(A.ResultantWithin(p, q, "x", limits, g) = Stop); Soon(A.ResultantWithin(u, v, "x", limits, g) = Stop);
+  Soon(A.DiscriminantWithin(p, "x", limits, g) = Stop); Soon(A.ParseWithin("(x + y + z)^300", limits, g, at) = Stop); Soon(A.ParseWithin("(3^100000 + 1)^1000", limits, g, at) = Stop);
+  ASSERT(A.Add(p, q, s) = A.Ok); Start; Soon(Factors.SquareFreeWithin(s, limits, f) = Stop); Soon(Factors.FactorWithin(s, limits, f) = Stop);
+  Read("x^1000 - 1", t); Start; Soon(Factors.FactorWithin(t, limits, f) = Stop); Soon(Roots.IsolateWithin(u, limits, roots) = Stop);
+  Rational.FromRatio(-100, 7, low); Rational.FromRatio(100, 7, high); Soon(Roots.CountBetweenWithin(v, low, high, limits, count) = Stop);
+  ReadList("a+b+c+d+e+f; a b+b c+c d+d e+e f+f a; a b c+b c d+c d e+d e f+e f a+f a b; a b c d+b c d e+c d e f+d e f a+e f a b+f a b c; a b c d e+b c d e f+c d e f a+d e f a b+e f a b c+f a b c d; a b c d e f-1", list);
+  Start; Soon(G.BasisWithin(list, "a b c d e f", G.Lexicographic, limits, basis) = Stop)
+END Polynomials;
+
+PROCEDURE Formulas;
+VAR limits: X.Limits; e, f: X.Expression; i: INTEGER; text: STRING;
+BEGIN
+  X.Defaults(limits); limits.steps := 20000; ReadFormula("7", f);
+  ReadFormula("(x + y + z)^300", e); Start; Soon(X.ExpandWithin(e, limits, f) = X.Unfinished);
+  text := "1"; FOR i := 1 TO 2000 DO text := text + " + sin(x + " + Text.FromInt(i * 7919 MOD 2001) + ") y^" + Text.FromInt(i MOD 50) END; ReadFormula(text, e); Start; Soon(X.SimplifyWithin(e, limits, f) = X.Unfinished);
+  ReadFormula("sin(x)", e); FOR i := 1 TO 9 DO ASSERT(X.Substitute(e, "x", e, e) = X.Ok) END;             (* 512 of them *)
+  Start; Soon(X.DifferentiateWithin(e, "x", limits, f) = X.Unfinished); ASSERT(X.Format(f) = "7"); limits.steps := 10000000; Soon(X.DifferentiateWithin(e, "x", limits, f) = X.Ok)          (* it takes less than 4000000, and 28000000 if equal parts are sought one by one *)
+END Formulas;
+
+PROCEDURE Discrete;
+VAR g: Graph.Graph; f: F.Formula; cliques: Clique.Limits; symmetry: Symmetry.Limits; sat: SAT.Limits; cases: Cases.Run; optimum: Optimum.Limits; next: Catalogue.Limits; proof: Proof.Limits; texts: D.Limits;
+  best: Bits.Set; all: Clique.Listing; an: Symmetry.Analysis; answer: SAT.Answer; solver: SAT.Solver; order: Breaking.Order; none, split: List.List; c: Catalogue.Catalogue; p: Program.Program; found: Certificate.Answer; i, count, at: INTEGER; text: STRING;
+BEGIN
+  Graph.Paley(509, g); Clique.Defaults(cliques); cliques.steps := 20000; Symmetry.Defaults(symmetry);
+  Start; Soon(Clique.MaximumWithin(g, cliques, best) = Clique.Unfinished); Soon(Clique.MaximumIndependentWithin(g, cliques, best) = Clique.Unfinished); ASSERT(Graph.IsIndependent(g, best)); Soon(Clique.CountWithin(g, 7, cliques, count) = Clique.Unfinished);
+  Clique.StartListingWithin(g, 7, cliques, all); WHILE Clique.Next(all, best) DO END; Soon(Clique.Status(all) = Clique.Unfinished);
+  symmetry.steps := 2000; Soon(Symmetry.AnalyseWithin(g, none, symmetry, an) = Symmetry.Unfinished);
+  Catalogue.Start(4, 4, c); FOR i := 1 TO 6 DO ASSERT(Catalogue.Extend(c) = Catalogue.Ok) END; next.steps := 20000; Start; Soon(Catalogue.ExtendWithin(c, next) = Catalogue.Unfinished);
+  Pigeons(12, f); SAT.Defaults(sat); sat.conflicts := 200; Start; Soon(SAT.SolveWithin(f, sat, answer) = SAT.Undecided); Soon(SAT.Continue(solver, f, none, sat, answer) = SAT.Undecided); SAT.Close(solver);
+  Breaking.Start(f, order); Start; Soon(Breaking.SolveWithin(order, sat, answer) = SAT.Undecided);
+  sat.proof := FALSE; List.Add(split, 1); Cases.Start(f, split, cases); Start; Soon(Cases.NextWithin(cases, sat) = Cases.Unfinished);
+  Pigeons(6, f); ASSERT(SAT.Solve(f, answer) = SAT.Unsatisfiable); proof.steps := 2000; Start; Soon(Proof.CheckWithin(f, answer.proof, proof, at) = Proof.Unfinished);
+  text := ""; FOR i := 1 TO 40 DO IF i > 1 THEN text := text + " + " END; text := text + Text.FromInt(1000003 + 7919 * i * i) + " x" + Text.FromInt(i) END;
+  FOR i := 1 TO 40 DO Program.MakeInteger(p, Program.Variable(p, "x" + Text.FromInt(i))) END; ASSERT(Program.Largest(p, text, at) = Program.Ok); ASSERT(Program.Add(p, text + " <= 90000001", at) = Program.Ok);
+  Optimum.Defaults(optimum); optimum.steps := 20000; Start; Soon(Optimum.SolveWithin(p, optimum, found) = Certificate.Undecided);
+  D.Defaults(texts); texts.clauses := 5; Soon(D.ParseWithin(D.Format(f), texts, f, at) = D.TooLarge)
+END Discrete;
+
+(* ---- Every place to stop ---- *)
+
+(* Limits of 0, 1, 2 ... steps, and then larger by a hundredth, until all is done. *)
+PROCEDURE More(VAR limits: A.Limits);
+BEGIN INC(limits.steps, 1 + limits.steps DIV 97); ASSERT(limits.steps < 100000000)
+END More;
+
+PROCEDURE Fitting(status: INTEGER; VAR stopped: INTEGER): BOOLEAN;                  (* TRUE at the end *)
+BEGIN ASSERT((status = A.Ok) OR (status = A.Unfinished)); IF status # A.Ok THEN INC(stopped) END
+RETURN status = A.Ok
+END Fitting;
+
+PROCEDURE StopFactor(text: STRING);
+VAR limits: A.Limits; p, q: A.Polynomial; f, g: Factors.Factors; stopped: INTEGER;
+BEGIN
+  Read(text, p); ASSERT(Factors.Factor(p, g) = Factors.Ok); A.Defaults(limits); limits.steps := 0; stopped := 0;
+  WHILE ~Fitting(Factors.FactorWithin(p, limits, f), stopped) DO ASSERT(Factors.Count(f) = 0); More(limits) END; ASSERT(Factors.Format(f) = Factors.Format(g)); ASSERT(Factors.Product(f, q) = Factors.Ok); ASSERT(A.Equal(p, q)); ASSERT(stopped > 100);
+  limits.steps := 0; stopped := 0; WHILE ~Fitting(Factors.SquareFreeWithin(p, limits, f), stopped) DO More(limits) END; ASSERT(Factors.Product(f, q) = Factors.Ok); ASSERT(A.Equal(p, q)); ASSERT(stopped > 50)
+END StopFactor;
+
+PROCEDURE StopPair(first, second: STRING);
+VAR limits: A.Limits; p, q, g, h, s, t, one: A.Polynomial; stopped: INTEGER;
+BEGIN
+  Read(first, p); Read(second, q); Read("w + 17", one); A.Defaults(limits);
+  g := one; ASSERT(A.GCD(p, q, h) = A.Ok); limits.steps := 0; stopped := 0; WHILE ~Fitting(A.GCDWithin(p, q, limits, g), stopped) DO ASSERT(A.Equal(g, one)); More(limits) END; ASSERT(A.Equal(g, h)); ASSERT(stopped > 50);
+  g := one; ASSERT(A.Resultant(p, q, "x", h) = A.Ok); limits.steps := 0; stopped := 0; WHILE ~Fitting(A.ResultantWithin(p, q, "x", limits, g), stopped) DO ASSERT(A.Equal(g, one)); More(limits) END; ASSERT(A.Equal(g, h)); ASSERT(stopped > 50);
+  g := one; ASSERT(A.Discriminant(p, "x", h) = A.Ok); limits.steps := 0; stopped := 0; WHILE ~Fitting(A.DiscriminantWithin(p, "x", limits, g), stopped) DO ASSERT(A.Equal(g, one)); More(limits) END; ASSERT(A.Equal(g, h)); ASSERT(stopped > 50)
+END StopPair;
+
+PROCEDURE StopOne;
+VAR limits: A.Limits; p, q, g, h, s, t, u, v, one: A.Polynomial; stopped, count, at: INTEGER; roots: Roots.List; low, high: Rational.Number; list, basis: A.List; e, f, seven: X.Expression;
+BEGIN
+  A.Defaults(limits); Read("(x^3 - 2)(x + 1/3)^2 (x^5 - x - 1)", p); Read("(x + 1/3)(x^4 + 7 x - 3)", q); Read("w + 17", one); g := one; s := one; t := one;
+  limits.steps := 0; stopped := 0; WHILE ~Fitting(A.ExtendedGCDWithin(p, q, limits, s, t, g), stopped) DO ASSERT(A.Equal(g, one) & A.Equal(s, one) & A.Equal(t, one)); More(limits) END; ASSERT(A.ExtendedGCD(p, q, u, v, h) = A.Ok); ASSERT(A.Equal(g, h) & A.Equal(s, u) & A.Equal(t, v)); ASSERT(stopped > 100);
+  limits.steps := 0; stopped := 0; WHILE ~Fitting(Roots.IsolateWithin(p, limits, roots), stopped) DO ASSERT(Roots.Count(roots) = 0); More(limits) END; ASSERT(Roots.Count(roots) = 3); ASSERT(stopped > 100);
+  Rational.FromRatio(-5, 3, low); Rational.FromRatio(5, 3, high); count := -7; limits.steps := 0; stopped := 0; WHILE ~Fitting(Roots.CountBetweenWithin(p, low, high, limits, count), stopped) DO ASSERT(count = -7); More(limits) END; ASSERT(count = 3); ASSERT(stopped > 100);
+  g := one; limits.steps := 0; stopped := 0; WHILE ~Fitting(A.ParseWithin("(x + 2/3 y)^4 - (x^6 - y^6)/(x - y) + 12345678901234567890^3", limits, g, at), stopped) DO ASSERT(A.Equal(g, one)); More(limits) END; ASSERT(stopped > 50);
+  ReadList("x^2 + y z - 2; x y - z^2 + 1; x + y^2 - z", list); limits.steps := 0; stopped := 0; WHILE ~Fitting(G.BasisWithin(list, "x y z", G.Lexicographic, limits, basis), stopped) DO ASSERT(A.Count(basis) = 0); More(limits) END; ASSERT(A.Count(basis) > 0); ASSERT(stopped > 100);
+  ReadFormula("7", seven);
+  ReadFormula("(x + sin(x)^2 + 3)^4 / (x - 1/2) + exp(x log(x)) sqrt(8 + x) + 720^(1/2)", e);
+  f := seven; limits.steps := 0; stopped := 0; WHILE ~Fitting(X.SimplifyWithin(e, limits, f), stopped) DO ASSERT(X.Same(f, seven)); More(limits) END; ASSERT(stopped > 50);
+  f := seven; limits.steps := 0; stopped := 0; WHILE ~Fitting(X.ExpandWithin(e, limits, f), stopped) DO ASSERT(X.Same(f, seven)); More(limits) END; ASSERT(stopped > 100);
+  f := seven; limits.steps := 0; stopped := 0; WHILE ~Fitting(X.DifferentiateWithin(e, "x", limits, f), stopped) DO ASSERT(X.Same(f, seven)); More(limits) END; ASSERT(stopped > 100)
+END StopOne;
+
+PROCEDURE main(): INTEGER;
+BEGIN
+  Time.System(clock); Polynomials; Formulas; Discrete;
+  StopFactor("12 x^2 (x + 3)^2 (x^2 - 2)(x^4 + 1)(5 x^3 - x + 1000003)"); StopFactor("(x^2 - 2 y)(x + y z)^2 (3 x z - y^2 + 1)"); StopFactor("x^12 - 1"); StopFactor("(x^8 - 40 x^6 + 352 x^4 - 960 x^2 + 576)(x - 7^40)");
+  StopPair("(x + y)^2 (x^2 - 3 y + 1)", "(x + y)(x y - 5)"); StopPair("(x^2 + 3)(x^3 - x + 7)^2", "(x^2 + 3)(x^4 - 9)"); StopPair("7 x^5 - 3^50 x + 1", "x^4 - 3^45 x^2 + 11"); StopOne
+RETURN 0
+END main;
+END Main.

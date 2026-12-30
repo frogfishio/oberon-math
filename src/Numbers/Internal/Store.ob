@@ -1,0 +1,158 @@
+MODULE Numbers.Internal.Store;
+(* Private to this package; it may change in any version. What a matrix is made of, and the few calls that touch the parts. The type is
+   here so that Numbers.Matrix, which calls it by its own name, shows none of this to
+   its users: they get no field of it and no way to put in a piece of the wrong size.
+   Sizes and places are checked by the callers. *)
+IMPORT Math, N := Numbers, Grid := Numbers.Internal.Grid, Pieces := Numbers.Internal.Pieces;
+
+CONST
+  Block = Pieces.Block;         (* REALs moved at a time *)
+  Few = 128;                    (* a smaller part of a piece than this is read number by number: to open a piece takes time *)
+
+TYPE
+  (* The elements row by row, in pieces of "unit" REALs. BYTES are immutable
+     and reclaimed by the language, so assigning a matrix shares the pieces and
+     changing an element replaces one piece. An empty piece holds zeros. There are
+     always as many pieces: a larger matrix has larger ones, up to 4 GB each. *)
+  Matrix* = RECORD
+    rows, columns, unit: INTEGER;
+    piece: ARRAY Pieces.Most OF BYTES
+  END;
+
+PROCEDURE Rows*(a: Matrix): INTEGER;
+RETURN a.rows
+END Rows;
+
+PROCEDURE Columns*(a: Matrix): INTEGER;
+RETURN a.columns
+END Columns;
+
+(* All elements are 0. At most Grid.MaxCells *)
+PROCEDURE Make*(rows, columns: INTEGER; VAR result: Matrix);
+VAR a: Matrix;
+BEGIN a.rows := rows; a.columns := columns; a.unit := Pieces.Unit(rows * columns); result := a END Make;
+
+(* For Numbers.Draft: the piece number k as it is stored, and a new one in its place.
+   A piece is empty or full. *)
+PROCEDURE PieceOf*(a: Matrix; k: INTEGER): BYTES;
+RETURN a.piece[k]
+END PieceOf;
+
+PROCEDURE Settle*(VAR a: Matrix; k: INTEGER; piece: BYTES);
+BEGIN ASSERT((LEN(piece) = 0) OR (LEN(piece) = 8 * a.unit)); a.piece[k] := piece END Settle;
+
+(* Copy a matrix into a new grid. The lines of the grid are the rows, or the
+   columns if byColumn. *)
+PROCEDURE Load*(a: Matrix; byColumn: BOOLEAN; VAR g: Grid.Grid);
+VAR t: Pieces.Tray; cell: Grid.Cell; k, b, count, left, row, column, at, n: INTEGER;
+BEGIN
+  IF byColumn THEN Grid.Open(g, a.columns, a.rows) ELSE Grid.Open(g, a.rows, a.columns) END;
+  left := a.rows * a.columns; k := 0; row := 0; column := 0;
+  Pieces.Open(t, a.unit); DEFER Pieces.Close(t);
+  WHILE left > 0 DO
+    IF LEN(a.piece[k]) = 0 THEN                         (* the grid is zero already *)
+      n := Math.Min(left, a.unit); DEC(left, n);
+      column := column + n; row := row + column DIV a.columns; column := column MOD a.columns
+    ELSE
+      Pieces.Lift(t, a.piece[k]); b := 0;
+      WHILE (left > 0) & (b * Block < a.unit) DO
+        count := Math.Min(Math.Min(left, a.unit), Block); Pieces.Read(t, b * Block, count, cell); at := 0;
+        WHILE at < count DO
+          IF byColumn THEN Grid.Put(g, column, row, cell[at]); n := 1
+          ELSE n := Math.Min(count - at, a.columns - column); Grid.Write(g, row, column, n, cell, at)
+          END;
+          INC(at, n); INC(column, n); IF column = a.columns THEN column := 0; INC(row) END
+        END;
+        DEC(left, count); INC(b)
+      END
+    END;
+    INC(k)
+  END
+END Load;
+
+PROCEDURE Save*(g: Grid.Grid; byColumn: BOOLEAN; VAR result: Matrix);
+VAR a: Matrix; t: Pieces.Tray; cell: Grid.Cell; k, b, count, left, row, column, at, n: INTEGER;
+BEGIN
+  IF byColumn THEN Make(g.size, g.lines, a) ELSE Make(g.lines, g.size, a) END;
+  left := a.rows * a.columns; k := 0; row := 0; column := 0;
+  Pieces.Open(t, a.unit); DEFER Pieces.Close(t);
+  WHILE left > 0 DO
+    b := 0;
+    WHILE b * Block < a.unit DO
+      count := Math.Min(Math.Min(left, a.unit), Block); at := 0;
+      WHILE at < count DO
+        IF byColumn THEN cell[at] := Grid.Get(g, column, row); n := 1
+        ELSE n := Math.Min(count - at, a.columns - column); Grid.Read(g, row, column, n, cell, at)
+        END;
+        INC(at, n); INC(column, n); IF column = a.columns THEN column := 0; INC(row) END
+      END;
+      DEC(left, count);
+      WHILE at < Math.Min(a.unit, Block) DO cell[at] := 0.0; INC(at) END;
+      Pieces.Write(t, b * Block, at, cell); INC(b)
+    END;
+    Pieces.Lower(t, a.piece[k]); INC(k)
+  END;
+  result := a
+END Save;
+
+(* Element number k, row by row, and a new value for it *)
+PROCEDURE At*(a: Matrix; k: INTEGER): REAL;
+VAR x: REAL;
+BEGIN x := Pieces.Word(a.piece[k DIV a.unit], k MOD a.unit)
+RETURN x
+END At;
+
+PROCEDURE Change*(VAR a: Matrix; k: INTEGER; x: REAL);
+VAR t: Pieces.Tray; p: INTEGER;
+BEGIN
+  p := k DIV a.unit; Pieces.Open(t, a.unit); DEFER Pieces.Close(t);
+  Pieces.Lift(t, a.piece[p]); Pieces.Put(t, k MOD a.unit, x); Pieces.Lower(t, a.piece[p])
+END Change;
+
+(* count elements from place k of the piece on to values, from place at on. By way of a
+   tray, and of its own, so that Read does not clear this room at each call. *)
+PROCEDURE Stretch(a: Matrix; p, k, count: INTEGER; VAR values: ARRAY OF REAL; at: INTEGER);
+VAR t: Pieces.Tray; cell: Grid.Cell; i, n: INTEGER;
+BEGIN
+  Pieces.Open(t, a.unit); DEFER Pieces.Close(t); Pieces.Lift(t, a.piece[p]);
+  WHILE count > 0 DO
+    n := Math.Min(count, Block); Pieces.Read(t, k, n, cell);
+    FOR i := 0 TO n - 1 DO values[at + i] := cell[i] END;
+    INC(k, n); INC(at, n); DEC(count, n)
+  END
+END Stretch;
+
+(* count elements from number k on, row by row, to the values from place 0 on *)
+PROCEDURE Read*(a: Matrix; k, count: INTEGER; VAR values: ARRAY OF REAL);
+VAR p, at, n, i: INTEGER;
+BEGIN
+  at := 0; p := 0; IF count > 0 THEN p := k DIV a.unit; k := k MOD a.unit END;
+  WHILE count > 0 DO
+    n := Math.Min(count, a.unit - k);
+    IF LEN(a.piece[p]) = 0 THEN FOR i := at TO at + n - 1 DO values[i] := 0.0 END
+    ELSIF Few * n < a.unit THEN FOR i := 0 TO n - 1 DO values[at + i] := Pieces.Word(a.piece[p], k + i) END
+    ELSE Stretch(a, p, k, n, values, at)
+    END;
+    INC(at, n); DEC(count, n); INC(k, n); IF k = a.unit THEN k := 0; INC(p) END
+  END
+END Read;
+
+(* The largest magnitude, or NaN if there is a NaN. 0 for an empty matrix. *)
+PROCEDURE Largest*(a: Matrix): REAL;
+VAR g: Grid.Grid; i: INTEGER; x, most: REAL;
+BEGIN
+  Load(a, FALSE, g); DEFER Grid.Close(g); most := 0.0;
+  FOR i := 0 TO g.lines - 1 DO x := Grid.Largest(g, i, 0); IF (x > most) OR (x # x) THEN most := x END END
+RETURN most
+END Largest;
+
+(* Ok, NotFinite, or NoMemory if the system refuses room for so many REALs for each element. *)
+PROCEDURE Check*(a: Matrix; each: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := N.Ok;
+  IF ~Grid.Room(each * a.rows * a.columns) THEN status := N.NoMemory ELSIF ~Math.IsFinite(Largest(a)) THEN status := N.NotFinite END
+RETURN status
+END Check;
+
+END Numbers.Internal.Store.

@@ -1,0 +1,162 @@
+(* Exact clique searches against trying every subset of the vertices: all graphs with up to 6 vertices, by a
+   checksum, and random ones with up to 14. *)
+MODULE Main;
+IMPORT Clique := Numbers.Clique, Graph := Numbers.Graph, Graph6 := Numbers.Graph6, Bits := Numbers.BitSet, List := Numbers.List, Text;
+
+CONST Cases = (* generated *) """
+  0 0
+  1 916132833
+  2 901828197
+  3 276788455
+  4 282601547
+  5 637136686
+  6 502858039
+  -
+  @ 1 0 1 1 0 0 0 0 1
+  @ 1 0 1 1 0 0 0 0 1
+  @ 1 0 1 1 0 0 0 0 1
+  A? 2 0 1 2 0 0 0 0 2
+  A? 2 0 1 2 0 0 0 0 2
+  A? 2 0 1 2 0 0 0 0 2
+  F?CG? 7 2 2 6 2 0 0 0 5
+  F_HjO 7 8 3 4 8 2 0 0 2
+  F}wzG 7 14 4 3 14 8 1 0 1
+  G?AO?o 8 4 2 6 4 0 0 0 4
+  GiQR`_ 8 11 3 4 11 2 0 0 1
+  Gb~n~w 8 23 5 2 23 29 15 2 1
+  H@XE@C@ 9 9 2 5 9 0 0 0 1
+  HQR|YTI 9 18 4 4 18 11 1 0 1
+  H~l[pnr 9 25 5 3 25 26 10 1 1
+  IOO?yW_?? 10 9 3 6 9 1 0 0 3
+  IQZzkl{g_ 10 25 4 3 25 21 5 0 1
+  I|l^||]~w 10 37 7 2 37 66 63 33 1
+  JW?{G??C?_? 11 9 2 7 9 0 0 0 3
+  JMXq`IG\\cE? 11 22 4 4 22 12 3 0 1
+  JVZ[lzzv^}_ 11 41 6 3 41 66 47 13 1
+  K?_?Gc???G@C 12 7 2 8 7 0 0 0 5
+  KPtdPTQqtTLE 12 31 4 5 31 20 5 0 1
+  K~n~nvnx~}j| 12 56 7 2 56 131 164 110 1
+  LOaG_C_CW@WCo? 13 16 3 7 16 1 0 0 1
+  L@kjgr[H]BWD~h 13 38 4 4 38 35 11 0 1
+  L|\\v~h~j~x~v}w 13 62 6 3 62 138 150 76 1
+  L?@_??DBE?Wc?d 13 15 3 7 15 2 0 0 2
+  LksJmoF?rJecIF 13 35 4 4 35 18 2 0 1
+  L^y^\\t~j}r~z~r 13 62 7 3 62 137 148 80 1
+  MQ?I??bOO@?_OAGA? 14 15 2 8 15 0 0 0 2
+  M}`QHfU}GD`PV}yn_ 14 49 5 4 49 66 41 10 1
+  Mnzx~ZVN}\\|X~~}~? 14 72 6 3 72 172 197 100 1
+  MS?Ah_WJAEG_MCIg? 14 25 3 6 25 4 0 0 1
+  MV_WnHH^e~rWH[Z}? 14 50 5 4 50 57 22 4 1
+  Mv~~}~^|z~zvzn~\\_ 14 80 8 3 80 244 436 471 1
+  MA??qCS??Aa_C?W@_ 14 16 2 8 16 0 0 0 2
+  MnqSQN?_az|grnwB? 14 45 5 6 45 45 13 1 1
+  Mpn~evyZv{~n}}v|_ 14 71 6 3 71 162 167 68 1
+  MO@EAG@nC`_COA?e? 14 22 3 7 22 5 0 0 1
+  MwI\\ZmCq\\ho]_sJS? 14 43 4 5 43 36 3 0 1
+  M}xn~]z~fvzZzT~v_ 14 73 8 3 73 195 301 279 1
+  """;
+
+TYPE Answers = ARRAY 7 OF INTEGER;
+
+(* The cliques in a listing are all different, in order, and really cliques. *)
+PROCEDURE CheckList(g: Graph.Graph; size, count: INTEGER);
+VAR all: Clique.Listing; clique, before, gone, new: Bits.Set; seen: INTEGER;
+BEGIN
+  Clique.StartListing(g, size, all); seen := 0;
+  WHILE Clique.Next(all, clique) DO
+    ASSERT(Graph.IsClique(g, clique)); ASSERT(Bits.Count(clique) = size);
+    IF (seen > 0) & (size > 0) THEN                    (* the first difference goes up *)
+      Bits.Difference(before, clique, gone); Bits.Difference(clique, before, new);
+      ASSERT(Bits.Next(gone, Bits.None) < Bits.Next(new, Bits.None)); ASSERT(~Bits.IsEmpty(gone))
+    END;
+    before := clique; INC(seen)
+  END;
+  ASSERT(Clique.Status(all) = Clique.Ok); ASSERT(seen = count);
+  ASSERT(~Clique.Next(all, clique))
+END CheckList;
+
+PROCEDURE Solve(g: Graph.Graph; VAR a: Answers);
+VAR best: Bits.Set; parts, colours: List.List; k: INTEGER;
+BEGIN
+  ASSERT(Clique.Maximum(g, best) = Clique.Ok); ASSERT(Graph.IsClique(g, best)); a[0] := Bits.Count(best);
+  ASSERT(Clique.MaximumIndependent(g, best) = Clique.Ok); ASSERT(Graph.IsIndependent(g, best)); a[1] := Bits.Count(best);
+  FOR k := 2 TO 5 DO ASSERT(Clique.Count(g, k, a[k]) = Clique.Ok) END;
+  a[6] := Graph.Components(g, parts);
+  k := Graph.Colour(g, colours); ASSERT(Graph.IsColouring(g, colours)); ASSERT(k >= a[0]);
+  ASSERT(a[2] = Graph.EdgeCount(g))
+END Solve;
+
+PROCEDURE Every(n, want: INTEGER);
+VAR g: Graph.Graph; a: Answers; pairs, code, u, v, i, total: INTEGER;
+BEGIN
+  pairs := n * (n - 1) DIV 2; total := 0;
+  FOR code := 0 TO LSL(1, pairs) - 1 DO
+    Graph.Create(n, g); i := 0;
+    FOR v := 0 TO n - 1 DO FOR u := 0 TO v - 1 DO IF ODD(ASR(code, i)) THEN Graph.AddEdge(g, v, u) END; INC(i) END END;
+    Solve(g, a);
+    FOR i := 0 TO 6 DO total := (total * 31 + a[i]) MOD 1000000007 END;
+    IF (code MOD 97 = 0) OR (n < 5) THEN FOR i := 2 TO 5 DO CheckList(g, i, a[i]) END END
+  END;
+  ASSERT(total = want)
+END Every;
+
+PROCEDURE Number(line: STRING; VAR scan: Text.Scanner): INTEGER;
+VAR item: STRING; value, at: INTEGER;
+BEGIN ASSERT(Text.NextField(scan, item)); ASSERT(Text.ParseInt(item, value, at) = 0)
+RETURN value
+END Number;
+
+PROCEDURE Oracle;
+VAR lines: Text.LineScanner; scan: Text.Scanner; line, item: STRING; g: Graph.Graph; a: Answers; n, i, at: INTEGER; small: BOOLEAN;
+BEGIN
+  Text.Lines(Cases, lines); small := TRUE; i := 0;
+  WHILE Text.NextLine(lines, line) DO
+    IF line = "-" THEN small := FALSE
+    ELSE
+      ASSERT(Text.Fields(line, " ", scan));
+      IF small THEN n := Number(line, scan); Every(n, Number(line, scan))
+      ELSE
+        ASSERT(Text.NextField(scan, item)); ASSERT(Graph6.Parse(item, g, at) = Graph6.Ok);
+        ASSERT(Graph.Order(g) = Number(line, scan)); ASSERT(Graph.EdgeCount(g) = Number(line, scan));
+        Solve(g, a);
+        FOR n := 0 TO 6 DO ASSERT(a[n] = Number(line, scan)) END;
+        FOR n := 2 TO 5 DO CheckList(g, n, a[n]) END; INC(i)
+      END
+    END
+  END;
+  ASSERT(i = 42)
+END Oracle;
+
+(* A limit at any point gives a clique, a bound and an honest status. *)
+PROCEDURE Limits;
+VAR g, big: Graph.Graph; limits: Clique.Limits; best: Bits.Set; all: Clique.Listing; steps, count, status, last, seen: INTEGER;
+BEGIN
+  Clique.Defaults(limits); Graph.Paley(37, g); last := 0; steps := 0; status := Clique.Unfinished;           (* its largest clique has 4 vertices *)
+  WHILE status = Clique.Unfinished DO
+    limits.steps := steps; status := Clique.MaximumWithin(g, limits, best); ASSERT(Graph.IsClique(g, best));
+    ASSERT(Bits.Count(best) >= last); last := Bits.Count(best); INC(steps, 7); ASSERT(steps < 100000)
+  END;
+  ASSERT(steps > 100); ASSERT(last = 4);
+  ASSERT(Clique.Count(g, 3, count) = Clique.Ok); ASSERT(count = 37 * 18 * 8 DIV 6);    (* 18 neighbours, joined ones share 8 *)
+  limits.steps := 100; ASSERT(Clique.CountWithin(g, 3, limits, seen) = Clique.Unfinished); ASSERT((seen > 0) & (seen < count));
+  Clique.StartListingWithin(g, 3, limits, all); seen := 0; WHILE Clique.Next(all, best) DO INC(seen) END;
+  ASSERT(Clique.Status(all) = Clique.Unfinished); ASSERT((seen > 0) & (seen < count));
+  (* No vertices, no edges, all edges. *)
+  Graph.Create(0, g); limits.steps := 0;
+  ASSERT(Clique.MaximumWithin(g, limits, best) = Clique.Ok); ASSERT(Bits.IsEmpty(best));
+  ASSERT(Clique.Count(g, 0, count) = Clique.Ok); ASSERT(count = 1);
+  ASSERT(Clique.Count(g, 1, count) = Clique.Ok); ASSERT(count = 0);
+  CheckList(g, 0, 1); CheckList(g, 1, 0);
+  Graph.Create(130, big); ASSERT(Clique.Maximum(big, best) = Clique.Ok); ASSERT(Bits.Count(best) = 1);
+  Graph.Complete(130, big); ASSERT(Clique.Maximum(big, best) = Clique.Ok); ASSERT(Bits.Count(best) = 130);
+  ASSERT(Clique.Count(big, 2, count) = Clique.Ok); ASSERT(count = 65 * 129);
+  ASSERT(Clique.Count(big, 131, count) = Clique.Ok); ASSERT(count = 0); CheckList(big, 131, 0); CheckList(big, 130, 1);
+  Graph.RemoveEdge(big, 64, 128); ASSERT(Clique.Maximum(big, best) = Clique.Ok); ASSERT(Bits.Count(best) = 129);
+  ASSERT(Clique.MaximumIndependent(big, best) = Clique.Ok); ASSERT(Bits.Format(best) = "{64, 128}")
+END Limits;
+
+PROCEDURE main(): INTEGER;
+BEGIN Limits; Oracle
+RETURN 0
+END main;
+END Main.

@@ -1,0 +1,353 @@
+MODULE Numbers.Internal.Packed;
+(* Internal to @oberon/math: a polynomial with fractions as coefficients, packed
+   into a plain value, and the way between that and the lists of Numbers.Internal.Terms.
+   Clients use Numbers.Algebra. *)
+IMPORT Common := Numbers, B := BigNum, Bytes, Managed := Bytes.Managed, Cell := Numbers.Internal.Cell, Lists := Numbers.List, Numbers.Internal.Modular, Numbers.Internal.Terms, Text;
+
+CONST
+  (* The statuses of Numbers.Algebra *)
+  Ok* = Common.Ok; Syntax* = Common.Syntax; TooLarge* = Common.TooLarge; DivideByZero* = Common.DivideByZero; NotDivisible* = 40; WrongVariables* = 41; Unfinished* = Common.Unfinished; NoMemory* = Common.NoMemory; Internal* = Common.Internal;
+
+TYPE
+  (* The terms over a common number. Equal polynomials have equal fields: names
+     are in order and all occur, terms are in lexicographic order, and nothing
+     divides the number below and all coefficients. All fields of 0 are 0. *)
+  Polynomial* = RECORD
+    names*: STRING;                                    (* each followed by a space *)
+    variables*, terms*: INTEGER;
+    below*: Cell.Number;
+    (* Of each term: the coefficient, then the powers. If there are more variables than Terms.Near, only the powers above 0, each
+       after the distance to its variable from the one before, and first how many there are. *)
+    data: BYTES
+  END;
+
+  List* = RECORD starts*: Lists.List; data: BYTES END;
+
+  (* What a computation may use up. A number that is not above 0 allows nothing. *)
+  Limits* = RECORD steps*, terms*: INTEGER END;
+
+  (* The variables of a computation, the first the highest. All from the number loose on are in alphabetic order. *)
+  Ring* = RECORD
+    count*, loose: INTEGER;
+    names: STRING;                                     (* a space, then all as they came, each followed by a space *)
+    start: ARRAY Terms.MaxVariables OF INT32           (* where each begins in names *)
+  END;
+
+  (* Goes through the terms of a polynomial without making a list. *)
+  Reader* = RECORD
+    data: BYTES; at, variables, left, rest, variable: INTEGER;       (* rest: the powers of this term that were not read yet *)
+    c*: Cell.Number
+  END;
+
+  Writer* = RECORD data: BYTES; block: ARRAY 4096 OF BYTE; used: INTEGER END;  (* LIMITS.md#blocks-of-text-and-bytes *)
+
+(* ---- Writing ---- *)
+
+PROCEDURE Give(VAR data: BYTES): BYTES;                (* the only reference, so + can extend it in place *)
+VAR result, empty: BYTES;
+BEGIN result := data; data := empty
+RETURN result
+END Give;
+
+PROCEDURE Flush(VAR w: Writer);
+VAR part: BYTES;
+BEGIN ASSERT(Managed.Freeze(w.block, w.used, part) = 0); w.data := Give(w.data) + part; w.used := 0
+END Flush;
+
+PROCEDURE PutByte(VAR w: Writer; value: INTEGER);
+BEGIN IF w.used = LEN(w.block) THEN Flush(w) END; w.block[w.used] := value; INC(w.used)
+END PutByte;
+
+PROCEDURE PutCount*(VAR w: Writer; value: INTEGER);     (* 7 bits at a time, the low ones first *)
+BEGIN WHILE value >= 128 DO PutByte(w, 128 + value MOD 128); value := value DIV 128 END; PutByte(w, value)  (* LIMITS.md#whole-numbers-in-64-bits *)
+END PutCount;
+
+PROCEDURE PutCell*(VAR w: Writer; c: Cell.Number);
+VAR raw: BYTES; value, size, i: INTEGER; big: B.Integer; minus: BOOLEAN;
+BEGIN
+  minus := Cell.Sign(c) < 0;
+  IF Cell.ToInteger(c, value) THEN
+    value := ABS(value); size := 0; i := value; WHILE i > 0 DO INC(size); i := i DIV 256 END;
+    PutCount(w, 2 * size + ORD(minus)); WHILE size > 0 DO DEC(size); PutByte(w, ASR(value, 8 * size) MOD 256) END
+  ELSE
+    Cell.ToBig(c, big); B.Abs(big, big); ASSERT(B.ToBytes(big, raw) = B.Ok); PutCount(w, 2 * LEN(raw) + ORD(minus)); Flush(w); w.data := Give(w.data) + raw
+  END
+END PutCell;
+
+PROCEDURE PutText*(VAR w: Writer; text: STRING);
+VAR raw: BYTES; i: INTEGER;
+BEGIN raw := Text.Encode(text); PutCount(w, LEN(raw)); FOR i := 0 TO LEN(raw) - 1 DO PutByte(w, raw[i]) END
+END PutText;
+
+(* What was written. The writer is empty after it. *)
+PROCEDURE Finish*(VAR w: Writer): BYTES;
+BEGIN Flush(w)
+RETURN Give(w.data)
+END Finish;
+
+(* ---- Reading ---- *)
+
+PROCEDURE OpenData*(data: BYTES; VAR reader: Reader);
+BEGIN reader.data := data; reader.at := 0
+END OpenData;
+
+PROCEDURE Open*(p: Polynomial; VAR reader: Reader);
+BEGIN reader.data := p.data; reader.at := 0; reader.variables := p.variables; reader.left := p.terms; reader.rest := 0
+END Open;
+
+PROCEDURE GetCount*(VAR reader: Reader): INTEGER;
+VAR value, shift, byte: INTEGER;
+BEGIN
+  value := 0; shift := 0; byte := reader.data[reader.at]; INC(reader.at);
+  WHILE byte >= 128 DO value := value + LSL(byte - 128, shift); INC(shift, 7); byte := reader.data[reader.at]; INC(reader.at) END
+RETURN value + LSL(byte, shift)
+END GetCount;
+
+PROCEDURE Slice(data: BYTES; start, count: INTEGER): BYTES;
+VAR range: Bytes.Range; block: ARRAY 4096 OF BYTE; part, result: BYTES;  (* LIMITS.md#blocks-of-text-and-bytes *)
+BEGIN
+  WHILE count > 0 DO
+    range.start := start; range.count := count; IF count > LEN(block) THEN range.count := LEN(block) END;
+    ASSERT(Managed.CopyFrom(data, range, block, 0)); ASSERT(Managed.Freeze(block, range.count, part) = 0); result := Give(result) + part;
+    INC(start, range.count); DEC(count, range.count)
+  END
+RETURN result
+END Slice;
+
+PROCEDURE GetCell*(VAR reader: Reader; VAR c: Cell.Number);
+VAR size, value, i: INTEGER; minus: BOOLEAN; big: B.Integer;
+BEGIN
+  size := GetCount(reader); minus := ODD(size); size := size DIV 2;
+  IF size < 8 THEN value := 0; FOR i := 1 TO size DO value := 256 * value + reader.data[reader.at]; INC(reader.at) END; Cell.FromInteger(value, c)  (* LIMITS.md#whole-numbers-in-64-bits *)
+  ELSE B.FromBytes(Slice(reader.data, reader.at, size), big); INC(reader.at, size); Cell.FromBig(big, c)
+  END;
+  IF minus THEN Cell.Negate(c) END
+END GetCell;
+
+PROCEDURE GetText*(VAR reader: Reader; VAR text: STRING);
+VAR size, unused: INTEGER;
+BEGIN size := GetCount(reader); ASSERT(Text.Decode(Slice(reader.data, reader.at, size), text, unused) = 0); INC(reader.at, size)
+END GetText;
+
+(* The next variable with a power above 0 in this term, in order, or FALSE. *)
+PROCEDURE NextPower*(VAR reader: Reader; VAR variable, power: INTEGER): BOOLEAN;
+VAR found: BOOLEAN;
+BEGIN
+  found := FALSE;
+  WHILE ~found & (reader.rest > 0) DO
+    DEC(reader.rest); IF reader.variables > Terms.Near THEN INC(reader.variable, GetCount(reader)) ELSE INC(reader.variable) END;
+    power := GetCount(reader); found := power > 0
+  END;
+  variable := reader.variable
+RETURN found
+END NextPower;
+
+(* The next term, or FALSE. *)
+PROCEDURE Next*(VAR reader: Reader): BOOLEAN;
+VAR variable, power: INTEGER; more: BOOLEAN;
+BEGIN
+  WHILE NextPower(reader, variable, power) DO END;     (* of the term before *)
+  more := reader.left > 0;
+  IF more THEN DEC(reader.left); GetCell(reader, reader.c); reader.variable := -1; reader.rest := reader.variables; IF reader.variables > Terms.Near THEN reader.rest := GetCount(reader) END END
+RETURN more
+END Next;
+
+(* ---- Names ---- *)
+
+(* Where name i begins in names that are each followed by a space. The end is there for the number of them. *)
+PROCEDURE Skip(names: STRING; i: INTEGER): INTEGER;
+VAR at: INTEGER;
+BEGIN at := 0; WHILE i > 0 DO at := Text.FindFrom(names, " ", at) + 1; DEC(i) END
+RETURN at
+END Skip;
+
+(* The name that begins there. At becomes the place of the next one. *)
+PROCEDURE NameFrom*(names: STRING; VAR at: INTEGER): STRING;
+VAR stop: INTEGER; name: STRING;
+BEGIN stop := Text.FindFrom(names, " ", at); ASSERT(Text.Substr(names, at, stop - at, name)); at := stop + 1
+RETURN name
+END NameFrom;
+
+PROCEDURE Name*(p: Polynomial; variable: INTEGER): STRING;
+VAR at: INTEGER;
+BEGIN ASSERT((variable >= 0) & (variable < p.variables)); at := Skip(p.names, variable)
+RETURN NameFrom(p.names, at)
+END Name;
+
+PROCEDURE NameOf(ring: Ring; i: INTEGER): STRING;
+VAR at: INTEGER;
+BEGIN ASSERT(i < ring.count); at := ring.start[i]
+RETURN NameFrom(ring.names, at)
+END NameOf;
+
+(* Below 0, 0 or above 0: the name i of the ring comes before this one, is the same or comes after it. *)
+PROCEDURE Order(ring: Ring; i: INTEGER; name: STRING): INTEGER;
+VAR at, k: INTEGER;
+BEGIN
+  at := ring.start[i]; k := 0; WHILE (k < LEN(name)) & (ring.names[at + k] = name[k]) DO INC(k) END;      (* no name has a space in it *)
+  IF k < LEN(name) THEN k := ORD(ring.names[at + k]) - ORD(name[k]) ELSE k := ORD(ring.names[at + k] # " ") END
+RETURN k
+END Order;
+
+
+(* The place of a name among those in order: before the first one that does not come before it. *)
+PROCEDURE PlaceOf(ring: Ring; name: STRING): INTEGER;
+VAR low, high, i: INTEGER;
+BEGIN low := ring.loose; high := ring.count; WHILE low < high DO i := (low + high) DIV 2; IF Order(ring, i, name) < 0 THEN low := i + 1 ELSE high := i END END
+RETURN low
+END PlaceOf;
+
+PROCEDURE Find*(ring: Ring; name: STRING): INTEGER;
+VAR i, at: INTEGER;
+BEGIN
+  i := PlaceOf(ring, name);
+  IF Text.Find(name, " ") >= 0 THEN i := -1
+  ELSIF (i = ring.count) OR (Order(ring, i, name) # 0) THEN
+    i := -1;
+    IF ring.loose > 0 THEN at := Text.Find(ring.names, " " + name + " "); IF at >= 0 THEN i := 0; WHILE ring.start[i] # at + 1 DO INC(i) END END END
+  END
+RETURN i
+END Find;
+
+PROCEDURE Empty*(VAR ring: Ring);
+BEGIN ring.count := 0; ring.loose := 0; ring.names := ""
+END Empty;
+
+(* Put a name before the one with this number. FALSE: there is no room. *)
+PROCEDURE Insert*(VAR ring: Ring; i: INTEGER; name: STRING): BOOLEAN;
+VAR k, at: INTEGER; good: BOOLEAN;
+BEGIN
+  good := ring.count < Terms.MaxVariables;
+  IF good THEN
+    IF ring.count = 0 THEN ring.names := " " END; at := LEN(ring.names); ring.names := ring.names + (name + " ");
+    FOR k := ring.count TO i + 1 BY -1 DO ring.start[k] := ring.start[k - 1] END; ring.start[i] := at; INC(ring.count);
+    IF i < ring.loose THEN INC(ring.loose)
+    ELSE
+      IF i > ring.loose THEN IF Order(ring, i - 1, name) >= 0 THEN ring.loose := i END END;
+      IF i + 1 < ring.count THEN IF Order(ring, i + 1, name) <= 0 THEN ring.loose := i + 1 END END
+    END
+  END
+RETURN good
+END Insert;
+
+(* The variable i becomes the first one. *)
+PROCEDURE PutFirst*(VAR ring: Ring; i: INTEGER);
+VAR k, start: INTEGER;
+BEGIN start := ring.start[i]; IF (i > 0) & (i >= ring.loose) THEN INC(ring.loose) END; FOR k := i TO 1 BY -1 DO ring.start[k] := ring.start[k - 1] END; ring.start[0] := start
+END PutFirst;
+
+(* A letter, then letters, digits and underscores. *)
+PROCEDURE IsName*(name: STRING): BOOLEAN;
+VAR i: INTEGER; good: BOOLEAN; c: CHAR;
+BEGIN
+  i := 0; good := LEN(name) > 0;
+  WHILE good & (i < LEN(name)) DO
+    c := name[i]; good := (c >= "a") & (c <= "z") OR (c >= "A") & (c <= "Z") OR (i > 0) & ((c >= "0") & (c <= "9") OR (c = "_")); INC(i)
+  END
+RETURN good
+END IsName;
+
+(* Put a name into its place in alphabetic order. FALSE: there is no room. *)
+PROCEDURE Include*(VAR ring: Ring; name: STRING): BOOLEAN;
+VAR good: BOOLEAN;
+BEGIN good := TRUE; IF Find(ring, name) < 0 THEN good := Insert(ring, PlaceOf(ring, name), name) END
+RETURN good
+END Include;
+
+PROCEDURE IncludeAll*(VAR ring: Ring; p: Polynomial): BOOLEAN;
+VAR i, at: INTEGER; good: BOOLEAN;
+BEGIN good := TRUE; at := 0; FOR i := 1 TO p.variables DO good := Include(ring, NameFrom(p.names, at)) & good END
+RETURN good
+END IncludeAll;
+
+(* ---- Lists ---- *)
+
+(* The number below, never 0. *)
+PROCEDURE Below*(p: Polynomial; VAR below: Cell.Number);
+BEGIN IF p.terms = 0 THEN Cell.FromInteger(1, below) ELSE below := p.below END
+END Below;
+
+(* The coefficients without the number below. All variables must be in the ring. *)
+PROCEDURE Load*(VAR r: Terms.Run; p: Polynomial; ring: Ring): Terms.Term;
+VAR reader: Reader; first, last, t: Terms.Term; i, k, at, power: INTEGER; place: Terms.Places;
+BEGIN
+  first := NIL; last := NIL; Terms.Reserve(r, place, p.variables); at := 0; FOR i := 0 TO p.variables - 1 DO k := Find(ring, NameFrom(p.names, at)); ASSERT(k >= 0); Terms.Set(place, i, k) END; Open(p, reader);
+  WHILE (r.stop = 0) & Next(reader) DO
+    t := Terms.New(r);
+    IF t # NIL THEN t.c := reader.c; WHILE NextPower(reader, i, power) DO Terms.SetPower(r, t, Terms.Get(place, i), power) END; IF last = NIL THEN first := t ELSE last.next := t END; last := t END
+  END;
+  Terms.Release(place);
+  Terms.Sort(r, first)
+RETURN first
+END Load;
+
+(* p := a / below. A is used up, and p is unchanged if the run was stopped. *)
+PROCEDURE Store*(VAR r: Terms.Run; VAR a: Terms.Term; below: Cell.Number; ring: Ring; VAR p: Polynomial);
+VAR new: Polynomial; w: Writer; names: Ring; t: Terms.Term; i, k, power, before, order: INTEGER; content: Cell.Number; place: Terms.Places; same: BOOLEAN;
+BEGIN
+  IF (r.stop = 0) & (a # NIL) THEN
+    Terms.Reserve(r, place, ring.count);
+    t := a; WHILE t # NIL DO i := -1; WHILE Terms.NextIn(t, i, power) DO Terms.Set(place, i, 1) END; t := t.next END;
+    FOR i := 0 TO ring.count - 1 DO IF Terms.Get(place, i) = 1 THEN ASSERT(Include(names, NameOf(ring, i))) END END;
+    same := names.count = ring.count;
+    FOR i := 0 TO ring.count - 1 DO IF Terms.Get(place, i) = 1 THEN k := Find(names, NameOf(ring, i)); Terms.Set(place, i, k); same := same & (k = i) END END;
+    FOR i := 0 TO names.count - 1 DO new.names := new.names + (NameOf(names, i) + " ") END;
+    t := a; WHILE t # NIL DO IF ~same THEN Terms.Rename(r, t, place) END; INC(new.terms); t := t.next END; Terms.Release(place);
+    order := r.order; r.order := Terms.Lexicographic; IF ~same OR (order # Terms.Lexicographic) THEN Terms.Sort(r, a) END;
+    Terms.Content(r, a, content); Cell.GCD(content, below, content); IF Cell.Sign(below) < 0 THEN Cell.Negate(content) END; Terms.Shrink(a, content); Cell.Divide(below, content, new.below);
+    new.variables := names.count; t := a;
+    WHILE t # NIL DO
+      PutCell(w, t.c);
+      IF names.count <= Terms.Near THEN FOR i := 0 TO names.count - 1 DO PutCount(w, t.power[i]) END
+      ELSE k := 0; i := -1; WHILE Terms.NextIn(t, i, power) DO INC(k) END; PutCount(w, k); i := -1; before := -1; WHILE Terms.NextIn(t, i, power) DO PutCount(w, i - before); PutCount(w, power); before := i END
+      END;
+      t := t.next
+    END;
+    Flush(w); new.data := Give(w.data); r.order := order
+  END;
+  IF r.stop = 0 THEN p := new END; Terms.Free(r, a)
+END Store;
+
+PROCEDURE Equal*(a, b: Polynomial): BOOLEAN;
+RETURN (a.terms = b.terms) & (a.names = b.names) & (a.data = b.data) & (Cell.Order(a.below, b.below) = 0)
+END Equal;
+
+(* ---- Lists of polynomials ---- *)
+
+PROCEDURE AddTo*(VAR list: List; p: Polynomial);
+VAR w: Writer;
+BEGIN
+  Lists.Add(list.starts, LEN(list.data)); PutText(w, p.names);
+  PutCount(w, p.variables); PutCount(w, p.terms); PutCell(w, p.below); PutCount(w, LEN(p.data)); Flush(w); list.data := Give(list.data) + (Give(w.data) + p.data)
+END AddTo;
+
+PROCEDURE Get*(list: List; index: INTEGER; VAR p: Polynomial);
+VAR reader: Reader; new: Polynomial; size: INTEGER;
+BEGIN
+  ASSERT((index >= 0) & (index < Lists.Count(list.starts))); reader.data := list.data; reader.at := Lists.Get(list.starts, index);
+  GetText(reader, new.names);
+  new.variables := GetCount(reader); new.terms := GetCount(reader); GetCell(reader, new.below); size := GetCount(reader); new.data := Slice(reader.data, reader.at, size); p := new
+END Get;
+
+(* ---- Statuses ---- *)
+
+PROCEDURE Status*(r: Terms.Run): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF r.stop = 0 THEN status := Ok
+  ELSIF (r.stop = Modular.OutOfSteps) OR (r.stop = Modular.OutOfTerms) THEN status := Unfinished
+  ELSIF r.stop = Modular.OutOfMemory THEN status := NoMemory
+  ELSIF r.stop = Terms.OutOfPower THEN status := TooLarge
+  ELSE status := Internal
+  END
+RETURN status
+END Status;
+
+PROCEDURE Defaults*(VAR limits: Limits);
+BEGIN limits.steps := 100000000; limits.terms := 1000000  (* LIMITS.md#steps-of-an-operation *)
+END Defaults;
+
+PROCEDURE Start*(ring: Ring; limits: Limits; VAR r: Terms.Run);
+BEGIN Terms.Start(ring.count, Terms.Lexicographic, r); r.steps := limits.steps; r.terms := limits.terms
+END Start;
+END Numbers.Internal.Packed.

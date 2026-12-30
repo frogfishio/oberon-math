@@ -1,0 +1,177 @@
+(* Real roots against roots that were put in, against the exact signs of the
+   polynomial at the bounds, against Sturm's theorem, and against published
+   values. The random steps are seeded. *)
+MODULE Main;
+IMPORT Algebra := Numbers.Algebra, Math, Random, Rational := Numbers.Rational, Roots := Numbers.Roots, Text;
+
+VAR seed: Random.State;
+
+PROCEDURE Below(bound: INTEGER): INTEGER;
+VAR value: INTEGER;
+BEGIN ASSERT(Random.Below(seed, bound, value))
+RETURN value
+END Below;
+
+PROCEDURE Read(text: STRING; VAR p: Algebra.Polynomial);
+VAR at: INTEGER;
+BEGIN ASSERT(Algebra.Parse(text, p, at) = Algebra.Ok)
+END Read;
+
+PROCEDURE Fraction(text: STRING; VAR x: Rational.Number);
+VAR at: INTEGER;
+BEGIN ASSERT(Rational.Parse(text, x, at) = Rational.Ok)
+END Fraction;
+
+(* The sign of p at x, by Horner's rule with fractions. *)
+PROCEDURE SignAt(p: Algebra.Polynomial; x: Rational.Number): INTEGER;
+VAR i: INTEGER; value, c: Rational.Number; q: Algebra.Polynomial;
+BEGIN
+  Rational.FromInteger(0, value);
+  FOR i := Algebra.Degree(p, "x") TO 0 BY -1 DO ASSERT(Algebra.Coefficient(p, "x", i, q) = Algebra.Ok); ASSERT(Algebra.ToNumber(q, c) = Algebra.Ok); Rational.Multiply(value, x, value); Rational.Add(value, c, value) END
+RETURN Rational.Sign(value)
+END SignAt;
+
+(* What holds for every answer. Simple is the polynomial without repeated factors. *)
+PROCEDURE Sound(p, simple: Algebra.Polynomial; roots: Roots.List);
+VAR i, count: INTEGER; root, last: Roots.Root; low, high: Rational.Number;
+BEGIN
+  Fraction("-100000000", low); Fraction("100000000", high); ASSERT(Roots.CountBetween(p, low, high, count) = Roots.Ok); ASSERT(count = Roots.Count(roots));      (* none is missing *)
+  FOR i := 0 TO Roots.Count(roots) - 1 DO
+    Roots.Get(roots, i, root); IF i > 0 THEN ASSERT(Rational.Compare(last.high, root.low) <= 0) END; last := root;                                        (* in order, apart *)
+    IF Rational.Equal(root.low, root.high) THEN ASSERT(SignAt(p, root.low) = 0)
+    ELSE
+      ASSERT(Rational.Compare(root.low, root.high) < 0); ASSERT(SignAt(simple, root.low) * SignAt(simple, root.high) = -1);
+      ASSERT(Roots.CountBetween(p, root.low, root.high, count) = Roots.Ok); ASSERT(count = 1)
+    END
+  END
+END Sound;
+
+PROCEDURE Made;
+VAR i, j, k, n, over, under, power, sum, seen: INTEGER; text, simple: STRING; p, q: Algebra.Polynomial; roots: Roots.List; root: Roots.Root; x: Rational.Number; exact: ARRAY 8 OF Rational.Number; powers: ARRAY 8 OF INTEGER; new: BOOLEAN;
+BEGIN
+  FOR i := 1 TO 120 DO
+    n := 0; text := "3/2"; simple := "1"; seen := 0;
+    FOR j := 0 TO Below(5) DO
+      over := Below(25) - 12; under := 1 + Below(9); Rational.FromRatio(over, under, x); new := TRUE; FOR k := 0 TO n - 1 DO IF Rational.Equal(x, exact[k]) THEN new := FALSE END END;
+      IF new THEN power := 1 + Below(3); exact[n] := x; powers[n] := power; INC(n); text := text + " (" + Text.FromInt(under) + " x + " + Text.FromInt(-over) + ")^" + Text.FromInt(power); simple := simple + " (" + Text.FromInt(under) + " x + " + Text.FromInt(-over) + ")" END
+    END;
+    sum := 0;
+    IF ODD(i) THEN k := 2 + Below(2); sum := 2; power := 1 + Below(2); text := text + " (x^2 - " + Text.FromInt(k) + ")^" + Text.FromInt(power); simple := simple + " (x^2 - " + Text.FromInt(k) + ")" END; IF i MOD 3 = 0 THEN text := text + " (x^2 + x + 1)"; simple := simple + " (x^2 + x + 1)" END;
+    Read(text, p); Read(simple, q); ASSERT(Roots.Isolate(p, roots) = Roots.Ok); ASSERT(Roots.Count(roots) = n + sum); Sound(p, q, roots);
+    FOR j := 0 TO Roots.Count(roots) - 1 DO
+      Roots.Get(roots, j, root);
+      IF Rational.Equal(root.low, root.high) THEN FOR k := 0 TO n - 1 DO IF Rational.Equal(root.low, exact[k]) THEN INC(seen); ASSERT(root.multiplicity = powers[k]) END END ELSE ASSERT(root.multiplicity = power) END
+    END;
+    ASSERT(seen = n)                                                                                               (* every fraction is given as itself *)
+  END
+END Made;
+
+(* Random coefficients: nothing is known but what is checked. *)
+PROCEDURE Unknown;
+VAR i, j: INTEGER; text: STRING; p, d, g: Algebra.Polynomial; roots: Roots.List;
+BEGIN
+  FOR i := 1 TO 100 DO
+    text := "x^" + Text.FromInt(1 + Below(9)); FOR j := 0 TO 5 DO text := text + " + " + Text.FromInt(Below(200) - 100) + " x^" + Text.FromInt(Below(9)) END; Read(text, p);
+    IF Algebra.Degree(p, "x") > 0 THEN
+      ASSERT(Algebra.Derivative(p, "x", d) = Algebra.Ok); ASSERT(Algebra.GCD(p, d, g) = Algebra.Ok); ASSERT(Algebra.Divide(p, g, d) = Algebra.Ok); ASSERT(Roots.Isolate(p, roots) = Roots.Ok); Sound(p, d, roots)
+    END
+  END
+END Unknown;
+
+(* ---- REAL numbers ---- *)
+
+(* X is the REAL nearest to y: nothing is closer on either side. *)
+PROCEDURE Nearest(x: REAL; y: Rational.Number): BOOLEAN;
+VAR z, a, b: Rational.Number; step: REAL; e: INTEGER; near: BOOLEAN; i: INTEGER;
+BEGIN
+  ASSERT(Rational.FromReal(x, z) = Rational.Ok); Rational.Subtract(z, y, a); IF Rational.Sign(a) < 0 THEN Rational.Negate(a, a) END; near := TRUE;
+  step := x; e := -1074; IF x # 0.0 THEN UNPK(step, e); DEC(e, 53); IF e < -1074 THEN e := -1074 END END; step := 1.0; PACK(step, e);                    (* half of the distance to a neighbour, or less *)
+  FOR i := 0 TO 1 DO ASSERT(Rational.FromReal(x + step * FLT(2 * (2 * i - 1)), z) = Rational.Ok); Rational.Subtract(z, y, b); IF Rational.Sign(b) < 0 THEN Rational.Negate(b, b) END; near := near & (Rational.Compare(a, b) <= 0) END
+RETURN near
+END Nearest;
+
+PROCEDURE Goes(text: STRING; want: REAL);
+VAR x: Rational.Number; y: REAL;
+BEGIN Fraction(text, x); ASSERT(Rational.ToReal(x, y) = Rational.Ok); ASSERT(y = want); Rational.Negate(x, x); ASSERT(Rational.ToReal(x, y) = Rational.Ok); ASSERT(y = -want)
+END Goes;
+
+(* 2^n as a text, or 1/2^-n. *)
+PROCEDURE Two(n: INTEGER): STRING;
+VAR p: Algebra.Polynomial; text: STRING;
+BEGIN Read("2^" + Text.FromInt(ABS(n)), p); text := Algebra.Format(p); IF n < 0 THEN text := "1/" + text END
+RETURN text
+END Two;
+
+PROCEDURE Reals;
+VAR i, e: INTEGER; x, y, z: Rational.Number; a, b, top: REAL; one: REAL;
+BEGIN
+  FOR i := 1 TO 400 DO
+    Rational.FromRatio(Below(1000000000000) - 500000000000, 1 + Below(1000000000), x); Fraction(Two(Below(2200) - 1100), y); Rational.Multiply(x, y, x);
+    IF Rational.ToReal(x, a) = Rational.Ok THEN e := 0; b := a; IF a # 0.0 THEN UNPK(b, e) END; IF e < 1000 THEN ASSERT(Nearest(a, x)) END; ASSERT(Rational.FromReal(a, z) = Rational.Ok); ASSERT(Rational.ToReal(z, b) = Rational.Ok); ASSERT(a = b) END
+  END;
+  Goes("9007199254740993", 9007199254740992.0); Goes("9007199254740995", 9007199254740996.0); Goes("18014398509481987/2", 9007199254740994.0);          (* a tie goes to the even one *)
+  Goes("90071992547409930001/10000", 9007199254740994.0); Goes("0", 0.0); Goes("0.1", 0.1); Goes("1/3", 1.0 / 3.0);
+  one := 1.0; PACK(one, -1074); Goes(Two(-1074), one); Goes(Two(-1075), 0.0); Goes(Two(-5000), 0.0); Fraction(Two(-1075), x); Fraction("3", y); Rational.Multiply(x, y, x); ASSERT(Rational.ToReal(x, a) = Rational.Ok); ASSERT(a = 2.0 * one);
+  Fraction(Two(-1075), x); Fraction(Two(-1135), y); Rational.Add(x, y, x); ASSERT(Rational.ToReal(x, a) = Rational.Ok); ASSERT(a = one);            (* rounded once, not twice *)
+  Fraction(Two(1024), x); Fraction(Two(970), y); Rational.Subtract(x, y, x); a := 5.0; ASSERT(Rational.ToReal(x, a) = Rational.TooLarge); ASSERT(a = 5.0);
+  Fraction("1", y); Rational.Subtract(x, y, x); ASSERT(Rational.ToReal(x, a) = Rational.Ok); top := 2.0 - 1.0 / 4503599627370496.0; PACK(top, 1023); ASSERT(a = top);
+  ASSERT(Rational.FromReal(a * 2.0, z) = Rational.NotFinite); ASSERT(Rational.FromReal(-0.75, z) = Rational.Ok); ASSERT(Rational.Format(z) = "-3/4")
+END Reals;
+
+PROCEDURE Close(p: Algebra.Polynomial; roots: Roots.List; index: INTEGER; want, error: REAL);
+VAR root: Roots.Root; x: REAL;
+BEGIN Roots.Get(roots, index, root); ASSERT(Roots.ToReal(p, root, x) = Roots.Ok); ASSERT(ABS(x - want) <= error)
+END Close;
+
+PROCEDURE Values;
+VAR i, n: INTEGER; p, q, t: Algebra.Polynomial; roots: Roots.List; root, other: Roots.Root; x: REAL; low, high, half, width: Rational.Number; ulp: REAL; e: INTEGER; limits: Algebra.Limits;
+BEGIN
+  FOR i := 2 TO 60 DO                                  (* square roots: the ends of the rounding interval have squares on both sides of i *)
+    Read("x^2 - " + Text.FromInt(i), p); ASSERT(Roots.Isolate(p, roots) = Roots.Ok); Roots.Get(roots, 1, root); ASSERT(Roots.ToReal(p, root, x) = Roots.Ok); ulp := x; UNPK(ulp, e); ulp := 1.0; PACK(ulp, e - 53);
+    ASSERT(Rational.FromReal(x, low) = Rational.Ok); ASSERT(Rational.FromReal(ulp, half) = Rational.Ok); Rational.Add(low, half, high); Rational.Subtract(low, half, low); ASSERT(SignAt(p, low) < 0); ASSERT(SignAt(p, high) > 0)
+  END;
+  (* Wilkinson, The evaluation of the zeros of ill-conditioned polynomials, 1959: the real roots after a change of 2^-23 *)
+  Read("(x-1)(x-2)(x-3)(x-4)(x-5)(x-6)(x-7)(x-8)(x-9)(x-10)(x-11)(x-12)(x-13)(x-14)(x-15)(x-16)(x-17)(x-18)(x-19)(x-20) - x^19/8388608", p);
+  ASSERT(Roots.Isolate(p, roots) = Roots.Ok); ASSERT(Roots.Count(roots) = 10); Close(p, roots, 4, 4.999999928, 0.000000001); Close(p, roots, 5, 6.000006944, 0.000000001); Close(p, roots, 6, 6.999697234, 0.000000001);
+  Close(p, roots, 7, 8.007267603, 0.000000001); Close(p, roots, 8, 8.917250249, 0.000000001); Close(p, roots, 9, 20.846908101, 0.000000001);
+  Read("1", q); Read("x", p); FOR n := 2 TO 16 DO Read("2 x", t); ASSERT(Algebra.Multiply(t, p, t) = Algebra.Ok); ASSERT(Algebra.Subtract(t, q, t) = Algebra.Ok); q := p; p := t END;             (* Chebyshev *)
+  ASSERT(Roots.Isolate(p, roots) = Roots.Ok); ASSERT(Roots.Count(roots) = 16); FOR i := 0 TO 15 DO Close(p, roots, i, Math.Cos(FLT(31 - 2 * i) * 3.14159265358979323846 / 32.0), 0.000000000000001) END;
+  Read("x^8 - 2 (100 x - 1)^2", p); ASSERT(Roots.Isolate(p, roots) = Roots.Ok); ASSERT(Roots.Count(roots) = 4);                                         (* Mignotte: two roots very close together *)
+  Roots.Get(roots, 2, root); Fraction(Two(-200), width); ASSERT(Roots.Refine(root, p, width) = Roots.Ok); Rational.Subtract(root.high, root.low, low); ASSERT(Rational.Compare(low, width) <= 0); ASSERT(SignAt(p, root.low) * SignAt(p, root.high) = -1);
+  other := root; Read("x^2 - 2", q); ASSERT(Roots.Refine(root, q, width) = Roots.NotARoot); ASSERT(Roots.ToReal(q, root, x) = Roots.NotARoot); ASSERT(Rational.Equal(root.low, other.low)); Read("x^2 y", q); ASSERT(Roots.Refine(root, q, width) = Roots.WrongVariables);
+  Read("x - 7^400", q); ASSERT(Roots.Isolate(q, roots) = Roots.Ok); Roots.Get(roots, 0, root); ASSERT(Roots.ToReal(q, root, x) = Roots.TooLarge);
+  Read("0", q); ASSERT(Roots.Isolate(q, roots) = Roots.WrongVariables); ASSERT(Roots.Count(roots) = 1); limits.steps := 300; limits.terms := 1000; ASSERT(Roots.IsolateWithin(p, limits, roots) = Roots.Unfinished); ASSERT(Roots.Count(roots) = 1);
+  Fraction("1/3", low); Fraction("5", high); n := 9; Read("(x - 1/3)(x - 1)^2 (x - 5)(x - 6)", q); ASSERT(Roots.CountBetween(q, low, high, n) = Roots.Ok); ASSERT(n = 2); ASSERT(Roots.CountBetweenWithin(p, low, high, limits, n) = Roots.Unfinished); ASSERT(n = 2);       (* above 1/3, up to 5 *)
+  Read("x^1000000 - 3", q); limits.steps := 100000; ASSERT(Roots.IsolateWithin(q, limits, roots) = Roots.Unfinished)
+END Values;
+
+(* Roots far apart and close together, with the limits of Defaults. All are known, or Sturm counts them. *)
+PROCEDURE Far;
+VAR i, n, count: INTEGER; p, q, t: Algebra.Polynomial; roots: Roots.List; root: Roots.Root; x, low, high: Rational.Number;
+
+  PROCEDURE Counts(text: STRING; want: INTEGER);
+  BEGIN
+    Read(text, p); ASSERT(Roots.Isolate(p, roots) = Roots.Ok); ASSERT(Roots.Count(roots) = want); Fraction("-" + Two(2000), low); Fraction(Two(2000), high);
+    ASSERT(Roots.CountBetween(p, low, high, count) = Roots.Ok); ASSERT(count = want)
+  END Counts;
+
+BEGIN
+  n := 8;
+  WHILE n <= 64 DO                                     (* Wilkinson: 1, 2, ..., n *)
+    Read("1", p); FOR i := 1 TO n DO Read("x - " + Text.FromInt(i), q); ASSERT(Algebra.Multiply(p, q, p) = Algebra.Ok) END;
+    ASSERT(Roots.Isolate(p, roots) = Roots.Ok); ASSERT(Roots.Count(roots) = n);                                                (* all within Defaults *)
+    FOR i := 1 TO n DO Roots.Get(roots, i - 1, root); Rational.FromInteger(i, x); ASSERT(Rational.Equal(root.low, x) & Rational.Equal(root.high, x) & (root.multiplicity = 1)) END;
+    n := 2 * n
+  END;
+  Read("1", q); Read("x", p); FOR n := 2 TO 32 DO Read("2 x", t); ASSERT(Algebra.Multiply(t, p, t) = Algebra.Ok); ASSERT(Algebra.Subtract(t, q, t) = Algebra.Ok); q := p; p := t END;             (* Chebyshev *)
+  ASSERT(Roots.Isolate(p, roots) = Roots.Ok); ASSERT(Roots.Count(roots) = 32); FOR i := 0 TO 31 DO Close(p, roots, i, Math.Cos(FLT(63 - 2 * i) * 3.14159265358979323846 / 64.0), 0.000000000000001) END;
+  Counts("x^16 - 2 (1000 x - 1)^2", 4); Counts("x^9 - 2 (1000000 x - 1)^2", 3);                                              (* Mignotte *)
+  Counts("(x - 10^40)(x + 10^41)(x^2 - 2 * 10^80)(x - 3)", 5); Counts("(x - 1/10^40)(10^60 x - 7)(x^2 - 2/10^80)(x + 1/7^50)", 5); Counts("(x - 10^300)(10^300 x - 1)", 2);       (* large and small ones *)
+  Counts("x^5 - 32", 1); Counts("x^5 + 32", 1); Counts("x^6 + x^5 + 3", 0); Counts("(x - 1)(x - 2)(x - 4)(x - 8)(x - 1/2)(x - 1/1024)", 6); Counts("x^3 - 7 x^2 + 7 x + 15", 3); Counts("x^2 - 10^50 x + 1", 2)          (* at the bound, which is a power of 2, and near it *)
+END Far;
+
+PROCEDURE main(): INTEGER;
+BEGIN Random.Seed(seed, 11); Made; Unknown; Reals; Values; Far
+RETURN 0
+END main;
+END Main.

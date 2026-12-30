@@ -1,0 +1,166 @@
+MODULE Numbers.Internal.ExactSum;
+(* Private to this package; it may change in any version. The accumulator behind Numbers.Sums and
+   Numbers.Running, with Extended, which gives more digits than a REAL holds. *)
+IMPORT Math, N := Numbers, W := Numbers.Internal.Wide;
+
+CONST
+  Limbs = 136;                 (* 32 bits each, from 2^-2176 up. LIMITS.md#limbs-of-an-exact-sum *)
+  Lowest = -2176;              (* below the least product, 2^-2148 *)
+  Word = 4294967296;           (* 2^32 *)
+  Half = 134217728;            (* 2^27 *)
+  Patience = 100000000;        (* additions before the limbs must be tidied. LIMITS.md#limbs-of-an-exact-sum *)
+
+TYPE
+  Sum* = RECORD
+    limb: ARRAY Limbs OF INTEGER;    (* signed between tidyings *)
+    pending: INTEGER;
+    nan, plus, minus: BOOLEAN        (* a NaN or an infinity was added *)
+  END;
+
+(* Whether a NaN or an infinity was added *)
+PROCEDURE HasSpecial*(s: Sum): BOOLEAN;
+BEGIN RETURN s.nan OR s.plus OR s.minus END HasSpecial;
+
+PROCEDURE Reset*(VAR s: Sum);
+VAR i: INTEGER;
+BEGIN
+  FOR i := 0 TO Limbs - 1 DO s.limb[i] := 0 END;
+  s.pending := 0; s.nan := FALSE; s.plus := FALSE; s.minus := FALSE
+END Reset;
+
+(* Bring every limb but the top one into 0 .. 2^32 - 1. The top one keeps the sign. *)
+PROCEDURE Tidy(VAR s: Sum);
+VAR i, carry, x: INTEGER;
+BEGIN
+  carry := 0;
+  FOR i := 0 TO Limbs - 2 DO
+    x := s.limb[i] + carry; carry := x DIV Word; s.limb[i] := x MOD Word
+  END;
+  INC(s.limb[Limbs - 1], carry); s.pending := 0
+END Tidy;
+
+(* Add m * 2^e for |m| <= 2^54. *)
+PROCEDURE Put(VAR s: Sum; m, e: INTEGER);
+VAR i, shift, room, low, high: INTEGER;
+BEGIN
+  i := (e - Lowest) DIV 32; shift := (e - Lowest) MOD 32;
+  room := LSL(1, 32 - shift); low := m MOD Word; high := m DIV Word;
+  INC(s.limb[i], LSL(low MOD room, shift));
+  INC(s.limb[i + 1], low DIV room + LSL(high MOD room, shift));
+  INC(s.limb[i + 2], high DIV room);
+  INC(s.pending); IF s.pending >= Patience THEN Tidy(s) END
+END Put;
+
+(* x = m * 2^e for a finite x. *)
+PROCEDURE Take(x: REAL; VAR m, e: INTEGER);
+BEGIN
+  m := 0; e := 0;
+  IF x # 0.0 THEN
+    UNPK(x, e); PACK(x, 52); m := FLOOR(x); e := e - 52;
+    (* A subnormal x has zeros at the end, which would reach below 2^-1074. *)
+    IF e < -1074 THEN m := m DIV LSL(1, -1074 - e); e := -1074 END  (* LIMITS.md#form-of-a-real *)
+  END
+END Take;
+
+PROCEDURE Special(VAR s: Sum; x: REAL);
+BEGIN
+  IF x # x THEN s.nan := TRUE ELSIF x > 0.0 THEN s.plus := TRUE ELSE s.minus := TRUE END
+END Special;
+
+PROCEDURE Add*(VAR s: Sum; x: REAL);
+VAR m, e: INTEGER;
+BEGIN
+  IF Math.IsFinite(x) THEN Take(x, m, e); Put(s, m, e) ELSE Special(s, x) END
+END Add;
+
+(* Add x * y without rounding the product. *)
+PROCEDURE AddProduct*(VAR s: Sum; x, y: REAL);
+VAR m, e, k, f, a: INTEGER;
+BEGIN
+  IF Math.IsFinite(x) & Math.IsFinite(y) THEN
+    Take(x, m, e); Take(y, k, f); a := m DIV Half; m := m MOD Half; e := e + f;
+    Put(s, m * (k MOD Half), e); Put(s, m * (k DIV Half), e + 27);
+    Put(s, a * (k MOD Half), e + 27); Put(s, a * (k DIV Half), e + 54)
+  ELSE Special(s, x * y)
+  END
+END AddProduct;
+
+(* Add everything that t holds. t keeps its value and may be s itself. *)
+PROCEDURE Merge*(VAR s: Sum; t: Sum);
+VAR i: INTEGER; u: Sum;
+BEGIN
+  u := t; Tidy(u); Tidy(s);
+  FOR i := 0 TO Limbs - 1 DO INC(s.limb[i], u.limb[i]) END;
+  s.pending := 1;
+  s.nan := s.nan OR u.nan; s.plus := s.plus OR u.plus; s.minus := s.minus OR u.minus
+END Merge;
+
+(* The finite part of s as m * 2^e, rounded to nearest and ties to even. m has 53
+   bits, or fewer where e would fall below least. negative is the sign before
+   rounding. s is tidied and made positive. *)
+PROCEDURE Extract(VAR s: Sum; least: INTEGER; VAR m, e: INTEGER; VAR negative: BOOLEAN);
+VAR i, top, bit, down: INTEGER; rest: BOOLEAN;
+
+  PROCEDURE Bit(at: INTEGER): INTEGER;
+  VAR b: INTEGER;
+  BEGIN
+    b := 0; IF at >= 0 THEN b := ASR(s.limb[at DIV 32], at MOD 32) MOD 2 END
+  RETURN b
+  END Bit;
+
+BEGIN
+  Tidy(s); negative := s.limb[Limbs - 1] < 0;
+  IF negative THEN
+    FOR i := 0 TO Limbs - 1 DO s.limb[i] := -s.limb[i] END;
+    Tidy(s)
+  END;
+  top := Limbs - 1; WHILE (top > 0) & (s.limb[top] = 0) DO DEC(top) END;
+  m := 0; e := least;
+  IF s.limb[top] # 0 THEN
+    bit := 63; WHILE ASR(s.limb[top], bit) = 0 DO DEC(bit) END;
+    bit := 32 * top + bit;                    (* the leading bit of the sum *)
+    down := Math.Max(bit - 52, least - Lowest);
+    FOR i := bit TO down BY -1 DO m := 2 * m + Bit(i) END;
+    IF Bit(down - 1) = 1 THEN
+      i := 0; WHILE (32 * i + 31 < down - 1) & (s.limb[i] = 0) DO INC(i) END;
+      rest := 32 * i + 31 < down - 1;
+      IF ~rest THEN
+        rest := s.limb[(down - 1) DIV 32] MOD LSL(1, (down - 1) MOD 32) # 0
+      END;
+      IF rest OR ODD(m) THEN INC(m) END
+    END;
+    e := down + Lowest;
+    IF negative THEN m := -m END
+  END
+END Extract;
+
+(* The sum as (r) * 2^e with about 32 digits. Only the
+   finite terms count. r.hi is 0.0 or between 1 and 2 in size. *)
+PROCEDURE Extended*(s: Sum; VAR r: W.Real; VAR e: INTEGER);
+VAR t: Sum; m, k, f: INTEGER; negative, below: BOOLEAN; hi, lo: REAL;
+BEGIN
+  t := s; Extract(t, Lowest, m, e, negative); hi := FLT(m); lo := 0.0;
+  IF m # 0 THEN
+    (* t now holds the size of the sum. Take the first 53 bits off it. *)
+    Put(t, -ABS(m), e); Extract(t, Lowest, k, f, below);
+    lo := FLT(k); PACK(lo, f - e - 52); IF negative THEN lo := -lo END;
+    PACK(hi, -52); e := e + 52
+  END;
+  W.Set(hi, lo, r)
+END Extended;
+
+(* The REAL nearest to the exact sum. *)
+PROCEDURE Value*(s: Sum): REAL;
+VAR t: Sum; m, e: INTEGER; x: REAL; negative: BOOLEAN;
+BEGIN
+  IF s.nan OR (s.plus & s.minus) THEN x := N.NaN
+  ELSIF s.plus THEN x := N.Infinity
+  ELSIF s.minus THEN x := -N.Infinity
+  ELSE
+    t := s; Extract(t, -1074, m, e, negative); x := FLT(ABS(m)); PACK(x, e);  (* LIMITS.md#form-of-a-real *)
+    IF negative THEN x := -x END
+  END
+RETURN x
+END Value;
+
+END Numbers.Internal.ExactSum.

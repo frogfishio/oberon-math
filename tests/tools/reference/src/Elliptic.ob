@@ -1,0 +1,176 @@
+MODULE Elliptic;
+(* Elliptic integrals and the functions of Jacobi. The library takes them from the forms of
+   Carlson and the steps of Gauss. Here they are the integrals of their definitions, with
+   t = tan of the angle, added up for equal steps of v where t = e^v, or t = T e^v / (1 + e^v)
+   for an integral that ends at T. The nearest poles then lie pi / 2 or more from the line,
+   for any m, n and T, so that steps of 1 / 16 leave less than 1e-60. *)
+IMPORT Math, L := Long, F := Functions, I := Integrals;
+
+CONST
+  First = 0; Second = 1; Third = 2;        (* the kinds of Legendre *)
+  CarlsonF = 3; CarlsonJ = 4;
+  Steps = 16;                              (* to a unit of v *)
+  Reach = 150;                             (* e^-150 is 1e-65 *)
+
+TYPE Number = L.Number;
+
+VAR one, half: Number;
+
+PROCEDURE NaN(VAR v: F.Value);
+BEGIN F.Plain(L.NaN(), v) END NaN;
+
+PROCEDURE LogOf(x: Number): INTEGER;       (* ln x, about; x > 0 *)
+BEGIN RETURN FLOOR(0.6931471805599453 * FLT(L.Exponent(x))) END LogOf;
+
+(* The function over t: a = 1 - m and b = 1 - n, or the arguments of Carlson. *)
+PROCEDURE At(kind: INTEGER; t: Number; a, b, c, d: Number; VAR r: Number);
+VAR s, u, w: Number;
+BEGIN
+  IF kind <= Third THEN
+    L.Multiply(t, t, s); L.Multiply(s, a, u); L.Add(u, one, u); L.Multiply(s, b, w); L.Add(w, one, w); L.Add(s, one, s);      (* 1 + t^2, 1 + a t^2, 1 + b t^2 *)
+    IF kind = First THEN L.Multiply(s, u, s); L.Sqrt(s, s); L.Divide(one, s, r)
+    ELSIF kind = Second THEN L.Divide(u, s, u); L.Sqrt(u, u); L.Divide(u, s, r)
+    ELSE L.Divide(s, u, s); L.Sqrt(s, s); L.Divide(s, w, r)
+    END
+  ELSE
+    L.Add(t, a, s); L.Add(t, b, u); L.Multiply(s, u, s); L.Add(t, c, u); L.Multiply(s, u, s); L.Sqrt(s, s);
+    IF kind = CarlsonJ THEN L.Add(t, d, u); L.Multiply(s, u, s) END; L.Divide(one, s, r)
+  END
+END At;
+
+(* The integral over t from 0 to infinity, or to end, for v from low to high. *)
+PROCEDURE Total(kind: INTEGER; a, b, c, d: Number; whole: BOOLEAN; end: Number; low, high: INTEGER; VAR r: Number);
+VAR e, factor, t, f, w, sum: Number; k: INTEGER;
+BEGIN
+  L.Over(one, Steps, factor); L.Exp(factor, factor); L.FromInt(low, e); L.Exp(e, e); L.FromInt(0, sum);
+  FOR k := low * Steps TO high * Steps DO
+    IF whole THEN At(kind, e, a, b, c, d, f); L.Multiply(f, e, f)
+    ELSE L.Add(e, one, w); L.Divide(e, w, t); L.Multiply(t, end, t); At(kind, t, a, b, c, d, f); L.Multiply(f, t, f); L.Divide(f, w, f)
+    END;
+    L.Add(sum, f, sum); L.Multiply(e, factor, e)
+  END;
+  L.Over(sum, Steps, r)
+END Total;
+
+(* The integral of kind First, Second or Third from 0 to pi / 2, or to the angle whose tangent
+   is end > 0, for a = 1 - m > 0 and b = 1 - n. A pole right behind end costs 40 more. *)
+PROCEDURE Legendre(kind: INTEGER; a, b: Number; whole: BOOLEAN; end: Number; VAR r: Number);
+VAR low, high, p, q: INTEGER;
+BEGIN
+  p := -LogOf(a) DIV 2; q := 0; IF (kind = Third) & (L.Sign(b) > 0) THEN q := -LogOf(b) DIV 2 END;      (* the places where the function bends *)
+  low := Math.Min(0, Math.Min(p, q)); high := Math.Max(0, Math.Max(p, q));
+  IF ~whole THEN low := Math.Min(0, low - LogOf(end)); high := 40 END;
+  Total(kind, a, b, one, one, whole, end, low - Reach - 5, high + Reach + 5, r)
+END Legendre;
+
+PROCEDURE Rest(m: REAL; VAR r: Number);      (* 1 - m *)
+BEGIN L.FromReal(m, r); L.Subtract(one, r, r) END Rest;
+
+(* x = 2 j k + rest with |rest| <= k. *)
+PROCEDURE Reduce(x, k: Number; VAR j, rest: Number);
+VAR q, b: Number; e: INTEGER;
+BEGIN
+  L.Divide(x, k, q); L.Scale(q, -1, q); L.Add(q, half, q); L.FromInt(0, j);
+  WHILE L.Exponent(q) > 52 DO e := L.Exponent(q) - 50; L.Scale(q, -e, b); L.FromInt(L.Floor(b), b); L.Scale(b, e, b); L.Subtract(q, b, q); L.Add(j, b, j) END;
+  L.FromInt(L.Floor(q), b); L.Add(j, b, j); L.Multiply(j, k, b); L.Scale(b, 1, b); L.Subtract(x, b, rest)
+END Reduce;
+
+PROCEDURE Complete*(kind: INTEGER; n, m: REAL; VAR v: F.Value);
+VAR a, b, r: Number; old: INTEGER;
+BEGIN
+  IF ~(m <= 1.0) OR ~(n <= 1.0) THEN NaN(v)
+  ELSIF kind = Second THEN
+    IF m = 1.0 THEN F.Plain(1.0, v) ELSIF m = -L.Infinity() THEN F.Plain(L.Infinity(), v) ELSE old := L.Digits(100); Rest(m, a); Legendre(kind, a, one, TRUE, one, r); F.Give(r, v); L.Keep(old) END
+  ELSIF (m = 1.0) OR (n = 1.0) THEN IF (m = -L.Infinity()) OR (n = -L.Infinity()) THEN NaN(v) ELSE F.Plain(L.Infinity(), v) END
+  ELSIF (m = -L.Infinity()) OR (n = -L.Infinity()) THEN F.Plain(0.0, v)
+  ELSE old := L.Digits(100); Rest(m, a); Rest(n, b); Legendre(kind, a, b, TRUE, one, r); F.Give(r, v); L.Keep(old)
+  END
+END Complete;
+
+(* From 0 to phi. For the first two kinds n is 0. *)
+PROCEDURE Incomplete*(kind: INTEGER; n, phi, m: REAL; VAR v: F.Value);
+VAR a, b, x, j, s, c, r, w: Number; old, i: INTEGER; infinite: BOOLEAN;
+BEGIN
+  infinite := (ABS(phi) = L.Infinity()) OR (ABS(m) = L.Infinity()) OR (ABS(n) = L.Infinity());
+  IF F.IsNaN(phi) OR F.IsNaN(n) OR ~(m <= 1.0) OR (kind = Third) & infinite THEN NaN(v)
+  ELSIF infinite THEN
+    IF m # -L.Infinity() THEN F.Plain(phi, v) ELSIF kind = First THEN IF ABS(phi) = L.Infinity() THEN NaN(v) ELSE F.Plain(0.0 * phi, v) END
+    ELSIF phi = 0.0 THEN NaN(v) ELSIF phi < 0.0 THEN F.Plain(m, v) ELSE F.Plain(-m, v) END
+  ELSIF phi = 0.0 THEN F.Plain(phi, v)
+  ELSE
+    old := L.Digits(100 + 2 * F.Ahead(ABS(phi))); L.FromReal(ABS(phi), x); L.Pi(w); L.Scale(w, -1, w); Reduce(x, w, j, x); i := L.Digits(100); Rest(m, a); Rest(n, b);
+    I.Circle(x, s, c); L.Divide(s, c, s);                        (* the tangent *)
+    L.Multiply(s, s, c); L.Multiply(c, b, c); L.Add(c, one, c);      (* above 0 before the pole for n > 1 *)
+    IF (m = 1.0) & (kind = First) & (L.Sign(j) # 0) THEN F.Plain(L.Infinity(), v); IF phi < 0.0 THEN F.Plain(-L.Infinity(), v) END
+    ELSIF ((n >= 1.0) OR (m = 1.0) & (kind = Third)) & ((L.Sign(j) # 0) OR (L.Sign(c) <= 0)) THEN      (* the integrand changes its sign only for n > 1 *)
+      IF n > 1.0 THEN NaN(v) ELSIF phi < 0.0 THEN F.Plain(-L.Infinity(), v) ELSE F.Plain(L.Infinity(), v) END
+    ELSE
+      L.Copy(s, w); L.Abs(w, w);
+      IF L.Sign(a) = 0 THEN      (* m = 1: with t = sinh y or t / sqrt(1 + t^2) in closed form *)
+        IF kind = Second THEN L.Multiply(w, w, c); L.Add(c, one, c); L.Sqrt(c, c); L.Divide(w, c, r) ELSE Total(kind, a, b, one, one, FALSE, w, Math.Min(0, -LogOf(w)) - Reach - 5, Reach + 5, r) END
+      ELSE Legendre(kind, a, b, FALSE, w, r)
+      END;
+      IF L.Sign(s) < 0 THEN L.Negate(r) END;
+      IF L.Sign(j) # 0 THEN IF L.Sign(a) = 0 THEN L.Copy(one, w) ELSE Legendre(kind, a, b, TRUE, one, w) END; L.Multiply(w, j, w); L.Scale(w, 1, w); L.Add(r, w, r) END;
+      IF phi < 0.0 THEN L.Negate(r) END; F.Give(r, v)
+    END;
+    L.Keep(old)
+  END
+END Incomplete;
+
+PROCEDURE Carlson*(j: BOOLEAN; x, y, z, p: REAL; VAR v: F.Value);
+VAR a, b, c, d, r: Number; old, kind, low, high, k, i: INTEGER; e: ARRAY 4 OF REAL; fit: BOOLEAN; n: Number;
+BEGIN
+  e[0] := x; e[1] := y; e[2] := z; e[3] := p; IF ~j THEN e[3] := 1.0 END; fit := TRUE; FOR i := 0 TO 3 DO fit := fit & (e[i] >= 0.0) & (e[i] < L.Infinity()) END;
+  IF ~fit THEN NaN(v) ELSIF (ORD(x = 0.0) + ORD(y = 0.0) + ORD(z = 0.0) >= 2) OR (e[3] = 0.0) THEN F.Plain(L.Infinity(), v)
+  ELSE
+    old := L.Digits(100); low := 100000; high := -100000; kind := CarlsonF; IF j THEN kind := CarlsonJ ELSE e[3] := 0.0 END;
+    FOR i := 0 TO 3 DO IF e[i] > 0.0 THEN L.FromReal(e[i], n); k := LogOf(n); low := Math.Min(low, k); high := Math.Max(high, k) END END;
+    L.FromReal(x, a); L.FromReal(y, b); L.FromReal(z, c); L.FromReal(p, d);
+    Total(kind, a, b, c, d, TRUE, one, low - 2 * Reach - 5, high + 2 * Reach + 5, r); L.Scale(r, -1, r); IF j THEN L.Times(r, 3, r) END; F.Give(r, v); IF ABS(v.real) = L.Infinity() THEN F.Plain(v.real, v) END; L.Keep(old)
+  END
+END Carlson;
+
+(* A number between low and high, by its power of 2 if they are far apart. *)
+PROCEDURE Between(low, high: Number; VAR r: Number);
+BEGIN
+  IF L.Sign(low) = 0 THEN L.Scale(high, -50, r) ELSIF L.Exponent(high) - L.Exponent(low) > 3 THEN L.Multiply(low, high, r); L.Sqrt(r, r)
+  ELSE L.Add(low, high, r); L.Scale(r, -1, r)
+  END
+END Between;
+
+(* sn, cn or dn, for which 0, 1 or 2: the angle whose integral of the first kind is u, by
+   Newton's method kept between two bounds. *)
+PROCEDURE Jacobi*(which: INTEGER; u, m: REAL; VAR v: F.Value);
+VAR a, x, j, k, low, high, phi, s, c, d, f, t: Number; old, i: INTEGER; negative, done, far: BOOLEAN;
+BEGIN
+  IF F.IsNaN(u) OR (ABS(u) = L.Infinity()) OR ~(m <= 1.0) OR (m = -L.Infinity()) THEN NaN(v)
+  ELSIF u = 0.0 THEN IF which = 0 THEN F.Plain(u, v) ELSE F.Plain(1.0, v) END
+  ELSE
+    old := L.Digits(100 + 2 * F.Ahead(ABS(u)) + F.Lost(ABS(u)) + F.Ahead(ABS(m))); L.FromReal(u, x); far := FALSE;
+    IF m = 1.0 THEN      (* tanh u and 1 / cosh u *)
+      L.Abs(x, t); L.Negate(t); F.SafeExp(t, t); L.Multiply(t, t, d); L.Add(d, one, c); L.Subtract(one, d, s); L.Divide(s, c, s); IF u < 0.0 THEN L.Negate(s) END; L.Scale(t, 1, t); L.Divide(t, c, c); L.Copy(c, d)
+    ELSE
+      Rest(m, a); Legendre(First, a, one, TRUE, one, k); Reduce(x, k, j, x); far := ABS(L.ToReal(j)) >= 1.0E+15; i := L.Digits(100); negative := L.Sign(x) < 0; L.Abs(x, x);
+      L.FromInt(0, low); L.Pi(high); L.Scale(high, -1, high); L.Divide(x, k, phi); L.Multiply(phi, high, phi); i := 0; done := L.Sign(x) = 0;
+      WHILE ~done DO
+        I.Circle(phi, s, c); IF L.Sign(c) <= 0 THEN L.Copy(k, f) ELSE L.Divide(s, c, t); Legendre(First, a, one, FALSE, t, f) END;
+        L.Subtract(f, x, f); IF L.Sign(f) > 0 THEN L.Copy(phi, high) ELSE L.Copy(phi, low) END;
+        L.Multiply(s, s, s); L.Multiply(s, a, s); L.Multiply(c, c, d); L.Add(d, s, d); L.Sqrt(d, d);
+        L.Multiply(f, d, f); L.Subtract(phi, f, t); INC(i);
+        done := (L.Sign(f) = 0) OR (L.Exponent(f) < L.Exponent(phi) - 190) OR (i = 300);
+        IF (L.Compare(t, low) <= 0) OR (L.Compare(t, high) >= 0) THEN IF ~done THEN Between(low, high, t) ELSE L.Copy(phi, t) END END;
+        L.Copy(t, phi)
+      END;
+      ASSERT(i < 300); I.Circle(phi, s, c); L.Multiply(s, s, d); L.Multiply(d, a, d); L.Multiply(c, c, t); L.Add(d, t, d); L.Sqrt(d, d);
+      IF negative THEN L.Negate(s) END; L.Scale(j, -1, t); L.FromInt(0, f);
+      L.Copy(j, t); WHILE L.Exponent(t) > 40 DO i := L.Exponent(t) - 38; L.Scale(t, -i, f); L.FromInt(L.Floor(f), f); L.Scale(f, i, f); L.Subtract(t, f, t) END;
+      IF ODD(L.Floor(t)) THEN L.Negate(s); L.Negate(c) END
+    END;
+    (* the library gives a NaN from 1e15 half periods on *)
+    IF far THEN NaN(v) ELSIF which = 0 THEN F.Give(s, v) ELSIF which = 1 THEN F.Give(c, v) ELSE F.Give(d, v) END; L.Keep(old)
+  END
+END Jacobi;
+
+BEGIN L.FromInt(1, one); L.Scale(one, -1, half)
+END Elliptic.

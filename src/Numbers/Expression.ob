@@ -1,0 +1,996 @@
+(** Formulas with functions, handled as formulas: read, simplified, multiplied
+    out, differentiated and evaluated. They are plain values, and a new one is 0.
+
+      VAR f, d: Expression.Expression; at: INTEGER; y: REAL;
+      ASSERT(Expression.Parse("x^2 sin(x)", f, at) = Expression.Ok);
+      ASSERT(Expression.Differentiate(f, "x", d) = Expression.Ok);
+      Expression.Format(d)                               x^2 cos(x) + 2 x sin(x)
+      ASSERT(Expression.RealAt(d, "x", 0.5, y) = Expression.Ok)
+
+    Everything is about real numbers. A formula has a value or is undefined:
+    1/0, sqrt(-1), log(0), asin(2) and 0^(-1) are, and so is every formula that
+    has an undefined one inside. a^0 is 1 for each a. A power of a number below 0
+    needs a whole exponent, so (-8)^(1/3) is undefined too.
+
+    Simplify keeps the value and where there is one:
+      numbers are added, multiplied and raised to whole powers without rounding;
+      roots of numbers lose the powers that divide them: sqrt(8) is 2 sqrt(2);
+      equal terms and powers of one base are put together, unless that would
+        give a value where there was none: x/x stays;
+      (u^a)^b is u^(a b), or abs(u)^(a b) if only that is right: sqrt(x^2) is abs(x);
+      (u v)^n is u^n v^n for a whole n, and roots of factors above 0 are taken out;
+      exp(u) exp(v) is exp(u + v), log(exp(u)) is u, log(u^a) is a log(u) for u above 0;
+      sin(u)^2 + cos(u)^2 is 1, also times a common factor;
+      sin, cos, tan at multiples of pi/4 and pi/6, and asin, acos, atan back;
+      signs move out: sin(-u) is -sin(u), cos(-u) is cos(u), acos(-u) is pi - acos(u);
+      abs(u) is u where u cannot be below 0, and c abs(u) for abs(c u), c a number above 0.
+    Cancel does more: it also uses these rules where they give a value that was
+    not there before, and tells what must have a value for them.
+
+    Two formulas can be equal and still not become the same here: no program can
+    decide that for all formulas. Only that they become the same is a proof. *)
+MODULE Numbers.Expression;
+IMPORT Notation := Numbers.Internal.Notation, Common := Numbers, Algebra := Numbers.Algebra, B := BigNum, Cell := Numbers.Internal.Cell, Math, Numbers.Internal.Modular, Packed := Numbers.Internal.Packed, Rational := Numbers.Rational, Terms := Numbers.Internal.Terms, Text, Tree := Numbers.Internal.Tree;
+
+CONST
+  (** The call did what it says. With any other status its results are unchanged, unless their description says more. *)
+  Ok* = Algebra.Ok;
+  (** The text is not a formula, or not a name. *)
+  Syntax* = Algebra.Syntax;
+  (** Operations too deep, or a result beyond the REAL numbers. *)
+  TooLarge* = Algebra.TooLarge;
+  (** A limit was reached first. *)
+  Unfinished* = Algebra.Unfinished;
+  (** The computer has not enough memory for this. *)
+  NoMemory* = Algebra.NoMemory;
+  (** A result did not pass its own check: a fault in this library. The result is not given out. Please report it. *)
+  Internal* = Algebra.Internal;
+  (** There is no value. *)
+  Undefined* = Common.Undefined;
+  (** After Exact: no fraction was found. The value is another number, or the rules do not show it. After Real and RealAt: the digits cannot
+      tell whether there is a value. *)
+  Inexact* = 42;
+  (** A variable has no value. *)
+  Unbound* = 43;
+  (** The formula is not a polynomial: it has a function, or a variable below the line or in an exponent. *)
+  NotPolynomial* = 44;
+  (** A variable has the name of a function or constant. *)
+  Reserved* = 45;
+  (** So many operations can be inside each other. *)
+  MaxHeight* = 1000;  (* of operations inside each other. LIMITS.md#levels-of-a-formula *)
+  ExactBits = 2000;                         (* of the fractions that Real works with *)  (* LIMITS.md#bits-of-an-exact-fraction *)
+  Loose = 3.552713678800501E-15;            (* 2^-48, or 16 units in the last place: how far a function may be off, see Around *)
+  Unit = 2.220446049250313E-16;             (* 2^-52: twice what one sum or product of REALs is off *)
+  Tiny = 7.9E-323;                          (* 16 times the least REAL: the same below the normal numbers *)
+  Normal = 2.2250738585072014E-308;         (* 2^-1022: a smaller REAL has fewer digits. LIMITS.md#form-of-a-real *)
+  Huge = 1.79E308;                          (* a little below the largest REAL. LIMITS.md#form-of-a-real *)
+  BeforeTerm = 1; BeforeFactor = 2;         (* gaps in a text that is made *)
+
+TYPE
+  (** A formula as it was written. A plain value: a new one is 0, and assignment copies. *)
+  Expression* = RECORD data: BYTES END;
+  (** What a call may take, as in Numbers.Algebra. Call Defaults first and then change what you need. *)
+  Limits* = Algebra.Limits;
+
+  (* Parse: an open parenthesis, with what was read since, or with raised a base in sum that waits for its exponent. The
+     sum is one tree, or a Sum if there are many terms, and end is its last term. The product is a list of count factors.
+     Minus is the sign of the product, and negative that of the operand that is read. Open tells that a product was not in
+     parentheses, and literal that it is a number and no more. Kind is the function before the parenthesis, -1 for sqrt. *)
+  Frame = RECORD
+    raised, many, minus, negative, open, literal, divide: BOOLEAN;
+    sum, end, product, last: Tree.Node; count, kind: INTEGER
+  END;
+  (* 64 at a time, for giving back memory is slow if each frame lies between two nodes. *)
+  Frames = POINTER TO RECORD up, above: Frames; at: ARRAY 64 OF Frame END;  (* LIMITS.md#pages-of-a-table *)
+
+  (* The text so far is the parts in full, the longest first, and then last. Gap: what is still to come before the next text. *)
+  Output = RECORD part: ARRAY 48 OF STRING; full: SET; last: STRING; count, gap: INTEGER END;  (* LIMITS.md#blocks-of-text-and-bytes *)
+
+  (* A number: a fraction q if it is exact, and always x, which is rounded. The number itself is from low to high. *)
+  Value = RECORD exact: BOOLEAN; q: Rational.Number; x, low, high: REAL; other: BOOLEAN (* certainly not 0, though a bound may be *) END;
+
+(** What a status of this module means, in a sentence for a person. *)
+PROCEDURE Describe*(status: INTEGER): STRING;
+VAR text: STRING;
+BEGIN
+  IF status = Syntax THEN text := "The text is not a formula. A number such as 1e5, 3e-5 or 3e+5 is refused: write it out, as 100000, or with spaces if e is a variable, as 3 * e - 5."
+  ELSIF status = TooLarge THEN text := "Too many operations are inside each other, or a number is too large."
+  ELSIF status = Undefined THEN text := "The formula has no value there."
+  ELSIF status = Inexact THEN text := "No fraction was found that is the value, or the digits cannot tell whether there is one."
+  ELSIF status = Unbound THEN text := "A variable has no value."
+  ELSIF status = NotPolynomial THEN text := "The formula is not written as a polynomial."
+  ELSIF status = Reserved THEN text := "A variable has the name of a function or constant."
+  ELSE text := Algebra.Describe(status)
+  END
+RETURN text
+END Describe;
+
+(** As in Numbers.Algebra; a term stands for a number, a name or an operation. *)
+PROCEDURE Defaults*(VAR limits: Limits);
+BEGIN Algebra.Defaults(limits)
+END Defaults;
+
+(* ---- Between values and trees ---- *)
+
+PROCEDURE Start(VAR w: Tree.Work; limits: Limits);
+BEGIN Tree.Start(w); w.steps := limits.steps; w.terms := limits.terms
+END Start;
+
+PROCEDURE Load(VAR w: Tree.Work; e: Expression): Tree.Node;
+VAR reader: Packed.Reader; root: Tree.Node;
+
+  PROCEDURE Read(): Tree.Node;
+  VAR n, child, last: Tree.Node; kind, count: INTEGER; over, under: Cell.Number; a, b: B.Integer;
+  BEGIN
+    kind := Packed.GetCount(reader); n := Tree.New(w, kind);
+    IF n # NIL THEN
+      IF kind = Tree.Number THEN Packed.GetCell(reader, over); Packed.GetCell(reader, under); Cell.ToBig(over, a); Cell.ToBig(under, b); ASSERT(Rational.FromFraction(a, b, n.value) = Rational.Ok)
+      ELSIF kind = Tree.Variable THEN Packed.GetText(reader, n.name)
+      ELSIF kind >= Tree.Sum THEN count := Packed.GetCount(reader); last := NIL; WHILE (count > 0) & (w.stop = 0) DO child := Read(); IF last = NIL THEN n.child := child ELSE last.next := child END; last := child; DEC(count) END
+      END
+    END
+  RETURN n
+  END Read;
+
+BEGIN
+  IF LEN(e.data) = 0 THEN root := Tree.FromRatio(w, 0, 1) ELSE Packed.OpenData(e.data, reader); root := Read() END; IF w.stop # 0 THEN Tree.Free(w, root) END
+RETURN root
+END Load;
+
+(* A power with a number below 0 as the exponent stands below a /. *)
+PROCEDURE IsBelow(n: Tree.Node): BOOLEAN;
+VAR below: BOOLEAN;
+BEGIN below := n.kind = Tree.Power; IF below THEN below := n.child.next.kind = Tree.Number; IF below THEN below := Rational.Sign(n.child.next.value) < 0 END END
+RETURN below
+END IsBelow;
+
+(* Numbers that Parse reads as one fraction become one, so that a text and what is read from it have the same tree: 2 * 3^-1 is
+   written as 2/3. First: n does not follow another factor, where 3^-1 is written as /3. The height is checked on the way. *)
+PROCEDURE Tidy(VAR w: Tree.Work; n: Tree.Node; height: INTEGER; first: BOOLEAN);
+VAR child, below: Tree.Node; value: Rational.Number; again: BOOLEAN;
+
+  PROCEDURE IsWhole(n: Tree.Node): BOOLEAN;
+  VAR whole: BOOLEAN;
+  BEGIN whole := n.kind = Tree.Number; IF whole THEN whole := Rational.IsInteger(n.value) END
+  RETURN whole
+  END IsWhole;
+
+  PROCEDURE IsUnit(n: Tree.Node): BOOLEAN;             (* a whole number above 0 to the power of -1 *)
+  VAR unit: BOOLEAN;
+  BEGIN unit := n.kind = Tree.Power; IF unit THEN unit := IsWhole(n.child) & Tree.Is(n.child.next, -1); IF unit THEN unit := Rational.Sign(n.child.value) > 0 END END
+  RETURN unit
+  END IsUnit;
+
+  PROCEDURE IsPower(n: Tree.Node): BOOLEAN;            (* to the power of a number above 0 that is not 1 *)
+  VAR power: BOOLEAN;
+  BEGIN power := n.kind = Tree.Power; IF power THEN power := (n.child.next.kind = Tree.Number) & ~Tree.Is(n.child.next, 1); IF power THEN power := Rational.Sign(n.child.next.value) > 0 END END
+  RETURN power
+  END IsPower;
+
+  PROCEDURE Become(value: Rational.Number);
+  BEGIN Tree.FreeList(w, n.child); n.kind := Tree.Number; n.value := value
+  END Become;
+
+BEGIN
+  IF height > MaxHeight THEN w.stop := Terms.OutOfPower
+  ELSIF n.kind >= Tree.Sum THEN
+    child := n.child; WHILE (child # NIL) & (w.stop = 0) DO Tidy(w, child, height + 1, (n.kind # Tree.Product) OR (child = n.child)); child := child.next END;
+    IF w.stop # 0 THEN (* nothing *)
+    ELSIF n.kind = Tree.Power THEN
+      IF first & IsUnit(n) THEN Rational.FromInteger(1, value); ASSERT(Rational.Divide(value, n.child.value, value) = Rational.Ok); Become(value)
+      ELSIF Tree.Is(n.child.next, -1) & IsPower(n.child) THEN                        (* 1/(x^2) and x^(-2) are both written as 1/x^2 *)
+        child := n.child; Rational.Negate(child.child.next.value, child.child.next.value); n.child := child.child; child.child := child.next; child.next := NIL; Tree.Free(w, child)
+      END
+    ELSIF n.kind = Tree.Product THEN
+      REPEAT
+        child := n.child; below := child.next; again := FALSE;
+        IF below # NIL THEN
+          IF IsWhole(child) & IsUnit(below) THEN
+            ASSERT(Rational.Divide(child.value, below.child.value, value) = Rational.Ok); child.value := value; child.next := below.next; below.next := NIL; Tree.Free(w, below); again := TRUE
+          ELSIF Tree.Is(child, 1) & IsBelow(below) THEN n.child := below; child.next := NIL; Tree.Free(w, child); again := TRUE             (* 1 * x^-1 is written as 1/x *)
+          END
+        END
+      UNTIL ~again;
+      IF n.child.next = NIL THEN child := n.child; n.kind := child.kind; n.value := child.value; n.name := child.name; n.child := child.child; child.child := NIL; Tree.Free(w, child) END
+    END
+  END
+END Tidy;
+
+(* Uses the tree up. E changes only if the run was not stopped. *)
+PROCEDURE Store(VAR w: Tree.Work; VAR root: Tree.Node; VAR e: Expression);
+VAR writer: Packed.Writer;
+
+  PROCEDURE Write(n: Tree.Node);
+  VAR child: Tree.Node; count: INTEGER; x: B.Integer; c: Cell.Number;
+  BEGIN
+    Packed.PutCount(writer, n.kind);
+    IF n.kind = Tree.Number THEN Rational.Numerator(n.value, x); Cell.FromBig(x, c); Packed.PutCell(writer, c); Rational.Denominator(n.value, x); Cell.FromBig(x, c); Packed.PutCell(writer, c)
+    ELSIF n.kind = Tree.Variable THEN Packed.PutText(writer, n.name)
+    ELSIF n.kind >= Tree.Sum THEN count := 0; child := n.child; WHILE child # NIL DO INC(count); child := child.next END; Packed.PutCount(writer, count); child := n.child; WHILE child # NIL DO Write(child); child := child.next END
+    END
+  END Write;
+
+BEGIN IF w.stop = 0 THEN Tidy(w, root, 1, TRUE); IF w.stop = 0 THEN Write(root) END; IF w.stop = 0 THEN e.data := Packed.Finish(writer) END END; Tree.Free(w, root)
+END Store;
+
+(* ---- Names ---- *)
+
+(* The function or constant with this name, -1 for sqrt, or 0. *)
+PROCEDURE KindOf(name: STRING): INTEGER;
+VAR kind: INTEGER;
+BEGIN
+  kind := 0;
+  IF name = "sqrt" THEN kind := -1 ELSIF name = "exp" THEN kind := Tree.Exp ELSIF (name = "log") OR (name = "ln") THEN kind := Tree.Log ELSIF name = "sin" THEN kind := Tree.Sin ELSIF name = "cos" THEN kind := Tree.Cos ELSIF name = "tan" THEN kind := Tree.Tan
+  ELSIF name = "asin" THEN kind := Tree.Asin ELSIF name = "acos" THEN kind := Tree.Acos ELSIF name = "atan" THEN kind := Tree.Atan ELSIF name = "sinh" THEN kind := Tree.Sinh ELSIF name = "cosh" THEN kind := Tree.Cosh ELSIF name = "tanh" THEN kind := Tree.Tanh
+  ELSIF name = "abs" THEN kind := Tree.Abs ELSIF name = "pi" THEN kind := Tree.Pi ELSIF name = "e" THEN kind := Tree.E
+  END
+RETURN kind
+END KindOf;
+
+PROCEDURE NameOf(kind: INTEGER): STRING;
+VAR name: STRING;
+BEGIN
+  IF kind = Tree.Exp THEN name := "exp" ELSIF kind = Tree.Log THEN name := "log" ELSIF kind = Tree.Sin THEN name := "sin" ELSIF kind = Tree.Cos THEN name := "cos" ELSIF kind = Tree.Tan THEN name := "tan"
+  ELSIF kind = Tree.Asin THEN name := "asin" ELSIF kind = Tree.Acos THEN name := "acos" ELSIF kind = Tree.Atan THEN name := "atan" ELSIF kind = Tree.Sinh THEN name := "sinh" ELSIF kind = Tree.Cosh THEN name := "cosh" ELSIF kind = Tree.Tanh THEN name := "tanh"
+  ELSE name := "abs"
+  END
+RETURN name
+END NameOf;
+
+(* ---- Text ---- *)
+
+(** Read a formula. It is written as a polynomial of Numbers.Algebra is, with
+    sqrt, exp, log or ln, sin, cos, tan, asin, acos, atan, sinh, cosh, tanh and
+    abs, each with its operand in parentheses, and the numbers pi and e. A power
+    may have any exponent, and a^b^c is a^(b^c). Nothing is simplified. When the
+    status is not Ok, errorAt is the position in the text where reading stopped. *)
+PROCEDURE Parse*(text: STRING; VAR e: Expression; VAR errorAt: INTEGER): INTEGER;  (* LIMITS.md#pages-of-a-table, LIMITS.md#whole-numbers-in-64-bits *)
+VAR w: Tree.Work; at, status, t, depth: INTEGER; c: CHAR; root: Tree.Node; top: Frames;               (* the last of depth frames is top.at[t] *)
+    limits: Limits;
+
+  PROCEDURE IsDigit(c: CHAR): BOOLEAN;
+  RETURN (c >= "0") & (c <= "9")
+  END IsDigit;
+
+  PROCEDURE IsLetter(c: CHAR): BOOLEAN;
+  RETURN (c >= "a") & (c <= "z") OR (c >= "A") & (c <= "Z")
+  END IsLetter;
+
+  PROCEDURE Look;                                      (* c := the next character that is not a space *)
+  BEGIN c := 0X; WHILE (at < LEN(text)) & (c = 0X) DO c := text[at]; IF (c = " ") OR (c = 09X) OR (c = 0AX) OR (c = 0DX) THEN c := 0X; INC(at) ELSIF c = 0X THEN c := 1X END END
+  END Look;
+
+  PROCEDURE Next(): CHAR;                              (* the character at this place *)
+  VAR c: CHAR;
+  BEGIN c := 0X; IF at < LEN(text) THEN c := text[at] END
+  RETURN c
+  END Next;
+
+  PROCEDURE Fail(why: INTEGER);
+  BEGIN IF status = Ok THEN status := why; errorAt := at END
+  END Fail;
+
+  PROCEDURE Good(): BOOLEAN;
+  BEGIN IF w.stop # 0 THEN Fail(Packed.Status(w)) END
+  RETURN status = Ok
+  END Good;
+
+  (* -n, where open tells that n was not in parentheses. A number is the same with and without them. *)
+  PROCEDURE Minus(VAR n: Tree.Node; open: BOOLEAN);
+  VAR minus: Tree.Node;
+  BEGIN
+    IF n # NIL THEN
+      IF n.kind = Tree.Number THEN Rational.Negate(n.value, n.value)
+      ELSIF open & (n.kind = Tree.Product) & (n.child.kind = Tree.Number) THEN Rational.Negate(n.child.value, n.child.value)
+      ELSE
+        minus := Tree.FromRatio(w, -1, 1);
+        IF minus # NIL THEN IF open & (n.kind = Tree.Product) THEN minus.next := n.child; n.child := minus ELSE minus.next := n; n := Tree.Over(w, Tree.Product, minus) END END
+      END
+    END
+  END Minus;
+
+  PROCEDURE Push(raised: BOOLEAN);                     (* the frames count as terms, so limits.terms bounds them too *)
+  VAR new: Frames;
+  BEGIN
+    Modular.Spend(w, 10); INC(depth); INC(t);
+    IF t = 64 THEN
+      IF top.above = NIL THEN
+        IF w.stop = 0 THEN IF w.terms < 64 THEN w.stop := Modular.OutOfTerms ELSE NEW(new); IF new = NIL THEN w.stop := Modular.OutOfMemory ELSE DEC(w.terms, 64); new.up := top; top.above := new END END END
+      END;
+      IF top.above = NIL THEN DEC(t); DEC(depth) ELSE top := top.above; t := 0 END
+    END;
+    IF Good() THEN top.at[t].raised := raised; top.at[t].many := FALSE; top.at[t].minus := FALSE; top.at[t].negative := FALSE; top.at[t].divide := FALSE; top.at[t].count := 0; top.at[t].kind := 0 END
+  END Push;
+
+  PROCEDURE Pop;
+  BEGIN Tree.FreeList(w, top.at[t].sum); Tree.FreeList(w, top.at[t].product); DEC(depth); DEC(t); IF (t < 0) & (depth > 0) THEN top := top.up; t := 63 END
+  END Pop;
+
+  PROCEDURE Signs(): BOOLEAN;                          (* TRUE if they make a minus *)
+  VAR minus: BOOLEAN;
+  BEGIN minus := FALSE; Look; WHILE (c = "-") OR (c = "+") DO minus := minus # (c = "-"); INC(at); Look END
+  RETURN minus
+  END Signs;
+
+  (* A number, a name or an opening parenthesis, which leaves n NIL and may have a function before it. *)
+  PROCEDURE Primary(VAR n: Tree.Node);
+  VAR start, kind, wrong: INTEGER; name: STRING; value: Rational.Number;
+  BEGIN
+    start := at;
+    IF c = "(" THEN INC(at); Push(FALSE)
+    ELSIF IsDigit(c) THEN
+      WHILE IsDigit(Next()) DO INC(at) END; IF Next() = "." THEN INC(at); IF ~IsDigit(Next()) THEN Fail(Syntax) END; WHILE IsDigit(Next()) DO INC(at) END END; IF Notation.IsPowerOfTen(text, at) THEN Fail(Syntax) END;
+      ASSERT(Text.Substr(text, start, at - start, name)); IF LEN(name) > 18 THEN Modular.Spend(w, 12 * Cell.Cost(4 * LEN(name))) END;                    (* lowest terms *)
+      IF Good() THEN ASSERT(Rational.Parse(name, value, wrong) = Rational.Ok); n := Tree.FromNumber(w, value) END
+    ELSIF IsLetter(c) THEN
+      WHILE IsLetter(Next()) OR IsDigit(Next()) OR (Next() = "_") DO INC(at) END; ASSERT(Text.Substr(text, start, at - start, name)); kind := KindOf(name);
+      IF kind = 0 THEN
+        IF (Next() = "(") & (LEN(name) > 1) THEN at := start; Fail(Syntax)                      (* an unknown function *)
+        ELSE n := Tree.New(w, Tree.Variable); IF n # NIL THEN n.name := name END
+        END
+      ELSIF (kind = Tree.Pi) OR (kind = Tree.E) THEN n := Tree.New(w, kind)
+      ELSE Look; IF c # "(" THEN Fail(Syntax) ELSE INC(at); Push(FALSE); IF Good() THEN top.at[t].kind := kind END END
+      END
+    ELSE Fail(Syntax)
+    END
+  END Primary;
+
+  PROCEDURE Upside(VAR n: Tree.Node; open: BOOLEAN);              (* 1 / n *)
+  VAR minus: Tree.Node; value: Rational.Number; done: BOOLEAN;
+  BEGIN
+    done := FALSE; IF open & (n.kind = Tree.Power) THEN IF n.child.next.kind = Tree.Number THEN value := n.child.next.value; IF Rational.Sign(value) > 0 THEN Rational.Negate(value, n.child.next.value); done := TRUE END END END;
+    IF ~done THEN minus := Tree.FromRatio(w, -1, 1); n := Tree.Pair(w, Tree.Power, n, minus) END
+  END Upside;
+
+  (* One factor more for the product in f. *)
+  PROCEDURE Multiply(VAR f: Frame; VAR next: Tree.Node; open: BOOLEAN);
+  BEGIN
+    IF f.count = 0 THEN f.product := next; f.last := next; f.count := 1; f.open := open; f.literal := open & (next.kind = Tree.Number)
+    ELSIF f.divide & f.literal & (f.count = 1) & open & (next.kind = Tree.Number) & Rational.IsInteger(f.product.value) & Rational.IsInteger(next.value) & (Rational.Sign(next.value) > 0) THEN
+      ASSERT(Rational.Divide(f.product.value, next.value, f.product.value) = Rational.Ok); f.literal := FALSE; Tree.Free(w, next)
+    ELSE
+      IF f.divide THEN Upside(next, open) END;
+      IF next # NIL THEN
+        IF f.divide & (f.count = 1) & Tree.Is(f.product, 1) THEN Tree.Free(w, f.product); f.product := next; f.literal := FALSE ELSE f.last.next := next; INC(f.count) END;
+        f.last := next
+      END
+    END;
+    next := NIL
+  END Multiply;
+
+  (* The product in f is complete. A sign before it is about all of it. *)
+  PROCEDURE AddUp(VAR f: Frame);
+  VAR n: Tree.Node;
+  BEGIN
+    n := f.product; f.product := NIL; IF f.count > 1 THEN n := Tree.Over(w, Tree.Product, n); f.open := TRUE END;
+    IF f.minus & Good() THEN Minus(n, f.open); f.open := TRUE END;
+    IF f.sum = NIL THEN f.sum := n; f.end := n
+    ELSIF n # NIL THEN
+      IF ~f.many THEN f.sum := Tree.Over(w, Tree.Sum, f.sum); f.many := TRUE END;
+      IF f.sum = NIL THEN Tree.Free(w, n) ELSE f.end.next := n; f.end := n END
+    END;
+    f.count := 0
+  END AddUp;
+
+  (* Each open parenthesis and each ^ has a frame on the heap, so there can be as many as limits.terms allows. *)
+  PROCEDURE Sum(VAR n: Tree.Node);
+  VAR x: Tree.Node; complete, open, done: BOOLEAN; kind, before: INTEGER; above: Frames;
+  BEGIN
+    x := NIL; done := FALSE; NEW(top); t := -1; depth := 0; IF top = NIL THEN w.stop := Modular.OutOfMemory ELSE Push(FALSE) END;
+    WHILE ~done & Good() DO                            (* an operand begins here *)
+      IF ~top.at[t].raised & (top.at[t].count = 0) THEN top.at[t].minus := top.at[t].minus # Signs(); top.at[t].negative := FALSE ELSE top.at[t].negative := Signs() END;
+      before := depth; Primary(x); open := TRUE; complete := depth = before;
+      WHILE complete & Good() DO                       (* x is all of it, but for a power *)
+        Look; complete := FALSE;
+        IF c = "^" THEN INC(at); Push(TRUE); IF Good() THEN top.at[t].sum := x; x := NIL END
+        ELSE
+          IF top.at[t].negative THEN Minus(x, open); open := TRUE END;
+          WHILE top.at[t].raised & Good() DO                 (* x is an exponent *)
+            x := Tree.Pair(w, Tree.Power, top.at[t].sum, x); top.at[t].sum := NIL; Pop; open := TRUE; IF top.at[t].negative & Good() THEN Minus(x, open) END
+          END;
+          IF Good() THEN Multiply(top.at[t], x, open) END;
+          IF Good() THEN
+            Look;
+            IF (c = "*") OR (c = "/") OR (c = "(") OR IsLetter(c) OR IsDigit(c) THEN top.at[t].divide := c = "/"; IF (c = "*") OR (c = "/") THEN INC(at) END
+            ELSE
+              AddUp(top.at[t]);
+              IF Good() THEN
+                IF (c = "+") OR (c = "-") THEN top.at[t].minus := c = "-"; INC(at)
+                ELSIF depth = 1 THEN done := TRUE
+                ELSIF c = ")" THEN
+                  INC(at); x := top.at[t].sum; top.at[t].sum := NIL; kind := top.at[t].kind; Pop; complete := TRUE; open := kind # 0;
+                  IF kind < 0 THEN x := Tree.Pair(w, Tree.Power, x, Tree.FromRatio(w, 1, 2)) ELSIF kind > 0 THEN x := Tree.Over(w, kind, x) END
+                ELSE Fail(Syntax)
+                END
+              END
+            END
+          END
+        END
+      END
+    END;
+    IF done THEN n := top.at[t].sum; top.at[t].sum := NIL END; Tree.Free(w, x);
+    WHILE depth > 0 DO Pop END;
+    WHILE top # NIL DO above := top.above; FREE(top); IF above # NIL THEN INC(w.terms, 64) END; top := above END
+  END Sum;
+
+BEGIN
+  Defaults(limits); Start(w, limits); w.keep := FALSE; status := Ok; errorAt := -1; at := 0; root := NIL; top := NIL; Sum(root); Look; IF Good() & (at < LEN(text)) THEN Fail(Syntax) END;
+  IF Good() THEN Store(w, root, e); IF Good() THEN END ELSE Tree.Free(w, root) END;            (* it can be too deep to be stored *)
+  Tree.End(w)
+RETURN status
+END Parse;
+
+(* Text that is made from left to right. *)
+PROCEDURE Put(VAR o: Output; text: STRING);
+VAR i: INTEGER;
+BEGIN
+  IF o.gap # 0 THEN                                    (* the sign before a term, or what separates factors *)
+    IF o.gap = BeforeTerm THEN IF text[0] = "-" THEN ASSERT(Text.RemovePrefix(text, "-", text)); o.last := o.last + " - " ELSE o.last := o.last + " + " END
+    ELSIF (text[0] >= "0") & (text[0] <= "9") THEN o.last := o.last + " * "
+    ELSE o.last := o.last + " "
+    END;
+    o.gap := 0; INC(o.count, 3)
+  END;
+  o.last := o.last + text; INC(o.count, LEN(text));
+  IF o.count >= 256 THEN                               (* parts double, so that a long text is not copied for each small piece. LIMITS.md#blocks-of-text-and-bytes *)
+    i := 0; WHILE i IN o.full DO o.last := o.part[i] + o.last; o.part[i] := ""; EXCL(o.full, i); INC(i) END; o.part[i] := o.last; INCL(o.full, i); o.last := ""; o.count := 0
+  END
+END Put;
+
+PROCEDURE All(VAR o: Output): STRING;
+VAR i: INTEGER;
+BEGIN FOR i := 0 TO LEN(o.part) - 1 DO IF i IN o.full THEN o.last := o.part[i] + o.last END END
+RETURN o.last
+END All;
+
+(* Write a tree. Level is 0 for a whole text, 1 for a term, 2 for a factor and 3
+   for the base of a power. Each part is written once: a text of a few lines can
+   have hundreds of parts inside each other. *)
+PROCEDURE Print(VAR o: Output; n: Tree.Node; level: INTEGER);  (* LIMITS.md#counts-of-the-method *)
+VAR child: Tree.Node; close: BOOLEAN; half: Rational.Number;
+
+  PROCEDURE Number(x: Rational.Number; close: BOOLEAN);
+  BEGIN IF close THEN Put(o, "(" + Rational.Format(x) + ")") ELSE Put(o, Rational.Format(x)) END
+  END Number;
+
+  PROCEDURE Raised(n: Tree.Node; exponent: Rational.Number);       (* the base of n to the exponent, which is above 0 *)
+  VAR one: Rational.Number;
+  BEGIN
+    Rational.FromInteger(1, one);
+    IF Rational.Equal(exponent, half) THEN Put(o, "sqrt("); Print(o, n.child, 0); Put(o, ")")
+    ELSE Print(o, n.child, 3); IF ~Rational.Equal(exponent, one) THEN Put(o, "^"); Number(exponent, ~Rational.IsInteger(exponent)) END
+    END
+  END Raised;
+
+  (* What stands below a /. After a whole number above, a number there needs
+     parentheses, or the two would be read as one fraction. *)
+  PROCEDURE Below(n: Tree.Node; after: BOOLEAN);
+  VAR x: Rational.Number;
+  BEGIN
+    Rational.Negate(n.child.next.value, x);
+    IF (after OR Tree.Is(n.child, 1)) & Tree.Is(n.child.next, -1) & (n.child.kind = Tree.Number) THEN Number(n.child.value, TRUE) ELSE Raised(n, x) END
+  END Below;
+
+BEGIN
+  Rational.FromRatio(1, 2, half);
+  close := (n.kind = Tree.Sum) & (level >= 1) OR (n.kind = Tree.Product) & (level >= 2) OR (n.kind = Tree.Power) & (level >= 3);
+  IF close & (n.kind = Tree.Power) THEN IF n.child.next.kind = Tree.Number THEN close := ~Rational.Equal(n.child.next.value, half) END END;            (* sqrt has its own *)
+  IF close THEN Put(o, "(") END; child := n.child;
+  IF n.kind = Tree.Number THEN Number(n.value, (level >= 2) & ((Rational.Sign(n.value) < 0) OR ~Rational.IsInteger(n.value)))
+  ELSIF n.kind = Tree.Variable THEN Put(o, n.name)
+  ELSIF n.kind = Tree.Pi THEN Put(o, "pi")
+  ELSIF n.kind = Tree.E THEN Put(o, "e")
+  ELSIF n.kind = Tree.Sum THEN WHILE child # NIL DO IF child # n.child THEN o.gap := BeforeTerm END; Print(o, child, 1); child := child.next END
+  ELSIF n.kind = Tree.Product THEN
+    IF child # NIL THEN
+      IF child.kind = Tree.Number THEN
+        close := FALSE; IF Tree.Is(child, -1) & (child.next # NIL) THEN close := ~IsBelow(child.next) & (child.next.kind # Tree.Number) END;
+        IF close THEN Put(o, "-"); child := child.next; Print(o, child, 2) ELSE Number(child.value, FALSE) END; close := level >= 2
+      ELSIF IsBelow(child) THEN Put(o, "1/"); Below(child, FALSE)
+      ELSE Print(o, child, 2)
+      END;
+      child := child.next
+    END;
+    WHILE child # NIL DO
+      IF IsBelow(child) THEN Put(o, "/"); Below(child, (child = n.child.next) & (n.child.kind = Tree.Number)) ELSE o.gap := BeforeFactor; Print(o, child, 2) END; child := child.next
+    END
+  ELSIF n.kind = Tree.Power THEN
+    IF IsBelow(n) THEN Put(o, "1/"); Below(n, FALSE)
+    ELSIF (child.next.kind = Tree.Number) & ~Tree.Is(child.next, 0) & ~Tree.Is(child.next, 1) THEN Raised(n, child.next.value)
+    ELSE Print(o, child, 3); Put(o, "^"); Print(o, child.next, 3)
+    END
+  ELSE Put(o, NameOf(n.kind) + "("); Print(o, child, 0); Put(o, ")")
+  END;
+  IF close THEN Put(o, ")") END
+END Print;
+
+PROCEDURE Written(n: Tree.Node): STRING;
+VAR o: Output;
+BEGIN o.gap := 0; o.count := 0; o.full := {}; Print(o, n, 0)
+RETURN All(o)
+END Written;
+
+(** The text of the formula. Parse reads it back as one that has the same text
+    and the same meaning. *)
+PROCEDURE Format*(e: Expression): STRING;  (* LIMITS.md#whole-numbers-in-64-bits *)
+VAR w: Tree.Work; root: Tree.Node; text: STRING; limits: Limits;
+BEGIN limits.steps := 9223372036854775807; limits.terms := 9223372036854775807; Start(w, limits); root := Load(w, e); ASSERT(root # NIL); text := Written(root); Tree.Free(w, root);
+  Tree.End(w)
+RETURN text
+END Format;
+
+(** Both are written the same way, but for spaces and parentheses. FALSE does not mean that they are not equal. *)
+PROCEDURE Same*(a, b: Expression): BOOLEAN;
+RETURN (a.data = b.data) OR (Format(a) = Format(b))
+END Same;
+
+(* ---- New formulas ---- *)
+
+(** The same as Simplify, within limits. *)
+PROCEDURE SimplifyWithin*(e: Expression; limits: Limits; VAR result: Expression): INTEGER;
+VAR w: Tree.Work; root: Tree.Node;
+BEGIN Start(w, limits); root := Load(w, e); root := Tree.Simplify(w, root); Store(w, root, result);
+  Tree.End(w)
+RETURN Packed.Status(w)
+END SimplifyWithin;
+
+(** Write e in a simpler form that has the same value for all values of its variables, and is undefined where e is. The rules are
+    in the text about this module. *)
+PROCEDURE Simplify*(e: Expression; VAR result: Expression): INTEGER;
+VAR limits: Limits;
+BEGIN Defaults(limits)
+RETURN SimplifyWithin(e, limits, result)
+END Simplify;
+
+(** As Simplify, but x/x is 1. The result has the value of e wherever e has one,
+    and may have a value where e has none. Where tells what has to have a value
+    so that nothing changes, as formulas with "; " between them: "1/x". It is
+    empty if the result is as Simplify promises. *)
+PROCEDURE Cancel*(e: Expression; VAR result: Expression; VAR where: STRING): INTEGER;
+VAR w: Tree.Work; root, n: Tree.Node; limits: Limits; text: STRING;
+BEGIN
+  Defaults(limits); Start(w, limits); w.cancel := TRUE; root := Load(w, e); root := Tree.Simplify(w, root); Store(w, root, result);
+  text := ""; n := w.where; WHILE n # NIL DO IF n # w.where THEN text := text + "; " END; text := text + Written(n); n := n.next END; Tree.FreeList(w, w.where); IF w.stop = 0 THEN where := text END;
+  Tree.End(w)
+RETURN Packed.Status(w)
+END Cancel;
+
+(** The same as Expand, within limits. *)
+PROCEDURE ExpandWithin*(e: Expression; limits: Limits; VAR result: Expression): INTEGER;
+VAR w: Tree.Work; root: Tree.Node;
+BEGIN Start(w, limits); root := Load(w, e); root := Tree.Simplify(w, root); root := Tree.Expand(w, root); Store(w, root, result);
+  Tree.End(w)
+RETURN Packed.Status(w)
+END ExpandWithin;
+
+(** Simplify, and multiply out products and whole powers of sums, also inside
+    functions. *)
+PROCEDURE Expand*(e: Expression; VAR result: Expression): INTEGER;
+VAR limits: Limits;
+BEGIN Defaults(limits)
+RETURN ExpandWithin(e, limits, result)
+END Expand;
+
+(** The same as Differentiate, within limits. *)
+PROCEDURE DifferentiateWithin*(e: Expression; name: STRING; limits: Limits; VAR result: Expression): INTEGER;
+VAR w: Tree.Work; root, d: Tree.Node; status: INTEGER;
+BEGIN
+  IF ~Packed.IsName(name) THEN status := Syntax ELSIF KindOf(name) # 0 THEN status := Reserved
+  ELSE
+    Start(w, limits); root := Load(w, e); root := Tree.Simplify(w, root); d := NIL; IF root # NIL THEN d := Tree.Derivative(w, root, name) END; Tree.Free(w, root); Store(w, d, result); status := Packed.Status(w)
+  END;
+  Tree.End(w)
+RETURN status
+END DifferentiateWithin;
+
+(** The derivative by the variable, simplified. Where e has a value around a
+    point and the result has one there, it is the derivative. The result can have
+    no value where e has a derivative, as for x abs(x) at 0, and have one where e
+    has none, as 1/x for log(x) below 0. *)
+PROCEDURE Differentiate*(e: Expression; name: STRING; VAR result: Expression): INTEGER;
+VAR limits: Limits;
+BEGIN Defaults(limits)
+RETURN DifferentiateWithin(e, name, limits, result)
+END Differentiate;
+
+(** Put the formula "by" in place of the variable. Nothing is simplified. *)
+PROCEDURE Substitute*(e: Expression; name: STRING; by: Expression; VAR result: Expression): INTEGER;
+VAR w: Tree.Work; root, new: Tree.Node; limits: Limits; status: INTEGER;
+
+  PROCEDURE Replace(VAR n: Tree.Node);                 (* keeps its place in the list *)
+  VAR next, copy, child, last: Tree.Node;
+  BEGIN
+    IF n.kind = Tree.Variable THEN IF n.name = name THEN next := n.next; copy := Tree.Copy(w, new); Tree.Free(w, n); n := copy; IF n # NIL THEN n.next := next ELSE Tree.FreeList(w, next) END END
+    ELSE child := n.child; last := NIL; WHILE (child # NIL) & (w.stop = 0) DO Replace(child); IF last = NIL THEN n.child := child ELSE last.next := child END; last := child; IF child # NIL THEN child := child.next END END
+    END
+  END Replace;
+
+BEGIN
+  IF ~Packed.IsName(name) THEN status := Syntax ELSIF KindOf(name) # 0 THEN status := Reserved
+  ELSE Defaults(limits); Start(w, limits); root := Load(w, e); new := Load(w, by); IF w.stop = 0 THEN Replace(root) END; Tree.Free(w, new); Store(w, root, result); status := Packed.Status(w)
+  END;
+  Tree.End(w)
+RETURN status
+END Substitute;
+
+(* ---- Values ---- *)
+
+(* ---- Where a rounded number lies ----
+
+   Real must not say Ok for a formula without a value, such as 1/(sin(2) - 2 sin(1) cos(1)): rounded, the lower part is
+   not quite 0. So each number has bounds, low and high, and where a value depends on the side of 0 or 1 on which the
+   number lies, the bounds decide, not x. If they cannot, the status is Inexact.
+   The bounds are true if the functions of Math are off by less than 16 units in the last place. Their documentation
+   promises less than 1, and less than 2 for Atan2; the formulas for asin and tanh here add no more than 5. *)
+
+(* No bounds. *)
+PROCEDURE Anywhere(VAR v: Value);
+BEGIN v.high := 1.0E308; v.high := v.high * 10.0; v.low := -v.high  (* LIMITS.md#form-of-a-real *)
+END Anywhere;
+
+(* The bounds were computed with a relative error of at most "by". That keeps the sign, so with least = 0 a bound that is not below 0
+   stays so. Where numbers can be too small for a REAL, least is Tiny. Then a 0 says nothing about the sign, and who knows it from
+   elsewhere says so afterwards with Upward or Downward. A lower bound beyond the REAL numbers becomes one within them. *)
+PROCEDURE Around(VAR v: Value; by, least: REAL);
+VAR low, high: REAL;
+BEGIN
+  IF v.low > Huge THEN v.low := Huge END; IF v.high < -Huge THEN v.high := -Huge END;
+  low := v.low - (ABS(v.low) * by + least); high := v.high + (ABS(v.high) * by + least);
+  IF least = 0.0 THEN IF (v.low >= 0.0) & (low < 0.0) THEN low := 0.0 END; IF (v.high <= 0.0) & (high > 0.0) THEN high := 0.0 END END;
+  IF low <= high THEN v.low := low; v.high := high ELSE Anywhere(v) END                                       (* also if one is not a number *)
+END Around;
+
+(* If known, v is not below 0, or not above. *)
+PROCEDURE Upward(VAR v: Value; known: BOOLEAN);
+BEGIN IF known & (v.low < 0.0) THEN v.low := 0.0 END
+END Upward;
+
+PROCEDURE Downward(VAR v: Value; known: BOOLEAN);
+BEGIN IF known & (v.high > 0.0) THEN v.high := 0.0 END
+END Downward;
+
+PROCEDURE Clamp(VAR v: Value; low, high: REAL);
+BEGIN IF v.low < low THEN v.low := low END; IF v.high > high THEN v.high := high END
+END Clamp;
+
+(* The bounds from two values, in any order. *)
+PROCEDURE Ends(VAR v: Value; a, b: REAL);
+BEGIN IF a <= b THEN v.low := a; v.high := b ELSE v.low := b; v.high := a END; IF (a # a) OR (b # b) THEN Anywhere(v) END
+END Ends;
+
+(* What is certain about a number: above 0, below 0, not below, not above. *)
+PROCEDURE IsAbove(v: Value): BOOLEAN;
+VAR yes: BOOLEAN;
+BEGIN IF v.exact THEN yes := Rational.Sign(v.q) > 0 ELSE yes := (v.low > 0.0) OR v.other & (v.low >= 0.0) END
+RETURN yes
+END IsAbove;
+
+PROCEDURE IsUnder(v: Value): BOOLEAN;
+VAR yes: BOOLEAN;
+BEGIN IF v.exact THEN yes := Rational.Sign(v.q) < 0 ELSE yes := (v.high < 0.0) OR v.other & (v.high <= 0.0) END
+RETURN yes
+END IsUnder;
+
+PROCEDURE NotBelow(v: Value): BOOLEAN;
+VAR yes: BOOLEAN;
+BEGIN IF v.exact THEN yes := Rational.Sign(v.q) >= 0 ELSE yes := v.low >= 0.0 END
+RETURN yes
+END NotBelow;
+
+PROCEDURE NotAbove(v: Value): BOOLEAN;
+VAR yes: BOOLEAN;
+BEGIN IF v.exact THEN yes := Rational.Sign(v.q) <= 0 ELSE yes := v.high <= 0.0 END
+RETURN yes
+END NotAbove;
+
+PROCEDURE NotZero(v: Value): BOOLEAN;
+RETURN IsAbove(v) OR IsUnder(v)
+END NotZero;
+
+(* The bounds of a * b. *)
+PROCEDURE Times(a, b: Value; VAR v: Value);
+VAR p, q: Value; up, down: BOOLEAN;
+BEGIN
+  up := NotBelow(a) & NotBelow(b) OR NotAbove(a) & NotAbove(b); down := NotBelow(a) & NotAbove(b) OR NotAbove(a) & NotBelow(b); v.other := NotZero(a) & NotZero(b);
+  Ends(p, a.low * b.low, a.low * b.high); Ends(q, a.high * b.low, a.high * b.high); v.low := p.low; IF q.low < v.low THEN v.low := q.low END; v.high := p.high; IF q.high > v.high THEN v.high := q.high END;
+  Around(v, Unit, Tiny); Upward(v, up); Downward(v, down)
+END Times;
+
+(* The bounds of abs(a)^b, where that has a value. It grows or falls all the way in a and in b, so the ends are at the corners. *)
+PROCEDURE Corners(a, b: Value; VAR v: Value);
+VAR p, q: Value; least, most: REAL;
+BEGIN
+  least := ABS(a.low); most := ABS(a.high); IF least > most THEN least := most; most := ABS(a.low) END; IF (a.low < 0.0) & (a.high > 0.0) THEN least := 0.0 END;
+  Ends(p, Math.Pow(least, b.low), Math.Pow(least, b.high)); Ends(q, Math.Pow(most, b.low), Math.Pow(most, b.high));
+  v.low := p.low; IF q.low < v.low THEN v.low := q.low END; v.high := p.high; IF q.high > v.high THEN v.high := q.high END;
+  Around(v, Loose, Tiny); Upward(v, TRUE); v.other := NotZero(a); IF b.low >= 0.0 THEN IF most <= 1.0 THEN Clamp(v, 0.0, 1.0) ELSIF least >= 1.0 THEN IF v.low < 1.0 THEN v.low := 1.0 END END END
+END Corners;
+
+PROCEDURE Larger(a, b: REAL): REAL;
+BEGIN IF b > a THEN a := b END
+RETURN a
+END Larger;
+
+PROCEDURE Arc(x: REAL): REAL;                          (* acos *)
+RETURN Math.Atan2(Math.Sqrt((1.0 - x) * (1.0 + x)), x)
+END Arc;
+
+(* cosh. Twice its value can be beyond the REAL numbers. *)
+PROCEDURE Hump(x: REAL): REAL;
+VAR y: REAL;
+BEGIN IF ABS(x) > 700.0 THEN y := Math.Exp(0.5 * ABS(x)); y := 0.5 * y * y ELSE y := (Math.Exp(x) + Math.Exp(-x)) / 2.0 END
+RETURN y
+END Hump;
+
+PROCEDURE Hyperbolic(x: REAL): REAL;                   (* sinh; near 0 by its series, where exp(x) - exp(-x) would lose digits. LIMITS.md#terms-of-a-method *)
+VAR sum, term, square: REAL; i: INTEGER;
+BEGIN
+  IF ABS(x) < 1.0 THEN sum := x; term := x; square := x * x; i := 1; REPEAT term := term * square / FLT((2 * i) * (2 * i + 1)); sum := sum + term; INC(i) UNTIL i > 11
+  ELSIF ABS(x) > 700.0 THEN sum := Hump(x); IF x < 0.0 THEN sum := -sum END
+  ELSE sum := (Math.Exp(x) - Math.Exp(-x)) / 2.0
+  END
+RETURN sum
+END Hyperbolic;
+
+(* The functions that grow all the way from low to high. *)
+PROCEDURE Growing(kind: INTEGER; x: REAL): REAL;
+VAR y: REAL;
+BEGIN
+  IF kind = Tree.Exp THEN y := Math.Exp(x)
+  ELSIF kind = Tree.Log THEN y := Math.Log(x)
+  ELSIF kind = Tree.Tan THEN y := Math.Tan(x)
+  ELSIF kind = Tree.Asin THEN y := Math.Atan2(x, Math.Sqrt((1.0 - x) * (1.0 + x)))
+  ELSIF kind = Tree.Atan THEN y := Math.Atan2(x, 1.0)
+  ELSIF kind = Tree.Sinh THEN y := Hyperbolic(x)
+  ELSIF x > 20.0 THEN y := 1.0                         (* tanh *)
+  ELSIF x < -20.0 THEN y := -1.0
+  ELSE y := Hyperbolic(x) * 2.0 / (Math.Exp(x) + Math.Exp(-x))
+  END
+RETURN y
+END Growing;
+
+(* The value of n, where the variable name has the value at. Undefined means that there is certainly none, and Inexact that
+   it is not known. *)
+PROCEDURE Evaluate(VAR w: Tree.Work; n: Tree.Node; name: STRING; at: Rational.Number; VAR v: Value): INTEGER;  (* LIMITS.md#staying-inside-the-reals, LIMITS.md#facts-of-mathematics *)
+VAR status, exponent, i: INTEGER; child: Tree.Node; a, b, rest: Value; y, off: REAL; zero, one, half, q: Rational.Number; whole, odd, root: BOOLEAN;
+
+  PROCEDURE Bits(q: Rational.Number): INTEGER;
+  VAR x, y: B.Integer;
+  BEGIN Rational.Numerator(q, x); Rational.Denominator(q, y)
+  RETURN B.BitLength(x) + B.BitLength(y)
+  END Bits;
+
+  PROCEDURE Finite(x: REAL): BOOLEAN;
+  RETURN x - x = 0.0
+  END Finite;
+
+  PROCEDURE Exactly(q: Rational.Number);               (* the result is q *)
+  VAR back: Rational.Number;
+  BEGIN
+    v.q := q; v.exact := TRUE; v.x := 0.0; IF Rational.ToReal(q, v.x) # Rational.Ok THEN status := TooLarge ELSIF Bits(q) > ExactBits THEN v.exact := FALSE END;
+    v.low := v.x; v.high := v.x;
+    IF status = Ok THEN ASSERT(Rational.FromReal(v.x, back) = Rational.Ok); i := Rational.Compare(back, q); IF i # 0 THEN Around(v, Unit, Tiny); Upward(v, Rational.Sign(q) > 0); Downward(v, Rational.Sign(q) < 0) END; v.other := Rational.Sign(q) # 0 END
+  END Exactly;
+
+  (* The result is about x, and the bounds are set. An x that is infinite, or 0 where the value is not, can come from a part that
+     was too large or too small for a REAL. Then only the bounds tell something. *)
+  PROCEDURE Rounded(x: REAL);
+  BEGIN
+    v.exact := FALSE; v.x := x;
+    IF ~Finite(x) THEN IF (v.low >= 0.999 * Huge) OR (v.high <= -0.999 * Huge) THEN status := TooLarge ELSE status := Inexact END
+    ELSIF (x = 0.0) & NotZero(v) & ((v.high > Normal) OR (v.low < -Normal)) THEN status := Inexact
+    END
+  END Rounded;
+
+  PROCEDURE SquareRoot(q: Rational.Number; VAR root: Rational.Number): BOOLEAN;            (* if it is a fraction *)
+  VAR x, y, s, t, u: B.Integer; good: BOOLEAN;
+  BEGIN
+    Rational.Numerator(q, x); Rational.Denominator(q, y); ASSERT(B.Sqrt(x, s) = B.Ok); ASSERT(B.Sqrt(y, t) = B.Ok); B.Multiply(s, s, u); good := B.Equal(u, x); B.Multiply(t, t, u); good := good & B.Equal(u, y);
+    IF good THEN ASSERT(Rational.FromFraction(s, t, root) = Rational.Ok) END
+  RETURN good
+  END SquareRoot;
+
+  (* n is a number times pi with 2 below: tan has no value there. *)
+  PROCEDURE IsPole(n: Tree.Node): BOOLEAN;
+  VAR yes: BOOLEAN; two: B.Integer; below: B.Integer;
+  BEGIN
+    yes := n.kind = Tree.Product;
+    IF yes THEN yes := (n.child.kind = Tree.Number) & (n.child.next.kind = Tree.Pi) & (n.child.next.next = NIL) END;
+    IF yes THEN Rational.Denominator(n.child.value, below); B.FromInteger(2, two); yes := B.Equal(below, two) END
+  RETURN yes
+  END IsPole;
+
+  PROCEDURE Monotone;                                  (* the bounds by a function of Growing *)
+  BEGIN
+    Ends(v, Growing(n.kind, a.low), Growing(n.kind, a.high)); Around(v, Loose, Tiny);
+    IF n.kind = Tree.Exp THEN Upward(v, TRUE); v.other := TRUE
+    ELSIF n.kind = Tree.Log THEN Upward(v, a.low >= 1.0); Downward(v, a.high <= 1.0)
+    ELSIF (n.kind # Tree.Tan) OR (a.low > -1.5) & (a.high < 1.5) THEN Upward(v, NotBelow(a)); Downward(v, NotAbove(a)); v.other := NotZero(a)      (* the sign of a *)
+    END
+  END Monotone;
+
+  PROCEDURE Join;                                      (* one more term or factor, a, into rest *)
+  BEGIN
+    IF n.kind = Tree.Sum THEN
+      rest.other := IsAbove(rest) & NotBelow(a) OR NotBelow(rest) & IsAbove(a) OR IsUnder(rest) & NotAbove(a) OR NotAbove(rest) & IsUnder(a); rest.x := rest.x + a.x; rest.low := rest.low + a.low; rest.high := rest.high + a.high; Around(rest, Unit, 0.0)
+    ELSE rest.x := rest.x * a.x; Times(rest, a, rest)
+    END
+  END Join;
+
+  (* a^b, where b is not 0. *)
+  PROCEDURE Power;
+  BEGIN
+    whole := b.exact; IF whole THEN whole := Rational.IsInteger(b.q) END; odd := FALSE; IF whole THEN Rational.Multiply(b.q, half, q); odd := ~Rational.IsInteger(q) END;
+    root := b.exact; IF root THEN q := b.q; IF b.x < 0.0 THEN Rational.Negate(q, q) END; root := Rational.Equal(q, half) END;          (* b is 1/2 or -1/2 *)
+    IF NotBelow(a) & NotAbove(a) THEN                  (* a is 0 *)
+      IF IsAbove(b) THEN IF a.exact THEN Exactly(zero) ELSE Ends(v, 0.0, 0.0); Rounded(0.0) END ELSIF IsUnder(b) THEN status := Undefined ELSE status := Inexact END
+    ELSIF whole & ~IsAbove(b) & ~IsAbove(a) & ~IsUnder(a) THEN status := Inexact                       (* perhaps 1/0 *)
+    ELSIF whole THEN
+      exponent := 0; i := ExactBits + 1; IF a.exact & (ABS(b.x) <= 1000000000.0) THEN exponent := FLOOR(b.x); i := Bits(a.q) * ABS(exponent) END;  (* LIMITS.md#whole-numbers-in-64-bits *)
+      IF i <= ExactBits THEN
+        q := one; FOR i := 1 TO ABS(exponent) DO Rational.Multiply(q, a.q, q) END; IF exponent < 0 THEN ASSERT(Rational.Divide(one, q, q) = Rational.Ok) END; Exactly(q)
+      ELSE
+        Corners(a, b, v); y := Math.Pow(ABS(a.x), b.x); IF odd & (a.x < 0.0) THEN y := -y END;
+        IF odd THEN IF NotAbove(a) THEN Ends(v, -v.high, -v.low) ELSIF ~NotBelow(a) THEN v.low := -v.high END END; Rounded(y)
+      END
+    ELSIF IsAbove(a) OR NotBelow(a) & IsAbove(b) THEN
+      IF root & a.exact & SquareRoot(a.q, q) THEN IF b.x < 0.0 THEN ASSERT(Rational.Divide(one, q, q) = Rational.Ok) END; Exactly(q)
+      ELSE
+        Corners(a, b, v); y := Larger(a.x, 0.0);
+        IF root THEN y := Math.Sqrt(y); IF b.x < 0.0 THEN y := 1.0 / y END ELSE y := Math.Pow(y, b.x) END; Rounded(y)
+      END
+    ELSIF b.exact & (IsUnder(a) OR NotAbove(a) & IsUnder(b)) THEN status := Undefined
+    ELSE status := Inexact                             (* a may be below 0 or not, or b whole or not *)
+    END
+  END Power;
+
+BEGIN
+  status := Ok; v.other := FALSE; Rational.FromInteger(0, zero); Rational.FromInteger(1, one); Rational.FromRatio(1, 2, half);
+  IF n.kind = Tree.Number THEN Exactly(n.value)
+  ELSIF n.kind = Tree.Variable THEN IF (name # "") & (n.name = name) THEN Exactly(at) ELSE status := Unbound END
+  ELSIF (n.kind = Tree.Pi) OR (n.kind = Tree.E) THEN
+    IF n.kind = Tree.Pi THEN y := 3.141592653589793 ELSE y := 2.718281828459045 END; Ends(v, y, y); Around(v, Unit, 0.0); Rounded(y)
+  ELSIF (n.kind = Tree.Sum) OR (n.kind = Tree.Product) THEN    (* first what is exact *)
+    child := n.child; q := zero; rest.x := 0.0; IF n.kind = Tree.Product THEN q := one; rest.x := 1.0 END; rest.low := rest.x; rest.high := rest.x; rest.exact := FALSE; rest.other := FALSE; whole := TRUE;
+    WHILE (child # NIL) & (status = Ok) DO
+      status := Evaluate(w, child, name, at, a);
+      IF status = Ok THEN
+        IF a.exact THEN IF n.kind = Tree.Sum THEN Rational.Add(q, a.q, q) ELSE Rational.Multiply(q, a.q, q) END ELSE whole := FALSE; Join END
+      END;
+      child := child.next
+    END;
+    IF status = Ok THEN
+      Exactly(q); IF ~whole & ((n.kind = Tree.Sum) OR (Rational.Sign(q) # 0)) & (status = Ok) THEN a := v; Join; v := rest; Rounded(rest.x) END
+    END
+  ELSE
+    status := Evaluate(w, n.child, name, at, a);
+    IF (status = Ok) & (n.kind = Tree.Power) THEN status := Evaluate(w, n.child.next, name, at, b) END;
+    IF status # Ok THEN (* nothing more *)
+    ELSIF n.kind = Tree.Power THEN IF b.exact & (Rational.Sign(b.q) = 0) THEN Exactly(one) ELSE Power END
+    ELSIF n.kind = Tree.Abs THEN
+      IF a.exact THEN IF Rational.Sign(a.q) < 0 THEN Rational.Negate(a.q, a.q) END; Exactly(a.q)
+      ELSE Ends(v, ABS(a.low), ABS(a.high)); IF ~NotBelow(a) & ~NotAbove(a) THEN v.low := 0.0 END; v.other := NotZero(a); Rounded(ABS(a.x))
+      END
+    ELSIF a.exact & (Rational.Sign(a.q) = 0) & (n.kind # Tree.Log) & (n.kind # Tree.Acos) THEN IF (n.kind = Tree.Exp) OR (n.kind = Tree.Cos) OR (n.kind = Tree.Cosh) THEN Exactly(one) ELSE Exactly(zero) END
+    ELSIF n.kind = Tree.Log THEN
+      IF ~IsAbove(a) THEN IF NotAbove(a) THEN status := Undefined ELSE status := Inexact END
+      ELSIF a.exact & Rational.Equal(a.q, one) THEN Exactly(zero)
+      ELSE Monotone; Rounded(Math.Log(a.x))
+      END
+    ELSIF (n.kind = Tree.Sin) OR (n.kind = Tree.Cos) THEN
+      IF n.kind = Tree.Sin THEN y := Math.Sin(a.x) ELSE y := Math.Cos(a.x) END;                    (* neither changes by more than its operand *)
+      off := Larger(ABS(a.x - a.low), ABS(a.high - a.x)) * (1.0 + Loose) + Loose * ABS(y) + Tiny; Ends(v, y - off, y + off); Around(v, Unit, 0.0); Clamp(v, -1.0, 1.0);
+      IF (n.kind = Tree.Sin) & (a.low > -3.0) & (a.high < 3.0) THEN Upward(v, NotBelow(a)); Downward(v, NotAbove(a)); v.other := NotZero(a) END;     (* the sign of a *)
+      Rounded(y)
+    ELSIF n.kind = Tree.Tan THEN                       (* cos, which is 0 at the poles, does not change by more than its operand *)
+      IF IsPole(n.child) THEN status := Undefined
+      ELSE
+        y := ABS(Math.Cos(a.x)) * (1.0 - Loose); off := Larger(ABS(a.x - a.low), ABS(a.high - a.x)) * (1.0 + Loose) + Tiny;
+        IF off < y THEN Monotone ELSIF a.exact THEN Anywhere(v) ELSE status := Inexact END; IF status = Ok THEN Rounded(Math.Tan(a.x)) END             (* no fraction but 0 is a pole *)
+      END
+    ELSIF (n.kind = Tree.Asin) OR (n.kind = Tree.Acos) THEN
+      whole := (a.low >= -1.0) & (a.high <= 1.0); IF a.exact THEN q := a.q; IF Rational.Sign(q) < 0 THEN Rational.Negate(q, q) END; whole := Rational.Compare(q, one) <= 0 END;
+      IF ~whole THEN IF a.exact OR (a.low > 1.0) OR (a.high < -1.0) THEN status := Undefined ELSE status := Inexact END
+      ELSE
+        Clamp(a, -1.0, 1.0); IF a.x > 1.0 THEN a.x := 1.0 ELSIF a.x < -1.0 THEN a.x := -1.0 END;
+        IF n.kind = Tree.Asin THEN Monotone; Rounded(Growing(Tree.Asin, a.x))
+        ELSIF a.exact & Rational.Equal(a.q, one) THEN Exactly(zero)
+        ELSE y := Arc(a.x); Ends(v, Arc(a.high), Arc(a.low)); Around(v, Loose, Tiny); Upward(v, TRUE); Rounded(y)
+        END
+      END
+    ELSIF n.kind = Tree.Cosh THEN
+      Ends(v, Hump(a.low), Hump(a.high)); IF ~NotBelow(a) & ~NotAbove(a) THEN v.low := 1.0 END; Around(v, Loose, Tiny); IF v.low < 1.0 THEN v.low := 1.0 END; Rounded(Hump(a.x))
+    ELSE Monotone; IF n.kind = Tree.Tanh THEN Clamp(v, -1.0, 1.0) END; Rounded(Growing(n.kind, a.x))      (* exp, atan, sinh, tanh *)
+    END
+  END
+RETURN status
+END Evaluate;
+
+(** The value of e, if it is a fraction and the rules of Simplify show it.
+    Otherwise the status is Unbound if a variable is left, Undefined if there is
+    certainly no value, and else Inexact. *)
+PROCEDURE Exact*(e: Expression; VAR value: Rational.Number): INTEGER;
+VAR w: Tree.Work; root: Tree.Node; limits: Limits; status: INTEGER; v: Value; none: Rational.Number;
+BEGIN
+  Defaults(limits); Start(w, limits); root := Load(w, e); root := Tree.Simplify(w, root); status := Packed.Status(w);
+  IF status = Ok THEN
+    IF root.kind = Tree.Number THEN value := root.value
+    ELSIF Tree.Has(root, "") THEN status := Unbound
+    ELSE status := Evaluate(w, root, "", none, v); IF status # Undefined THEN status := Inexact END
+    END
+  END;
+  Tree.Free(w, root);
+  Tree.End(w)
+RETURN status
+END Exact;
+
+PROCEDURE ValueAt(e: Expression; name: STRING; at: Rational.Number; VAR y: REAL): INTEGER;
+VAR w: Tree.Work; root: Tree.Node; limits: Limits; status: INTEGER; v: Value; simple: Expression;
+BEGIN
+  Defaults(limits); limits.steps := 1000000; IF SimplifyWithin(e, limits, simple) # Ok THEN simple := e END;                  (* sin(pi) is 0 then. LIMITS.md#steps-before-a-value *)
+  Defaults(limits); Start(w, limits); root := Load(w, simple); status := Packed.Status(w); IF status = Ok THEN status := Evaluate(w, root, name, at, v) END; Tree.Free(w, root); IF status = Ok THEN y := v.x END;
+  Tree.End(w)
+RETURN status
+END ValueAt;
+
+(** About the value of e, which must have no variables. Ok says that e has a value, and
+    Undefined that it certainly has none. Fractions are worked out exactly and rounded once, and what is
+    rounded is kept between two bounds: if these cannot tell on which side of 0 the u in 1/u, log(u) or
+    sqrt(u) lies, or whether tan(u), asin(u) or acos(u) exists, the status is Inexact.
+
+    How near y is to the value is not said. Where nearly everything cancels, y can be nothing but rounding: for
+    sin(2) - 2 sin(1) cos(1), which is 0, it is about 1e-16. Where a part is too small for a REAL and the value need not be,
+    as in log(exp(-1000)/2), the status is Inexact. TooLarge: the value is beyond the REAL numbers, or a part of e as Simplify writes it. *)
+PROCEDURE Real*(e: Expression; VAR y: REAL): INTEGER;
+VAR none: Rational.Number;
+BEGIN
+RETURN ValueAt(e, "", none, y)
+END Real;
+
+(** Real for a formula with one variable, which has the value x, exactly. *)
+PROCEDURE RealAt*(e: Expression; name: STRING; x: REAL; VAR y: REAL): INTEGER;
+VAR at: Rational.Number; status: INTEGER;
+BEGIN
+  IF ~Packed.IsName(name) THEN status := Syntax ELSIF KindOf(name) # 0 THEN status := Reserved
+  ELSIF Rational.FromReal(x, at) # Rational.Ok THEN status := Undefined
+  ELSE status := ValueAt(e, name, at, y)
+  END
+RETURN status
+END RealAt;
+
+(* ---- Polynomials ---- *)
+
+(** The formula as a polynomial. Only +, -, *, whole powers from 0 on, and division by numbers may occur in it. Otherwise the
+    status is NotPolynomial. *)
+PROCEDURE ToPolynomial*(e: Expression; VAR p: Algebra.Polynomial): INTEGER;
+VAR w: Tree.Work; root: Tree.Node; limits: Limits; status, at: INTEGER;
+
+  PROCEDURE IsWholeUp(n: Tree.Node): BOOLEAN;
+  VAR good: BOOLEAN;
+  BEGIN good := n.kind = Tree.Number; IF good THEN good := Rational.IsInteger(n.value) & (Rational.Sign(n.value) >= 0) END
+  RETURN good
+  END IsWholeUp;
+
+  PROCEDURE Fits(n: Tree.Node): BOOLEAN;
+  VAR child: Tree.Node; good: BOOLEAN; x: INTEGER;
+  BEGIN
+    good := (n.kind <= Tree.Variable) OR (n.kind = Tree.Sum) OR (n.kind = Tree.Product);
+    IF n.kind = Tree.Power THEN good := IsWholeUp(n.child.next) & Fits(n.child) OR Tree.Is(n.child.next, -1) & (n.child.kind = Tree.Number) & ~Tree.Is(n.child, 0) ELSIF good THEN child := n.child; WHILE (child # NIL) & Fits(child) DO child := child.next END; good := child = NIL END
+  RETURN good
+  END Fits;
+
+BEGIN
+  Defaults(limits); Start(w, limits); root := Load(w, e); status := Packed.Status(w); IF status = Ok THEN IF Fits(root) THEN status := Algebra.Parse(Written(root), p, at) ELSE status := NotPolynomial END END; Tree.Free(w, root);
+  Tree.End(w)
+RETURN status
+END ToPolynomial;
+
+(** The polynomial as a formula. *)
+PROCEDURE FromPolynomial*(p: Algebra.Polynomial; VAR e: Expression): INTEGER;
+VAR i, at, status: INTEGER;
+BEGIN
+  status := Ok; FOR i := 0 TO Algebra.Variables(p) - 1 DO IF KindOf(Algebra.VariableName(p, i)) # 0 THEN status := Reserved END END;
+  IF status = Ok THEN status := Parse(Algebra.Format(p), e, at) END
+RETURN status
+END FromPolynomial;
+END Numbers.Expression.

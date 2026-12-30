@@ -1,0 +1,90 @@
+MODULE Check;
+(* The arithmetic of Long against that of @oberon/bignum, and the incomplete beta function
+   against a finite sum. *)
+IMPORT L := Long, F := Functions, B := BigNum, Random, Math;
+
+VAR base: B.Integer;      (* 2^30 *)
+
+(* A whole number of so many limbs. Many of them are all zeros or all ones. *)
+PROCEDURE Draw(VAR s: Random.State; count: INTEGER; VAR x: L.Number);
+VAR i, k: INTEGER; t: L.Number;
+BEGIN
+  L.FromInt(0, x);
+  FOR i := 1 TO count DO
+    k := Random.Next(s) MOD 1073741824; CASE Random.Next(s) MOD 4 OF 0: k := 0 | 1: k := 1073741823 | 2, 3: END;
+    IF (i = 1) & (k = 0) THEN k := 1 END; L.Scale(x, 30, x); L.FromInt(k, t); L.Add(x, t, x)
+  END;
+  IF ODD(Random.Next(s)) THEN L.Negate(x) END
+END Draw;
+
+(* The whole part. *)
+PROCEDURE Convert(x: L.Number; VAR r: B.Integer);
+VAR t, u: L.Number; i, k: INTEGER; w: B.Integer;
+BEGIN
+  L.Abs(x, t); B.FromInteger(0, r);
+  IF L.Top(t) > 0 THEN
+    k := L.Top(t); L.Scale(t, -30 * k, t); FOR i := 1 TO k DO L.Scale(t, 30, t); L.FromInt(L.Floor(t), u); L.Subtract(t, u, t); B.Multiply(r, base, r); B.FromInteger(L.Floor(u), w); B.Add(r, w, r) END
+  END;
+  IF L.Sign(x) < 0 THEN B.FromInteger(0, w); B.Subtract(w, r, r) END
+END Convert;
+
+PROCEDURE Same(x: L.Number; want: B.Integer);
+VAR r: B.Integer;
+BEGIN Convert(x, r); ASSERT(B.Compare(r, want) = 0) END Same;
+
+(* Traps at the first difference. *)
+PROCEDURE Arithmetic*(rounds: INTEGER);
+VAR s: Random.State; i, k, old: INTEGER; a, b, r: L.Number; x, y, z: B.Integer;
+BEGIN
+  Random.Seed(s, 1); old := L.Exactly(); B.FromInteger(1073741824, base);
+  FOR i := 1 TO rounds DO
+    Draw(s, 1 + Random.Next(s) MOD 60, a); Draw(s, 1 + Random.Next(s) MOD 60, b); Convert(a, x); Convert(b, y); k := Random.Next(s) MOD 2000000000 + 1;
+    L.Add(a, b, r); B.Add(x, y, z); Same(r, z);
+    L.Subtract(a, b, r); B.Subtract(x, y, z); Same(r, z);
+    L.Multiply(a, b, r); B.Multiply(x, y, z); Same(r, z);
+    L.Divide(r, b, r); Same(r, x); ASSERT(L.Compare(r, a) = 0);
+    L.Abs(a, a); L.Abs(b, b); Convert(a, x); Convert(b, y);      (* bignum rounds a negative quotient down, Long cuts it *)
+    L.Divide(a, b, r); ASSERT(B.Divide(x, y, z) = 0); Same(r, z);
+    L.Times(a, k, r); B.FromInteger(k, y); B.Multiply(x, y, z); Same(r, z);
+    L.Over(a, -k, r); B.FromInteger(-k, y); ASSERT(B.Divide(x, y, z) = 0); Same(r, z);
+    ASSERT(L.Compare(a, b) = -L.Compare(b, a))
+  END;
+  L.Keep(old)
+END Arithmetic;
+PROCEDURE Scaled(VAR s: Random.State; low, high: REAL): REAL;
+BEGIN RETURN Math.Exp(Math.Log(low) + (Math.Log(high) - Math.Log(low)) * (FLT(Random.Next(s) MOD 1000000007) / 1000000007.0)) END Scaled;
+
+(* The upper part at the odds w for a whole a: (1 + w)^-b times the sum of
+   b (b + 1)...(b + j - 1) x^j / j! for j below a. All terms are above 0. *)
+PROCEDURE Upper(a: INTEGER; b, w: L.Number; VAR q: L.Number);
+VAR x, y, t, u, v: L.Number; j: INTEGER;
+BEGIN
+  L.FromInt(1, u); L.Add(u, w, y); L.Divide(w, y, x); L.Copy(u, t); L.Copy(u, q); L.Copy(b, v);
+  FOR j := 1 TO a - 1 DO L.Multiply(t, v, t); L.Multiply(t, x, t); L.Over(t, j, t); L.Add(q, t, q); L.Add(v, u, v) END;
+  L.Ln(y, y); L.Multiply(y, b, y); L.Negate(y); F.SafeExp(y, y); L.Multiply(q, y, q)
+END Upper;
+
+(* x and y agree to 50 digits, or both are below 1e-370. *)
+PROCEDURE Close(x, y: L.Number): BOOLEAN;
+VAR d: L.Number;
+BEGIN L.Subtract(x, y, d) RETURN (L.Sign(d) = 0) OR (L.Exponent(d) < L.Exponent(y) - 166) OR (L.Exponent(y) < -1229) & (L.Exponent(d) < -1229) END Close;
+
+(* A whole parameter below 1000 with one up to 1e100, at the point for a tail down to
+   1e-300 and at places around it. Traps at the first difference. *)
+PROCEDURE Beta*(rounds, seed: INTEGER);
+VAR s: Random.State; i, k, a, old: INTEGER; b, tail: REAL; m, n, w, one, p, q, r: L.Number; upper: BOOLEAN;
+BEGIN
+  Random.Seed(s, seed); L.FromInt(1, one);
+  FOR i := 1 TO rounds DO
+    a := FLOOR(Scaled(s, 1.0, 1000.0)); b := Scaled(s, 0.001, 1.0E+100); IF ODD(seed) THEN b := Scaled(s, 1000.0, 1.0E+12) END; IF seed MOD 4 < 3 THEN a := 1 + a DIV 10 END; tail := Scaled(s, 1.0E-300, 0.9); upper := seed MOD 3 # 0;
+    old := L.Digits(150); L.FromInt(a, m); L.FromReal(b, n); F.InverseOdds(m, n, tail, upper, w); L.Keep(old);
+    old := L.Digits(470); Upper(a, n, w, q); IF ~upper THEN L.Subtract(one, q, q) END; L.FromReal(tail, r); L.Subtract(q, r, q); ASSERT((L.Sign(q) = 0) OR (L.Exponent(q) < L.Exponent(r) - 70));
+    FOR k := -1 TO 1 DO
+      L.FromInt(4 + k, r); L.Multiply(w, r, r); L.Over(r, 4, r); Upper(a, n, r, p); F.OddsParts(m, n, r, q, q); ASSERT(Close(q, p));
+      L.Divide(one, r, r); F.OddsParts(n, m, r, q, r); ASSERT(Close(q, p))      (* the other way round *)
+    END;
+    L.Keep(old)
+  END
+END Beta;
+
+END Check.

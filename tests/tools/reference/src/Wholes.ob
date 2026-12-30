@@ -1,0 +1,254 @@
+MODULE Wholes;
+(* The values of number theory, by the simplest means: trial division by every candidate,
+   and arithmetic of @oberon/bignum. One large prime takes seconds. *)
+IMPORT B := BigNum, L := Long, S := Samples, Math;
+
+CONST
+  Bad* = -987654321987654321;          (* what the tests say for no result *)
+  Greatest = 9223372036854775807;
+  Folding = 1000003;                   (* many values become one: r := r Folding + value *)
+
+TYPE
+  Big = B.Integer;
+  Primes = RECORD n, count: INTEGER; prime, power: ARRAY 64 OF INTEGER END;
+
+VAR zero, one, greatest: Big; kept: Primes; step: ARRAY 8 OF INTEGER;
+
+PROCEDURE Fits(x: Big): INTEGER;      (* x, or Bad *)
+VAR r: INTEGER;
+BEGIN IF B.ToInteger(x, r) # B.Ok THEN r := Bad END RETURN r END Fits;
+
+PROCEDURE Take(VAR n: INTEGER; d: INTEGER; VAR f: Primes);      (* all factors d out of n *)
+BEGIN
+  IF n MOD d = 0 THEN
+    f.prime[f.count] := d; f.power[f.count] := 0; REPEAT n := n DIV d; INC(f.power[f.count]) UNTIL n MOD d # 0; INC(f.count)
+  END
+END Take;
+
+(* The primes that divide n > 0. The candidates are 2, 3, 5 and all without these factors.
+   The last answer is kept. *)
+PROCEDURE Divide(n: INTEGER; VAR f: Primes);
+VAR d, i: INTEGER;
+BEGIN
+  IF kept.n # n THEN
+    kept.n := n; kept.count := 0; Take(n, 2, kept); Take(n, 3, kept); Take(n, 5, kept); d := 7; i := 0;
+    WHILE (d <= 3037000499) & (d * d <= n) DO IF n MOD d = 0 THEN Take(n, d, kept) END; d := d + step[i]; i := (i + 1) MOD 8 END;
+    IF n > 1 THEN kept.prime[kept.count] := n; kept.power[kept.count] := 1; INC(kept.count) END
+  END;
+  f := kept
+END Divide;
+
+PROCEDURE IsPrime*(n: INTEGER): BOOLEAN;
+VAR d, i: INTEGER; yes: BOOLEAN;
+BEGIN
+  yes := (n = 2) OR (n = 3) OR (n = 5) OR (n > 5) & ODD(n) & (n MOD 3 # 0) & (n MOD 5 # 0); d := 7; i := 0;
+  WHILE yes & (d <= 3037000499) & (d * d <= n) DO yes := n MOD d # 0; d := d + step[i]; i := (i + 1) MOD 8 END
+RETURN yes
+END IsPrime;
+
+PROCEDURE Times(a, b, m: Big; VAR r: Big);      (* a b MOD m *)
+VAR t: Big;
+BEGIN B.Multiply(a, b, t); ASSERT(B.Modulo(t, m, r) = B.Ok) END Times;
+
+PROCEDURE Raise(a, k, m: INTEGER): INTEGER;      (* a^k MOD m *)
+VAR r, x, n: Big;
+BEGIN
+  B.FromInteger(m, n); B.FromInteger(a, x); Times(one, one, n, r);
+  WHILE k > 0 DO IF ODD(k) THEN Times(r, x, n, r) END; Times(x, x, n, x); k := k DIV 2 END
+RETURN Fits(r)
+END Raise;
+
+(* The greatest common divisor g, and an x with a x = g modulo b. *)
+PROCEDURE Common(m, n: INTEGER; VAR g, x: Big);
+VAR a, b, u, v, q, r, t: Big;
+BEGIN
+  B.FromInteger(m, a); B.FromInteger(n, b); u := one; v := zero;
+  WHILE B.Sign(b) # 0 DO ASSERT(B.DivMod(a, b, q, r) = B.Ok); a := b; b := r; B.Multiply(q, v, t); B.Subtract(u, t, t); u := v; v := t END;
+  IF B.Sign(a) < 0 THEN B.Negate(a, a); B.Negate(u, u) END; g := a; x := u
+END Common;
+
+PROCEDURE LCM(m, n: INTEGER; VAR r: Big);
+VAR a, b, g, x: Big;
+BEGIN
+  r := zero;
+  IF (m # 0) & (n # 0) THEN Common(m, n, g, x); B.FromInteger(m, a); B.FromInteger(n, b); B.Multiply(a, b, r); B.Abs(r, r); ASSERT(B.Divide(r, g, r) = B.Ok) END
+END LCM;
+
+PROCEDURE Inverse(a, m: INTEGER): INTEGER;
+VAR r: INTEGER; g, x, n: Big;
+BEGIN
+  r := Bad;
+  IF m > 0 THEN Common(a, m, g, x); IF B.Compare(g, one) = 0 THEN B.FromInteger(m, n); Times(x, one, n, x); r := Fits(x) END END
+RETURN r
+END Inverse;
+
+(* By the criterion of Euler for each odd prime of n, and a table for 2 and for the sign. *)
+PROCEDURE Jacobi(a, n: INTEGER): INTEGER;
+VAR r, i, j, s: INTEGER; f: Primes;
+BEGIN
+  r := 1;
+  IF n = 0 THEN r := ORD((a = 1) OR (a = -1))
+  ELSE
+    IF (n < 0) & (a < 0) THEN r := -1 END;
+    IF n < -Greatest THEN f.count := 1; f.prime[0] := 2; f.power[0] := 63 ELSE Divide(ABS(n), f) END;
+    FOR i := 0 TO f.count - 1 DO
+      IF f.prime[i] = 2 THEN IF ~ODD(a) THEN s := 0 ELSIF (a MOD 8 = 1) OR (a MOD 8 = 7) THEN s := 1 ELSE s := -1 END
+      ELSE s := Raise(a, f.prime[i] DIV 2, f.prime[i]); IF s > 1 THEN ASSERT(s = f.prime[i] - 1); s := -1 END
+      END;
+      FOR j := 1 TO f.power[i] DO r := r * s END
+    END
+  END
+RETURN r
+END Jacobi;
+
+(* base^exponent, or something beyond 2^64 with the same sign. *)
+PROCEDURE Power(base, exponent: INTEGER; VAR r: Big);
+VAR b: Big; i: INTEGER;
+BEGIN
+  r := one; B.FromInteger(base, b);
+  IF (base >= -1) & (base <= 1) THEN IF exponent > 0 THEN r := b; IF ~ODD(exponent) THEN B.Abs(r, r) END END
+  ELSE i := 0; WHILE (i < exponent) & ((B.BitLength(r) < 66) OR (ODD(i) # ODD(exponent))) DO B.Multiply(r, b, r); INC(i) END
+  END
+END Power;
+
+PROCEDURE Root(n, degree: INTEGER): INTEGER;
+VAR low, high, middle: INTEGER; p, x: Big;
+BEGIN
+  IF (degree < 1) OR (n < 0) & ~ODD(degree) THEN low := Bad
+  ELSIF degree = 1 THEN low := n
+  ELSE
+    low := -4000000000; high := 4000000000; IF ~ODD(degree) THEN low := 0 END; B.FromInteger(n, x);
+    WHILE high - low > 1 DO middle := (low + high) DIV 2; Power(middle, degree, p); IF B.Compare(p, x) <= 0 THEN low := middle ELSE high := middle END END
+  END
+RETURN low
+END Root;
+
+PROCEDURE Fold(VAR r: Big; value: INTEGER);
+VAR t: Big;
+BEGIN B.FromInteger(Folding, t); B.Multiply(r, t, r); B.FromInteger(value, t); B.Add(r, t, r); ASSERT(B.Modulo(r, greatest, r) = B.Ok) END Fold;
+
+PROCEDURE OfDivisors(k, n: INTEGER): INTEGER;
+VAR f: Primes; i, j, m, count, r: INTEGER; sum, t, u, p: Big; list: ARRAY 512 OF INTEGER;
+BEGIN
+  IF n < 1 THEN r := 0; IF (k = 12) OR (k = 16) OR (k = 17) THEN r := Bad END
+  ELSE
+    Divide(n, f); r := 1; sum := zero;
+    CASE k OF
+      12: FOR i := 0 TO f.count - 1 DO Fold(sum, f.prime[i] + f.power[i]) END; r := Fits(sum)
+    | 13: r := n; FOR i := 0 TO f.count - 1 DO r := r - r DIV f.prime[i] END
+    | 14: FOR i := 0 TO f.count - 1 DO IF f.power[i] > 1 THEN r := 0 ELSE r := -r END END
+    | 15: FOR i := 0 TO f.count - 1 DO r := r * (f.power[i] + 1) END
+    | 16:
+        sum := one;
+        FOR i := 0 TO f.count - 1 DO
+          B.FromInteger(f.prime[i], p); t := one; u := one; FOR j := 1 TO f.power[i] DO B.Multiply(u, p, u); B.Add(t, u, t) END; B.Multiply(sum, t, sum)
+        END;
+        r := Fits(sum)
+    | 17:
+        list[0] := 1; count := 1; FOR i := 0 TO f.count - 1 DO r := r * (f.power[i] + 1) END;
+        IF r > 512 THEN f.count := 0; r := Bad END;      (* the list of the tests is full *)
+        FOR i := 0 TO f.count - 1 DO m := count; FOR j := 1 TO f.power[i] * m DO list[count] := list[count - m] * f.prime[i]; INC(count) END END;
+        FOR i := 1 TO count - 1 DO r := list[i]; j := i; WHILE (j > 0) & (list[j - 1] > r) DO list[j] := list[j - 1]; DEC(j) END; list[j] := r END;
+        FOR i := 0 TO count - 1 DO Fold(sum, list[i]) END; IF r # Bad THEN r := Fits(sum) END
+    END
+  END
+RETURN r
+END OfDivisors;
+
+(* x or the modulus for two congruences, whose remainders are the second sample. *)
+PROCEDURE Remainder(modulus: BOOLEAN): INTEGER;
+VAR r, m, n: INTEGER; all, g, x, d, q, rest, start: Big;
+BEGIN
+  m := FLOOR(S.first[0]); n := FLOOR(S.first[1]); r := Bad;
+  IF (m > 0) & (n > 0) THEN
+    LCM(m, n, all); Common(m, n, g, x); B.FromInteger(FLOOR(S.second[1]), d); B.FromInteger(FLOOR(S.second[0]), start); B.Subtract(d, start, d); ASSERT(B.DivMod(d, g, q, rest) = B.Ok);
+    IF (B.Sign(rest) = 0) & (B.Compare(all, greatest) <= 0) THEN
+      IF modulus THEN r := Fits(all) ELSE B.Multiply(q, x, q); B.FromInteger(m, d); B.Multiply(q, d, q); B.Add(q, start, q); ASSERT(B.Modulo(q, all, q) = B.Ok); r := Fits(q) END
+    END
+  END
+RETURN r
+END Remainder;
+
+(* n (n - 1) ... (n - k + 1) / k!, or for from = 0 just k!. *)
+PROCEDURE Product(from, k: INTEGER): INTEGER;
+VAR r, t: Big; i: INTEGER;
+BEGIN
+  r := one; i := 1;
+  WHILE (i <= k) & (B.Compare(r, greatest) <= 0) DO
+    IF from = 0 THEN B.FromInteger(i, t); B.Multiply(r, t, r)
+    ELSE B.FromInteger(from - k + i, t); B.Multiply(r, t, r); B.FromInteger(i, t); ASSERT(B.Divide(r, t, r) = B.Ok)
+    END;
+    INC(i)
+  END
+RETURN Fits(r)
+END Product;
+
+(* Question k as in Whole of tests/integers. *)
+PROCEDURE Value*(k, a, b, c: INTEGER): INTEGER;
+VAR r: INTEGER; g, x, y: Big;
+BEGIN
+  r := Bad;
+  CASE k OF
+    0: Common(a, b, g, x); r := Fits(g)
+  | 1: LCM(a, b, g); r := Fits(g)
+  | 4, 5: IF c > 0 THEN B.FromInteger(a, x); B.FromInteger(b, y); IF k = 4 THEN B.Multiply(x, y, x) ELSE B.Add(x, y, x) END; B.FromInteger(c, y); Times(x, one, y, x); r := Fits(x) END
+  | 6: IF c > 0 THEN IF b < 0 THEN a := Inverse(a, c) END; IF a # Bad THEN r := Raise(a, ABS(b), c) END END
+  | 7: r := Inverse(a, b)
+  | 8: r := Jacobi(a, b)
+  | 9: r := ORD(IsPrime(a))
+  | 10: r := Math.Max(a, 1); REPEAT IF r = Greatest THEN r := Bad ELSE INC(r) END UNTIL (r = Bad) OR IsPrime(r)
+  | 11: IF a > 2 THEN r := a; REPEAT DEC(r) UNTIL IsPrime(r) END
+  | 12, 13, 14, 15, 16, 17: r := OfDivisors(k, a)
+  | 18: IF b >= 0 THEN Power(a, b, x); r := Fits(x) END
+  | 19: r := Root(a, b)
+  | 20: r := 0; IF a >= 0 THEN Power(Root(a, 2), 2, x); B.FromInteger(a, y); r := ORD(B.Compare(x, y) = 0) END
+  | 21: IF a >= 0 THEN r := Product(0, a) END
+  | 22: IF a >= 0 THEN IF (b < 0) OR (b > a) THEN r := 0 ELSIF (b = 0) OR (b = a) THEN r := 1 ELSE r := Product(a, Math.Min(b, a - b)) END END
+  | 23, 24: r := Remainder(k = 24)
+  END
+RETURN r
+END Value;
+
+(* How often step fits into gap, up to room. *)
+PROCEDURE Often(gap, step: L.Number; room: INTEGER): INTEGER;
+VAR k, high, middle: INTEGER; t: L.Number;
+BEGIN
+  k := 0; high := room;
+  WHILE k < high DO middle := high - (high - k) DIV 2; L.Times(step, middle, t); IF L.Compare(t, gap) <= 0 THEN k := middle ELSE high := middle - 1 END END
+RETURN k
+END Often;
+
+PROCEDURE AddTimes(VAR p: Big; q: Big; k: INTEGER);      (* p := p + k q *)
+VAR t: Big;
+BEGIN B.FromInteger(k, t); B.Multiply(t, q, t); B.Add(p, t, p) END AddTimes;
+
+(* The fraction nearest to x with a denominator up to largest: walk down the tree of Stern
+   and Brocot, many equal steps at once, to the two neighbours of x and take the nearer. *)
+PROCEDURE Nearest*(x: REAL; largest: INTEGER; below: BOOLEAN): INTEGER;
+VAR y, t, whole, a, b, c, d: L.Number; r, k, q0, q1, old: INTEGER; p0, p1: Big; done: BOOLEAN;
+BEGIN
+  r := Bad;
+  IF Math.IsFinite(x) & (largest >= 1) & (ABS(x) < 4611686018427387904.0) THEN
+    old := L.Exactly(); L.FromReal(ABS(x), y); L.FromInt(FLOOR(ABS(x)), whole); L.Subtract(y, whole, y);
+    (* p0 / q0 <= y < p1 / q1, with a = q0 y - p0 and b = p1 - q1 y *)
+    p0 := zero; q0 := 1; p1 := one; q1 := 1; L.Copy(y, a); L.FromInt(1, b); L.Subtract(b, y, b); done := FALSE;
+    WHILE ~done & (L.Sign(a) > 0) DO
+      k := Often(a, b, (largest - q0) DIV q1); done := k = 0;
+      IF k > 0 THEN L.Times(b, k, t); L.Subtract(a, t, a); q0 := q0 + k * q1; AddTimes(p0, p1, k) END;
+      IF L.Sign(a) > 0 THEN
+        k := Often(b, a, (largest - q1) DIV q0); L.Times(a, k, t); IF L.Compare(t, b) = 0 THEN DEC(k); L.Subtract(t, a, t) END;      (* stay above y *)
+        IF k > 0 THEN done := FALSE; L.Subtract(b, t, b); q1 := q1 + k * q0; AddTimes(p1, p0, k) END
+      END
+    END;
+    L.Times(a, q1, c); L.Times(b, q0, d); k := L.Compare(c, d);      (* a / q0 against b / q1 *)
+    IF (k > 0) OR (k = 0) & (q1 < q0) THEN p0 := p1; q0 := q1 END;
+    B.FromInteger(q0, p1); AddTimes(p0, p1, FLOOR(ABS(x))); IF x < 0.0 THEN B.Negate(p0, p0) END;
+    r := Fits(p0); IF below & (r # Bad) THEN r := q0 END; L.Keep(old)
+  END
+RETURN r
+END Nearest;
+
+BEGIN
+  B.FromInteger(0, zero); B.FromInteger(1, one); B.FromInteger(Greatest, greatest); kept.n := 0;
+  step[0] := 4; step[1] := 2; step[2] := 4; step[3] := 2; step[4] := 4; step[5] := 6; step[6] := 2; step[7] := 6
+END Wholes.

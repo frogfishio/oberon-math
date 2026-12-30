@@ -1,0 +1,408 @@
+(** Polynomials with real coefficients: values, products, division, and all
+   roots with a bound for the error of each.
+
+   A polynomial is a vector, a matrix with one column. Element k belongs to x^k,
+   so "6; -5; 1" is 6 - 5 x + x^2. That is the order FFT.Convolve multiplies in.
+   Zeros at the end do not count. A vector without elements, or with zeros only,
+   is the polynomial 0.
+
+   Values, quotients and roots are computed with about 32 digits. For exact fractions,
+   more variables, factors or common divisors use Numbers.Algebra. *)
+MODULE Numbers.Polynomial;
+IMPORT Math, Grid := Numbers.Internal.Grid, N := Numbers, M := Numbers.Matrix, FFT := Numbers.FFT, W := Numbers.Internal.Wide, Z := Numbers.Complex, Store := Numbers.Internal.Store, Mistake := Numbers.Internal.Mistake, Lines := Numbers.Internal.Lines;
+
+CONST
+  (** The result is there, with the accuracy that the call promises. *)
+  Ok* = M.Ok;
+  (** A coefficient, or a root, passes the largest REAL or the range the call can work in. *)
+  TooLarge* = M.TooLarge;
+  (** An operand holds a NaN or an infinity. *)
+  NotFinite* = M.NotFinite;
+  (** Divide: the divisor is the polynomial 0. Roots: every number is a root of 0. *)
+  Undefined* = M.Undefined;
+  (** Roots: the iteration did not end within its limit, or an error could not be bounded. *)
+  NotSettled* = M.NotSettled;
+  (** The system refuses the memory that the work would take. Nothing was changed. On macOS this cannot always be told before. *)
+  NoMemory* = M.NoMemory;
+
+  Infinity = N.Infinity;
+  Faint = 7.888609052210118E-31;        (* 2^-100 *)
+  Ln2 = 0.6931471805599453;
+  Pi = 3.141592653589793;
+  MaxSweeps = 500;  (* LIMITS.md#sweeps-for-roots *)
+
+TYPE
+  Pair = RECORD re, im: W.Real END;
+  (* v * 2^n, where the rounding is relative to size * 2^n *)
+  Value = RECORD v: Pair; size: REAL; n: INTEGER END;
+
+PROCEDURE NeedVector(call: STRING; p: M.Matrix);
+BEGIN IF (M.Columns(p) # 1) & (M.Rows(p) > 0) THEN Mistake.Stop(call, "a polynomial has 1 column, not the size " + M.Shape(p)) END END NeedVector;
+
+(** The highest power whose coefficient is not 0, or -1 for the polynomial 0. *)
+PROCEDURE Degree*(p: M.Matrix): INTEGER;
+VAR n: INTEGER; found: BOOLEAN;
+BEGIN
+  NeedVector("Polynomial.Degree", p); n := M.Rows(p); found := FALSE;
+  WHILE ~found & (n > 0) DO IF M.Item(p, n - 1) = 0.0 THEN DEC(n) ELSE found := TRUE END END
+RETURN n - 1
+END Degree;
+
+(* The first count coefficients in a line of its own, as at least one. *)
+PROCEDURE Fetch(p: M.Matrix; count: INTEGER; VAR g: Grid.Grid);
+VAR k: INTEGER;
+BEGIN Grid.Open(g, 1, Math.Max(1, count)); FOR k := 0 TO count - 1 DO Grid.Put(g, 0, k, M.Item(p, k)) END END Fetch;
+
+(* ---- Arithmetic with a scale apart ---- *)
+
+PROCEDURE Hypotenuse(x, y: REAL): REAL;
+VAR t: REAL;
+BEGIN
+  x := ABS(x); y := ABS(y); IF x < y THEN t := x; x := y; y := t END;
+  IF x > 0.0 THEN t := y / x; x := x * Math.Sqrt(1.0 + t * t) END
+RETURN x
+END Hypotenuse;
+
+PROCEDURE Magnitude(a: Pair): REAL;
+RETURN Hypotenuse(a.re.hi, a.im.hi)
+END Magnitude;
+
+PROCEDURE ScalePair(VAR a: Pair; n: INTEGER);
+BEGIN
+  IF n < -1000 THEN W.Set(0.0, 0.0, a.re); a.im := a.re ELSIF n # 0 THEN W.Scale(a.re, n); W.Scale(a.im, n) END  (* LIMITS.md#parts-too-small-to-count *)
+END ScalePair;
+
+PROCEDURE Times(a, b: Pair; VAR r: Pair);
+VAR p, q, s, t: W.Real;
+BEGIN
+  W.Multiply(a.re, b.re, p); W.Multiply(a.im, b.im, q); W.Multiply(a.re, b.im, s); W.Multiply(a.im, b.re, t);
+  W.Subtract(p, q, r.re); W.Add(s, t, r.im)
+END Times;
+
+(* a / b for magnitudes near 1 *)
+PROCEDURE Over(a, b: Pair; VAR r: Pair);
+VAR c, t: Pair; d, e: W.Real;
+BEGIN
+  W.Multiply(b.re, b.re, d); W.Multiply(b.im, b.im, e); W.Add(d, e, d);
+  c := b; W.Negate(c.im, c.im); Times(a, c, t); W.Divide(t.re, d, r.re); W.Divide(t.im, d, r.im)
+END Over;
+
+(* Bring the size between 1/2 and 4. *)
+PROCEDURE Normal(VAR a: Value);
+VAR k: INTEGER;
+BEGIN
+  IF a.size = 0.0 THEN a.n := 0
+  ELSE k := Lines.Exponent(a.size); IF ABS(k) > 0 THEN ScalePair(a.v, -k); PACK(a.size, -k); INC(a.n, k) END
+  END
+END Normal;
+
+PROCEDURE FromPair(v: Pair; VAR a: Value);
+BEGIN a.v := v; a.size := Magnitude(v); a.n := 0; Normal(a) END FromPair;
+
+PROCEDURE Product(a, b: Value; VAR r: Value);
+VAR v: Pair;
+BEGIN Times(a.v, b.v, v); r.v := v; r.size := a.size * b.size; r.n := a.n + b.n; Normal(r) END Product;
+
+PROCEDURE Sum(a, b: Value; VAR r: Value);
+VAR x, y: Value; k: INTEGER;
+BEGIN
+  IF (b.size = 0.0) OR (a.size # 0.0) & (a.n >= b.n) THEN x := a; y := b ELSE x := b; y := a END;
+  IF y.size # 0.0 THEN
+    k := y.n - x.n; ScalePair(y.v, k); IF k < -1000 THEN y.size := 0.0 ELSE PACK(y.size, k) END;
+    W.Add(x.v.re, y.v.re, x.v.re); W.Add(x.v.im, y.v.im, x.v.im); x.size := x.size + y.size
+  END;
+  r := x; Normal(r)
+END Sum;
+
+(* ---- Values ---- *)
+
+(* p := the polynomial in line 0 of g, up to the power n, at z. q := its derivative. *)
+PROCEDURE Horner(g: Grid.Grid; n: INTEGER; z: Value; VAR p, q: Value);
+VAR k: INTEGER; c: Value; v: Pair;
+BEGIN
+  W.Set(0.0, 0.0, v.re); v.im := v.re; FromPair(v, p); q := p;
+  FOR k := n TO 0 BY -1 DO
+    Product(q, z, q); Sum(q, p, q); Product(p, z, p); W.Set(Grid.Get(g, 0, k), 0.0, v.re); FromPair(v, c); Sum(p, c, p)
+  END
+END Horner;
+
+PROCEDURE At(p: M.Matrix; z: Z.Complex; VAR r: Z.Complex);
+VAR g: Grid.Grid; k: INTEGER; v: Pair; x, y, d: Value; t, c: Z.Complex;
+BEGIN
+  IF M.IsFinite(p) & Z.IsFinite(z) THEN
+    Fetch(p, M.Rows(p), g); DEFER Grid.Close(g);
+    W.Set(z.re, 0.0, v.re); W.Set(z.im, 0.0, v.im); FromPair(v, x); Horner(g, M.Rows(p) - 1, x, y, d);
+    Z.Set(W.Round(y.v.re, y.n), W.Round(y.v.im, y.n), r)
+  ELSE
+    Z.Set(0.0, 0.0, t); FOR k := M.Rows(p) - 1 TO 0 BY -1 DO Z.Multiply(t, z, t); Z.Set(M.Item(p, k), 0.0, c); Z.Add(t, c, t) END; r := t
+  END
+END At;
+
+(** The value at x. The error is at most 2^-52 of the value plus
+   n * 2^-100 * the sum of |p[k] x^k|, for n coefficients. *)
+PROCEDURE Evaluate*(p: M.Matrix; x: REAL): REAL;
+VAR z: Z.Complex;
+BEGIN NeedVector("Polynomial.Evaluate", p); Z.Set(x, 0.0, z); At(p, z, z)
+RETURN z.re
+END Evaluate;
+
+(** The same at a complex number, for each part of the value. *)
+PROCEDURE EvaluateAt*(p: M.Matrix; z: Z.Complex; VAR r: Z.Complex);
+BEGIN NeedVector("Polynomial.EvaluateAt", p); At(p, z, r) END EvaluateAt;
+
+(** The derivative of p. That of a constant is the polynomial 0, a vector with one element. *)
+PROCEDURE Derivative*(p: M.Matrix; VAR r: M.Matrix);
+VAR k: INTEGER; t: M.Matrix;
+BEGIN
+  NeedVector("Polynomial.Derivative", p); M.Zero(Math.Max(1, M.Rows(p) - 1), 1, t);
+  FOR k := 1 TO M.Rows(p) - 1 DO M.SetItem(t, k - 1, FLT(k) * M.Item(p, k)) END; r := t
+END Derivative;
+
+(** The polynomial with the derivative p and the value 0 at 0. *)
+PROCEDURE Integral*(p: M.Matrix; VAR r: M.Matrix);
+VAR k: INTEGER; t: M.Matrix;
+BEGIN
+  NeedVector("Polynomial.Integral", p); M.Zero(M.Rows(p) + 1, 1, t);
+  FOR k := 0 TO M.Rows(p) - 1 DO M.SetItem(t, k + 1, M.Item(p, k) / FLT(k + 1)) END; r := t
+END Integral;
+
+(** p + q, for vectors of any two lengths. A vector stands for the polynomial 0 if it has no elements. *)
+PROCEDURE Add*(p, q: M.Matrix; VAR r: M.Matrix);
+VAR k: INTEGER; x: REAL; t: M.Matrix;
+BEGIN
+  NeedVector("Polynomial.Add", p); NeedVector("Polynomial.Add", q); M.Zero(Math.Max(M.Rows(p), M.Rows(q)), 1, t);
+  FOR k := 0 TO M.Rows(t) - 1 DO
+    x := 0.0; IF k < M.Rows(p) THEN x := M.Item(p, k) END; IF k < M.Rows(q) THEN x := x + M.Item(q, k) END; M.SetItem(t, k, x)
+  END;
+  r := t
+END Add;
+
+(** The product, with the accuracy and the statuses of FFT.Convolve: exact for
+   whole coefficients of moderate size. *)
+PROCEDURE Multiply*(p, q: M.Matrix; VAR r: M.Matrix): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  NeedVector("Polynomial.Multiply", p); NeedVector("Polynomial.Multiply", q); status := Ok;
+  IF (M.Rows(p) = 0) OR (M.Rows(q) = 0) THEN M.Zero(1, 1, r) ELSE status := FFT.Convolve(p, q, r) END
+RETURN status
+END Multiply;
+
+(** p = quotient * q + remainder, with a remainder of lower degree than q. Both have at least one element. Undefined if q is 0, TooLarge if a
+    coefficient passes the largest REAL. On failure quotient and remainder stay as they were.
+
+    The time grows with the product of the lengths of quotient and q: degree 4,000 by 2,000 takes about a second, twice both four times that. *)
+PROCEDURE Divide*(p, q: M.Matrix; VAR quotient, remainder: M.Matrix): INTEGER;
+VAR a, low, b, c: Grid.Grid; i, k, m, n, shift, other, status: INTEGER; x, y, z, t: W.Real; u, v: M.Matrix;
+BEGIN
+  NeedVector("Polynomial.Divide", p); NeedVector("Polynomial.Divide", q);
+  status := Store.Check(p, 24); IF status = Ok THEN status := Store.Check(q, 24) END;
+  IF status # Ok THEN (* that is the answer *)
+  ELSE
+    m := Degree(p); n := Degree(q);
+    IF n < 0 THEN status := Undefined
+    ELSE
+      Fetch(p, m + 1, a); DEFER Grid.Close(a); Fetch(q, n + 1, b); DEFER Grid.Close(b);
+      Grid.Open(low, 1, a.size); DEFER Grid.Close(low); 
+      shift := 0; IF m >= 0 THEN shift := Lines.Exponent(Grid.Largest(a, 0, 0)); Lines.ScaleLine(a, 0, -shift) END;
+      other := Lines.Exponent(Grid.Largest(b, 0, 0)); Lines.ScaleLine(b, 0, -other);
+      Grid.Open(c, 1, Math.Max(1, m - n + 1)); DEFER Grid.Close(c); W.Set(Grid.Get(b, 0, n), 0.0, y);
+      FOR k := m - n TO 0 BY -1 DO
+        W.Set(Grid.Get(a, 0, n + k), Grid.Get(low, 0, n + k), x); W.Divide(x, y, x); Grid.Put(c, 0, k, x.hi + x.lo);
+        FOR i := 0 TO n - 1 DO
+          W.MultiplyReal(x, -Grid.Get(b, 0, i), t); W.Set(Grid.Get(a, 0, i + k), Grid.Get(low, 0, i + k), z); W.Add(z, t, t);
+          Grid.Put(a, 0, i + k, t.hi); Grid.Put(low, 0, i + k, t.lo)
+        END
+      END;
+      Lines.ScaleLine(c, 0, shift - other); Store.Save(c, TRUE, u); M.Zero(Math.Max(1, n), 1, v); Lines.ScaleLine(a, 0, shift); Lines.ScaleLine(low, 0, shift);
+      FOR k := 0 TO Math.Min(m, n - 1) DO M.SetItem(v, k, Grid.Get(a, 0, k) + Grid.Get(low, 0, k)) END;
+      IF M.IsFinite(u) & M.IsFinite(v) THEN quotient := u; remainder := v ELSE status := TooLarge END
+    END
+  END
+RETURN status
+END Divide;
+
+(* ---- Roots ---- *)
+
+PROCEDURE TakeRoot(g: Grid.Grid; k: INTEGER; VAR z: Pair);
+BEGIN W.Set(Grid.Get(g, 0, k), Grid.Get(g, 1, k), z.re); W.Set(Grid.Get(g, 2, k), Grid.Get(g, 3, k), z.im) END TakeRoot;
+
+PROCEDURE GiveRoot(VAR g: Grid.Grid; k: INTEGER; z: Pair);
+BEGIN Grid.Put(g, 0, k, z.re.hi); Grid.Put(g, 1, k, z.re.lo); Grid.Put(g, 2, k, z.im.hi); Grid.Put(g, 3, k, z.im.lo) END GiveRoot;
+
+(* First guesses on circles. Their radii come from the upper hull of the points
+   (k, log |c[k]|), as Bini proposed. FALSE if a radius is beyond 2^1000 or
+   below 2^-1000. c[0] and c[n] are not 0. *)
+PROCEDURE Guess(c: Grid.Grid; n: INTEGER; VAR z: Grid.Grid): BOOLEAN;
+VAR h: Grid.Grid; i, j, k, best, e: INTEGER; x, steepest, slope, angle: REAL; fits: BOOLEAN; v: Pair;
+BEGIN
+  Grid.Open(h, 1, n + 1); DEFER Grid.Close(h); fits := TRUE;
+  FOR k := 0 TO n DO
+    x := ABS(Grid.Get(c, 0, k)); IF x = 0.0 THEN x := -1.0E+6 ELSE UNPK(x, e); x := FLT(e) + Math.Log(x) / Ln2 END; Grid.Put(h, 0, k, x)
+  END;
+  i := 0;
+  WHILE i < n DO
+    best := i + 1; steepest := -1.0E+300;
+    FOR j := i + 1 TO n DO
+      slope := (Grid.Get(h, 0, j) - Grid.Get(h, 0, i)) / FLT(j - i); IF slope >= steepest THEN steepest := slope; best := j END
+    END;
+    IF ABS(steepest) > 1000.0 THEN fits := FALSE  (* LIMITS.md#staying-inside-the-reals *)
+    ELSE
+      e := FLOOR(-steepest); x := Math.Exp((-steepest - FLT(e)) * Ln2); PACK(x, e);
+      FOR k := i TO best - 1 DO
+        angle := 2.0 * Pi * FLT(k - i) / FLT(best - i) + 2.0 * Pi * FLT(i) / FLT(n) + 0.7;
+        W.Set(x * Math.Cos(angle), 0.0, v.re); W.Set(x * Math.Sin(angle), 0.0, v.im); GiveRoot(z, k, v)
+      END
+    END;
+    i := best
+  END
+RETURN fits
+END Guess;
+
+(* The rounding in the value p of a polynomial of the power n: |p| counts as 0
+   below it. *)
+PROCEDURE Rounding(p: Value; n: INTEGER): REAL;
+RETURN FLT(n + 1) * Faint * p.size
+END Rounding;
+
+(* Move all roots towards their places at once (Ehrlich and Aberth), until each
+   value is only rounding. *)
+PROCEDURE Approach(c: Grid.Grid; n: INTEGER; VAR z: Grid.Grid): BOOLEAN;
+VAR settled: Grid.Grid; i, j, k, left, sweeps, m: INTEGER; v, w: Pair; one, x, p, q, s, d: Value;
+BEGIN
+  Grid.Open(settled, 1, n); DEFER Grid.Close(settled); left := n; sweeps := 0; W.Set(1.0, 0.0, v.re); W.Set(0.0, 0.0, v.im); FromPair(v, one);
+  WHILE (left > 0) & (sweeps < MaxSweeps) DO
+    INC(sweeps);
+    FOR i := 0 TO n - 1 DO
+      IF Grid.Get(settled, 0, i) = 0.0 THEN
+        TakeRoot(z, i, v); FromPair(v, x); Horner(c, n, x, p, q);
+        IF Magnitude(p.v) <= Rounding(p, n) THEN Grid.Put(settled, 0, i, 1.0); DEC(left)
+        ELSE
+          (* step = p / (q - p * sum of 1 / (x - other)) *)
+          W.Set(0.0, 0.0, w.re); w.im := w.re; FromPair(w, s);
+          FOR j := 0 TO n - 1 DO
+            IF j # i THEN
+              TakeRoot(z, j, w); W.Subtract(v.re, w.re, w.re); W.Subtract(v.im, w.im, w.im); FromPair(w, d);
+              IF Magnitude(d.v) # 0.0 THEN m := d.n; Over(one.v, d.v, w); FromPair(w, d); DEC(d.n, m); Sum(s, d, s) END
+            END
+          END;
+          Product(p, s, s); W.Negate(s.v.re, s.v.re); W.Negate(s.v.im, s.v.im); Sum(q, s, d); m := d.n; FromPair(d.v, d); INC(d.n, m);
+          IF d.size = 0.0 THEN W.MultiplyReal(v.re, 1.001, v.re); W.MultiplyReal(v.im, 0.998, v.im)     (* a stationary place: step aside *)
+          ELSE
+            m := p.n - d.n; Over(p.v, d.v, w); FromPair(w, d); INC(d.n, m); W.Negate(d.v.re, d.v.re); W.Negate(d.v.im, d.v.im);
+            Sum(x, d, x); w := x.v; IF ABS(x.n) < 1010 THEN ScalePair(w, x.n); v := w END  (* LIMITS.md#staying-inside-the-reals *)
+          END;
+          GiveRoot(z, i, v)
+        END
+      END
+    END
+  END
+RETURN left = 0
+END Approach;
+
+(* The radius of a disc round root i, so that all n discs together hold all
+   roots, and a group of them apart from the others as many as it has discs
+   (Smith). It is n |p(z)| / |c[n]| / the product of the distances to the other
+   roots, with the rounding of p(z) added. *)
+PROCEDURE Radius(c: Grid.Grid; n, i: INTEGER; z: Grid.Grid): REAL;
+VAR j, k, e: INTEGER; x, y: REAL; v, w: Pair; at, p, q: Value;
+BEGIN
+  TakeRoot(z, i, v); FromPair(v, at); Horner(c, n, at, p, q); x := (Magnitude(p.v) + Rounding(p, n)) * FLT(n) * 1.0001; e := p.n;
+  y := ABS(Grid.Get(c, 0, n)); UNPK(y, k); x := x / y; DEC(e, k);
+  FOR j := 0 TO n - 1 DO
+    IF j # i THEN
+      TakeRoot(z, j, w); W.Subtract(v.re, w.re, w.re); W.Subtract(v.im, w.im, w.im); y := Magnitude(w);
+      IF y = 0.0 THEN x := Infinity ELSIF x < Infinity THEN UNPK(y, k); x := x / y; DEC(e, k); UNPK(x, k); INC(e, k) END
+    END
+  END;
+  IF x < Infinity THEN IF e > 1020 THEN x := Infinity ELSE PACK(x, Math.Max(e, -1070)) END END  (* LIMITS.md#staying-inside-the-reals *)
+RETURN x
+END Radius;
+
+(* The coefficients are real, so roots are real or come in pairs. Make that so
+   for the approximations: each root and the one nearest to its conjugate become
+   exact conjugates, or a real number if that is the root itself. The way that a
+   root moves is added to its error. *)
+PROCEDURE PairUp(n: INTEGER; VAR z, error: Grid.Grid);
+VAR done: Grid.Grid; i, j, best: INTEGER; v, w: Pair; least, d: REAL;
+
+  PROCEDURE Move(k: INTEGER; to: Pair);
+  VAR from: Pair;
+  BEGIN
+    TakeRoot(z, k, from); W.Subtract(to.re, from.re, from.re); W.Subtract(to.im, from.im, from.im);
+    Grid.Put(error, 0, k, Grid.Get(error, 0, k) + 1.0000001 * Magnitude(from)); GiveRoot(z, k, to); Grid.Put(done, 0, k, 1.0)
+  END Move;
+
+BEGIN
+  Grid.Open(done, 1, n); DEFER Grid.Close(done);
+  FOR i := 0 TO n - 1 DO
+    IF Grid.Get(done, 0, i) = 0.0 THEN
+      TakeRoot(z, i, v); least := 2.0 * ABS(v.im.hi); best := i;
+      FOR j := i + 1 TO n - 1 DO
+        IF Grid.Get(done, 0, j) = 0.0 THEN
+          TakeRoot(z, j, w); W.Subtract(w.re, v.re, w.re); W.Add(w.im, v.im, w.im); d := Magnitude(w); IF d < least THEN least := d; best := j END
+        END
+      END;
+      IF best = i THEN W.Set(0.0, 0.0, v.im); Move(i, v)
+      ELSE
+        TakeRoot(z, best, w); W.Add(v.re, w.re, v.re); W.Scale(v.re, -1); W.Subtract(v.im, w.im, v.im); W.Scale(v.im, -1);
+        Move(i, v); W.Negate(v.im, v.im); Move(best, v)
+      END
+    END
+  END
+END PairUp;
+
+PROCEDURE Before(z: Grid.Grid; x, y: REAL; k: INTEGER): BOOLEAN;
+RETURN (x < Grid.Get(z, 0, k)) OR (x = Grid.Get(z, 0, k)) & (y < Grid.Get(z, 2, k))  (* LIMITS.md#counts-of-the-method *)
+END Before;
+
+(** All roots of p with their multiplicity: a matrix with the real and the
+   imaginary part in each row, in order of the real part and then of the
+   imaginary part. Complex ones come in exact conjugate pairs.
+
+   errors has a bound for each. The discs of these radii round the roots hold
+   all true roots. A disc that touches no other holds exactly one, and a group
+   of m that touch holds m. So a double root shows as two discs of about 1.0E-15
+   that touch. This is a theorem, not an estimate, but for the rounding in the
+   computation of the radii, for which a margin is added.
+
+   Undefined for the polynomial 0, TooLarge for roots beyond 2^1000 or below
+   2^-1000 other than 0. *)
+PROCEDURE Roots*(p: M.Matrix; VAR roots, errors: M.Matrix): INTEGER;
+VAR c, z, error, order: Grid.Grid; i, j, k, n, zeros, count, status: INTEGER; v: Pair; x, y: REAL; r, e: M.Matrix;
+BEGIN
+  NeedVector("Polynomial.Roots", p);
+  status := Store.Check(p, 24);
+  IF status # Ok THEN (* that is the answer *)
+  ELSE
+    n := Degree(p); count := n;
+    IF n < 0 THEN status := Undefined ELSIF n > Grid.MaxCells DIV 4 THEN status := TooLarge (* no room for the roots. LIMITS.md#parts-of-the-largest-table *)
+    ELSE
+      zeros := 0; WHILE M.Item(p, zeros) = 0.0 DO INC(zeros) END; DEC(n, zeros);
+      Grid.Open(c, 1, n + 1); DEFER Grid.Close(c); FOR k := 0 TO n DO Grid.Put(c, 0, k, M.Item(p, k + zeros)) END;
+      Grid.Open(z, 4, count); DEFER Grid.Close(z); Grid.Open(error, 1, count); DEFER Grid.Close(error); Grid.Open(order, 1, count); DEFER Grid.Close(order);
+      IF n > 0 THEN
+        IF ~Guess(c, n, z) THEN status := TooLarge
+        ELSIF ~Approach(c, n, z) THEN status := NotSettled
+        ELSE
+          FOR i := 0 TO n - 1 DO x := Radius(c, n, i, z); Grid.Put(error, 0, i, x); IF x = Infinity THEN status := NotSettled END END;
+          IF status = Ok THEN PairUp(n, z, error) END
+        END
+      END;
+      IF status = Ok THEN                               (* round, and put in order *)
+        FOR i := 0 TO count - 1 DO
+          TakeRoot(z, i, v); x := v.re.hi; y := v.im.hi; Grid.Put(error, 0, i, Grid.Get(error, 0, i) + 1.0000001 * Hypotenuse(v.re.lo, v.im.lo)); j := i;
+          WHILE (j > 0) & Before(z, x, y, FLOOR(Grid.Get(order, 0, Math.Max(0, j - 1)))) DO Grid.Put(order, 0, j, Grid.Get(order, 0, j - 1)); DEC(j) END;
+          Grid.Put(order, 0, j, FLT(i))
+        END;
+        Grid.Close(c); Grid.Open(c, count, 2);              (* a line for each root: Matrix.Set would copy a piece each time *)
+        FOR i := 0 TO count - 1 DO
+          k := FLOOR(Grid.Get(order, 0, i)); Grid.Put(c, i, 0, Grid.Get(z, 0, k)); Grid.Put(c, i, 1, Grid.Get(z, 2, k)); Grid.Put(z, 1, i, Grid.Get(error, 0, k))
+        END;
+        FOR i := 0 TO count - 1 DO Grid.Put(error, 0, i, Grid.Get(z, 1, i)) END; Store.Save(c, FALSE, r); Store.Save(error, TRUE, e); roots := r; errors := e
+      END
+    END
+  END
+RETURN status
+END Roots;
+
+END Numbers.Polynomial.

@@ -1,0 +1,167 @@
+MODULE Numbers.Internal.Room;
+(* Private to this package; it may change in any version.
+
+   A work array whose length is known only when the program runs. A task gets it as an ordinary array, so that its loops are as quick as those over any array:
+
+     IF Room.Open(a, n) & Room.Open(b, m) THEN Room.Run(task, a, b, context) END; Room.Close(a); Room.Close(b)
+
+   The memory is taken in steps of up to sixteen times, from 16777216 REALs on of two. What is not
+   used costs nothing on macOS and Linux, which give memory when it is first touched. *)
+
+CONST Most* = 34359738368;      (* as many as a Grid holds, 256 GB. LIMITS.md#sizes-of-working-arrays *)
+
+TYPE
+  Context* = RECORD END;
+  Task* = PROCEDURE(VAR x, y: ARRAY OF REAL; VAR c: Context);
+  Box0 = POINTER TO RECORD v: ARRAY 1024 OF REAL END;  (* LIMITS.md#sizes-of-working-arrays *)
+  Box1 = POINTER TO RECORD v: ARRAY 16384 OF REAL END;  (* LIMITS.md#sizes-of-working-arrays *)
+  Box2 = POINTER TO RECORD v: ARRAY 131072 OF REAL END;  (* LIMITS.md#sizes-of-working-arrays *)
+  Box3 = POINTER TO RECORD v: ARRAY 1048576 OF REAL END;  (* LIMITS.md#sizes-of-working-arrays *)
+  Box4 = POINTER TO RECORD v: ARRAY 4194304 OF REAL END;  (* LIMITS.md#sizes-of-working-arrays *)
+  Box5 = POINTER TO RECORD v: ARRAY 16777216 OF REAL END;  (* LIMITS.md#sizes-of-working-arrays *)
+  Box6 = POINTER TO RECORD v: ARRAY 33554432 OF REAL END;  (* LIMITS.md#sizes-of-working-arrays *)
+  Box7 = POINTER TO RECORD v: ARRAY 67108864 OF REAL END;  (* LIMITS.md#sizes-of-working-arrays *)
+  Box8 = POINTER TO RECORD v: ARRAY 134217728 OF REAL END;  (* LIMITS.md#sizes-of-working-arrays *)
+  Box9 = POINTER TO RECORD v: ARRAY 268435456 OF REAL END;  (* LIMITS.md#sizes-of-working-arrays *)
+  Box10 = POINTER TO RECORD v: ARRAY 536870912 OF REAL END;  (* LIMITS.md#sizes-of-working-arrays *)
+  Box11 = POINTER TO RECORD v: ARRAY 1073741824 OF REAL END;  (* LIMITS.md#sizes-of-working-arrays *)
+  Box12 = POINTER TO RECORD v: ARRAY 2147483648 OF REAL END;  (* LIMITS.md#sizes-of-working-arrays *)
+  Box13 = POINTER TO RECORD v: ARRAY 4294967296 OF REAL END;  (* LIMITS.md#sizes-of-working-arrays *)
+  Box14 = POINTER TO RECORD v: ARRAY 8589934592 OF REAL END;  (* LIMITS.md#sizes-of-working-arrays *)
+  Box15 = POINTER TO RECORD v: ARRAY 17179869184 OF REAL END;  (* LIMITS.md#sizes-of-working-arrays *)
+  Box16 = POINTER TO RECORD v: ARRAY 34359738368 OF REAL END;  (* LIMITS.md#sizes-of-working-arrays *)
+  Room* = RECORD
+    kind: INTEGER;      (* which of the boxes is in use, counted from 1. 0: none *)
+    b0: Box0; b1: Box1; b2: Box2; b3: Box3; b4: Box4; b5: Box5; b6: Box6; b7: Box7;
+    b8: Box8; b9: Box9; b10: Box10; b11: Box11; b12: Box12; b13: Box13;
+    b14: Box14; b15: Box15; b16: Box16
+  END;
+
+(* Room for count REALs, all 0. FALSE if there is no memory. Then it is closed. *)
+PROCEDURE Open*(VAR r: Room; count: INTEGER): BOOLEAN;  (* LIMITS.md#sizes-of-working-arrays *)
+VAR good: BOOLEAN;
+BEGIN
+  ASSERT((count >= 0) & (count <= Most)); good := FALSE;
+  IF count <= 1024 THEN NEW(r.b0); good := r.b0 # NIL; r.kind := 1
+  ELSIF count <= 16384 THEN NEW(r.b1); good := r.b1 # NIL; r.kind := 2
+  ELSIF count <= 131072 THEN NEW(r.b2); good := r.b2 # NIL; r.kind := 3
+  ELSIF count <= 1048576 THEN NEW(r.b3); good := r.b3 # NIL; r.kind := 4
+  ELSIF count <= 4194304 THEN NEW(r.b4); good := r.b4 # NIL; r.kind := 5
+  ELSIF count <= 16777216 THEN NEW(r.b5); good := r.b5 # NIL; r.kind := 6
+  ELSIF count <= 33554432 THEN NEW(r.b6); good := r.b6 # NIL; r.kind := 7
+  ELSIF count <= 67108864 THEN NEW(r.b7); good := r.b7 # NIL; r.kind := 8
+  ELSIF count <= 134217728 THEN NEW(r.b8); good := r.b8 # NIL; r.kind := 9
+  ELSIF count <= 268435456 THEN NEW(r.b9); good := r.b9 # NIL; r.kind := 10
+  ELSIF count <= 536870912 THEN NEW(r.b10); good := r.b10 # NIL; r.kind := 11
+  ELSIF count <= 1073741824 THEN NEW(r.b11); good := r.b11 # NIL; r.kind := 12
+  ELSIF count <= 2147483648 THEN NEW(r.b12); good := r.b12 # NIL; r.kind := 13
+  ELSIF count <= 4294967296 THEN NEW(r.b13); good := r.b13 # NIL; r.kind := 14
+  ELSIF count <= 8589934592 THEN NEW(r.b14); good := r.b14 # NIL; r.kind := 15
+  ELSIF count <= 17179869184 THEN NEW(r.b15); good := r.b15 # NIL; r.kind := 16
+  ELSIF count <= 34359738368 THEN NEW(r.b16); good := r.b16 # NIL; r.kind := 17
+  END;
+  IF ~good THEN r.kind := 0 END
+RETURN good
+END Open;
+
+PROCEDURE Close*(VAR r: Room);
+BEGIN
+  CASE r.kind OF
+    0:
+  | 1: FREE(r.b0)
+  | 2: FREE(r.b1)
+  | 3: FREE(r.b2)
+  | 4: FREE(r.b3)
+  | 5: FREE(r.b4)
+  | 6: FREE(r.b5)
+  | 7: FREE(r.b6)
+  | 8: FREE(r.b7)
+  | 9: FREE(r.b8)
+  | 10: FREE(r.b9)
+  | 11: FREE(r.b10)
+  | 12: FREE(r.b11)
+  | 13: FREE(r.b12)
+  | 14: FREE(r.b13)
+  | 15: FREE(r.b14)
+  | 16: FREE(r.b15)
+  | 17: FREE(r.b16)
+  END;
+  r.kind := 0
+END Close;
+
+PROCEDURE Copy(values: ARRAY OF REAL; at, count: INTEGER; VAR v: ARRAY OF REAL);
+VAR i: INTEGER;
+BEGIN FOR i := 0 TO count - 1 DO v[at + i] := values[i] END END Copy;
+
+(* The first count values, from place at on *)
+PROCEDURE Load*(VAR r: Room; at: INTEGER; values: ARRAY OF REAL; count: INTEGER);
+BEGIN
+  CASE r.kind OF
+    1: Copy(values, at, count, r.b0.v)
+  | 2: Copy(values, at, count, r.b1.v)
+  | 3: Copy(values, at, count, r.b2.v)
+  | 4: Copy(values, at, count, r.b3.v)
+  | 5: Copy(values, at, count, r.b4.v)
+  | 6: Copy(values, at, count, r.b5.v)
+  | 7: Copy(values, at, count, r.b6.v)
+  | 8: Copy(values, at, count, r.b7.v)
+  | 9: Copy(values, at, count, r.b8.v)
+  | 10: Copy(values, at, count, r.b9.v)
+  | 11: Copy(values, at, count, r.b10.v)
+  | 12: Copy(values, at, count, r.b11.v)
+  | 13: Copy(values, at, count, r.b12.v)
+  | 14: Copy(values, at, count, r.b13.v)
+  | 15: Copy(values, at, count, r.b14.v)
+  | 16: Copy(values, at, count, r.b15.v)
+  | 17: Copy(values, at, count, r.b16.v)
+  END
+END Load;
+
+PROCEDURE With(task: Task; VAR x: ARRAY OF REAL; VAR b: Room; VAR c: Context);
+BEGIN
+  CASE b.kind OF
+    1: task(x, b.b0.v, c)
+  | 2: task(x, b.b1.v, c)
+  | 3: task(x, b.b2.v, c)
+  | 4: task(x, b.b3.v, c)
+  | 5: task(x, b.b4.v, c)
+  | 6: task(x, b.b5.v, c)
+  | 7: task(x, b.b6.v, c)
+  | 8: task(x, b.b7.v, c)
+  | 9: task(x, b.b8.v, c)
+  | 10: task(x, b.b9.v, c)
+  | 11: task(x, b.b10.v, c)
+  | 12: task(x, b.b11.v, c)
+  | 13: task(x, b.b12.v, c)
+  | 14: task(x, b.b13.v, c)
+  | 15: task(x, b.b14.v, c)
+  | 16: task(x, b.b15.v, c)
+  | 17: task(x, b.b16.v, c)
+  END
+END With;
+
+(* The task gets both, each at least as long as it was asked for. Both must be open. *)
+PROCEDURE Run*(task: Task; VAR a, b: Room; VAR c: Context);
+BEGIN
+  CASE a.kind OF
+    1: With(task, a.b0.v, b, c)
+  | 2: With(task, a.b1.v, b, c)
+  | 3: With(task, a.b2.v, b, c)
+  | 4: With(task, a.b3.v, b, c)
+  | 5: With(task, a.b4.v, b, c)
+  | 6: With(task, a.b5.v, b, c)
+  | 7: With(task, a.b6.v, b, c)
+  | 8: With(task, a.b7.v, b, c)
+  | 9: With(task, a.b8.v, b, c)
+  | 10: With(task, a.b9.v, b, c)
+  | 11: With(task, a.b10.v, b, c)
+  | 12: With(task, a.b11.v, b, c)
+  | 13: With(task, a.b12.v, b, c)
+  | 14: With(task, a.b13.v, b, c)
+  | 15: With(task, a.b14.v, b, c)
+  | 16: With(task, a.b15.v, b, c)
+  | 17: With(task, a.b16.v, b, c)
+  END
+END Run;
+
+END Numbers.Internal.Room.

@@ -1,0 +1,906 @@
+MODULE Numbers.Internal.Tree;
+(* Internal to @oberon/math: expressions as trees, and the rules of
+   Numbers.Expression, which clients use.
+
+   A value is a real number or nothing. a^b is something if a > 0, if b is whole
+   and not below 0, if a # 0 and b is whole, and if a = 0 and b > 0; a^0 is 1.
+   Every rule here keeps both the values and where there is one. A rule that
+   would give a value where there was none is used only when w.cancel is set,
+   and what must have a value for it is put on the list w.where.
+
+   A procedure that takes a node uses it up, unless it only answers a question.
+   NIL comes only from a run that was stopped. *)
+IMPORT B := BigNum, Cell := Numbers.Internal.Cell, Numbers.Internal.Modular, Rational := Numbers.Rational, Terms := Numbers.Internal.Terms;
+
+CONST
+  Number* = 0; Variable* = 1; Pi* = 2; E* = 3; Sum* = 4; Product* = 5; Power* = 6;          (* kind *)
+  Exp* = 10; Log* = 11; Sin* = 12; Cos* = 13; Tan* = 14; Asin* = 15; Acos* = 16; Atan* = 17; Sinh* = 18; Cosh* = 19; Tanh* = 20; Abs* = 21;
+  AboveZero = 0; NotBelow = 1; NotZero = 2; Total = 3;                 (* in Facts *)
+  LastTrial = 1000;                                    (* divisors tried to take roots out of a number *)  (* LIMITS.md#tries-that-only-cost-time *)
+
+TYPE
+  Node* = POINTER TO Data;
+  Data* = RECORD
+    next*, child*: Node;                               (* the operands are the children, base before exponent *)
+    kind*: INTEGER; value*: Rational.Number; name*: STRING;
+    varies: BOOLEAN                                    (* whether there is a variable in it, but only while Sort is at work *)
+  END;
+  (* Nodes that are given back go into the list free, for the next ones. The memory manager looks through all holes between
+     records that are still there, so numbers and nodes that come and go among each other would take ever longer. Without keep each node is given back at
+     once: that is quicker where nodes are only made, as in Parse. *)
+  Work* = RECORD (Terms.Run) cancel*: BOOLEAN; keep*: BOOLEAN; where*, free: Node; none: Rational.Number END;
+
+(* ---- Memory ---- *)
+
+PROCEDURE Start*(VAR w: Work);
+BEGIN Terms.Start(1, Terms.Lexicographic, w); w.cancel := FALSE; w.where := NIL; w.free := NIL; w.keep := TRUE
+END Start;
+
+(* Give back the memory of the nodes in the list free. To be called when all trees are given back. *)
+PROCEDURE End*(VAR w: Work);
+VAR n: Node;
+BEGIN WHILE w.free # NIL DO n := w.free; w.free := n.next; FREE(n) END
+END End;
+
+PROCEDURE New*(VAR w: Work; kind: INTEGER): Node;  (* LIMITS.md#pages-of-a-table *)
+VAR n: Node; i: INTEGER; more: BOOLEAN;
+BEGIN
+  n := NIL; Modular.Spend(w, 10);                      (* getting memory and giving it back takes as long as ten steps elsewhere *)
+  IF w.stop = 0 THEN
+    IF w.terms <= 0 THEN w.stop := Modular.OutOfTerms
+    ELSE
+      i := 0; IF ~w.keep THEN i := 63 END; WHILE (i < 64) & ((w.free = NIL) OR more) DO more := TRUE; NEW(n); IF n = NIL THEN i := 64 ELSE n.next := w.free; w.free := n; INC(i) END END;
+      n := w.free; IF n = NIL THEN w.stop := Modular.OutOfMemory ELSE w.free := n.next; n.next := NIL; n.kind := kind; DEC(w.terms) END
+    END
+  END
+RETURN n
+END New;
+
+(* Give back a node and all below it, but not those after it. A tree can be deeper than the stack: the children go to the
+   front of one list of all that is left. *)
+PROCEDURE Free*(VAR w: Work; VAR n: Node);
+VAR list, last: Node;
+BEGIN
+  list := n; IF n # NIL THEN n.next := NIL END;
+  WHILE list # NIL DO
+    n := list; list := n.next;
+    IF n.child # NIL THEN last := n.child; WHILE last.next # NIL DO last := last.next END; last.next := list; list := n.child END;
+    IF w.keep THEN n.child := NIL; n.name := ""; n.value := w.none; n.next := w.free; w.free := n ELSE FREE(n) END; INC(w.terms)
+  END;
+  n := NIL
+END Free;
+
+PROCEDURE FreeList*(VAR w: Work; VAR list: Node);
+VAR next: Node;
+BEGIN WHILE list # NIL DO next := list.next; Free(w, list); list := next END
+END FreeList;
+
+PROCEDURE Add*(VAR list: Node; n: Node);               (* at the end; NIL is left out *)
+VAR last: Node;
+BEGIN IF n # NIL THEN n.next := NIL; IF list = NIL THEN list := n ELSE last := list; WHILE last.next # NIL DO last := last.next END; last.next := n END END
+END Add;
+
+(* The first of the list, which loses it. *)
+PROCEDURE Take(VAR list: Node): Node;
+VAR n: Node;
+BEGIN n := list; list := list.next; n.next := NIL
+RETURN n
+END Take;
+
+PROCEDURE Copy*(VAR w: Work; n: Node): Node;
+VAR new, child, last, c: Node;
+BEGIN
+  new := New(w, n.kind); last := NIL;
+  IF new # NIL THEN
+    new.value := n.value; new.name := n.name; child := n.child;
+    WHILE (child # NIL) & (w.stop = 0) DO c := Copy(w, child); IF last = NIL THEN new.child := c ELSE last.next := c END; last := c; child := child.next END; IF w.stop # 0 THEN Free(w, new) END
+  END
+RETURN new
+END Copy;
+
+(* A node over one list of operands. *)
+PROCEDURE Over*(VAR w: Work; kind: INTEGER; children: Node): Node;
+VAR n: Node;
+BEGIN n := New(w, kind); IF n = NIL THEN FreeList(w, children) ELSE n.child := children END
+RETURN n
+END Over;
+
+PROCEDURE Pair*(VAR w: Work; kind: INTEGER; a, b: Node): Node;
+VAR list: Node;
+BEGIN list := NIL; Add(list, a); Add(list, b)
+RETURN Over(w, kind, list)
+END Pair;
+
+PROCEDURE FromNumber*(VAR w: Work; value: Rational.Number): Node;
+VAR n: Node;
+BEGIN n := New(w, Number); IF n # NIL THEN n.value := value END
+RETURN n
+END FromNumber;
+
+PROCEDURE FromRatio*(VAR w: Work; over, under: INTEGER): Node;
+VAR value: Rational.Number;
+BEGIN Rational.FromRatio(over, under, value)
+RETURN FromNumber(w, value)
+END FromRatio;
+
+(* ---- Questions ---- *)
+
+(* N is this number. *)
+PROCEDURE Is*(n: Node; value: INTEGER): BOOLEAN;
+VAR x: Rational.Number; same: BOOLEAN;
+BEGIN same := n.kind = Number; IF same THEN Rational.FromInteger(value, x); same := Rational.Equal(x, n.value) END
+RETURN same
+END Is;
+
+PROCEDURE IsWhole(n: Node): BOOLEAN;
+VAR whole: BOOLEAN;
+BEGIN whole := n.kind = Number; IF whole THEN whole := Rational.IsInteger(n.value) END
+RETURN whole
+END IsWhole;
+
+(* The value of a small whole number. *)
+PROCEDURE IsSmall*(n: Node; VAR value: INTEGER): BOOLEAN;  (* LIMITS.md#whole-numbers-in-64-bits *)
+VAR over: B.Integer; good: BOOLEAN;
+BEGIN good := IsWhole(n); IF good THEN Rational.Numerator(n.value, over); good := B.BitLength(over) < 40; IF good THEN ASSERT(B.ToInteger(over, value) = B.Ok) END END
+RETURN good
+END IsSmall;
+
+PROCEDURE Below0(n: Node): BOOLEAN;                    (* a number below 0 *)
+VAR below: BOOLEAN;
+BEGIN below := n.kind = Number; IF below THEN below := Rational.Sign(n.value) < 0 END
+RETURN below
+END Below0;
+
+PROCEDURE IsEven(n: Node): BOOLEAN;                    (* a whole even number *)
+VAR even: BOOLEAN; half: Rational.Number;
+BEGIN even := IsWhole(n); IF even THEN Rational.FromRatio(1, 2, half); Rational.Multiply(half, n.value, half); even := Rational.IsInteger(half) END
+RETURN even
+END IsEven;
+
+(* An order of all trees, 0 only for equal ones. Numbers come last, names in
+   alphabetic order. *)
+PROCEDURE Ordered(a, b: Node; VAR steps: INTEGER): INTEGER;       (* steps grows by the work it took *)
+VAR order: INTEGER; u, v: Node;
+
+  PROCEDURE Rank(kind: INTEGER): INTEGER;
+  BEGIN IF kind = Number THEN kind := 100 ELSIF (kind = Pi) OR (kind = E) THEN INC(kind, 90) END
+  RETURN kind
+  END Rank;
+
+BEGIN
+  INC(steps); order := Rank(a.kind) - Rank(b.kind);
+  IF order = 0 THEN
+    IF a.kind = Number THEN order := Rational.Compare(b.value, a.value)
+    ELSIF a.kind = Variable THEN order := ORD(a.name > b.name) - ORD(a.name < b.name)
+    ELSE
+      u := a.child; v := b.child; WHILE (order = 0) & (u # NIL) & (v # NIL) DO order := Ordered(u, v, steps); u := u.next; v := v.next END;
+      IF order = 0 THEN order := ORD(v # NIL) - ORD(u # NIL) END
+    END
+  END
+RETURN order
+END Ordered;
+
+PROCEDURE Compare*(a, b: Node): INTEGER;
+VAR steps: INTEGER;
+RETURN Ordered(a, b, steps)
+END Compare;
+
+(* What holds for n wherever it has a value, and whether it has one for all values of its variables. What is not in the
+   set is not known. All answers come from one pass over the tree, for the answer of a node needs several of each child:
+   asked one by one, the work would grow with each level. *)
+PROCEDURE Facts(n: Node): SET;
+VAR every, some, base, facts: SET; child, exponent: Node; sign: INTEGER;
+BEGIN
+  every := {AboveZero, NotBelow, NotZero, Total}; some := {}; base := {}; child := n.child; IF child # NIL THEN base := Facts(child) END;
+  facts := base; WHILE child # NIL DO every := every * facts; some := some + facts; child := child.next; IF child # NIL THEN facts := Facts(child) END END;
+  facts := {};
+  IF n.kind = Number THEN
+    sign := Rational.Sign(n.value); IF sign > 0 THEN facts := {AboveZero, NotBelow, NotZero} ELSIF sign = 0 THEN facts := {NotBelow} ELSE facts := {NotZero} END
+  ELSIF (n.kind = Pi) OR (n.kind = E) OR (n.kind = Exp) OR (n.kind = Cosh) THEN facts := {AboveZero, NotBelow, NotZero}
+  ELSIF n.kind = Product THEN facts := every - {Total}
+  ELSIF n.kind = Sum THEN IF NotBelow IN every THEN facts := {NotBelow}; IF AboveZero IN some THEN facts := {AboveZero, NotBelow, NotZero} END END
+  ELSIF n.kind = Abs THEN facts := {NotBelow}; IF NotZero IN base THEN facts := {AboveZero, NotBelow, NotZero} END
+  ELSIF n.kind = Power THEN
+    exponent := n.child.next;
+    IF (base * {AboveZero, NotBelow} # {}) OR IsEven(exponent) OR (exponent.kind = Number) & ~IsWhole(exponent) THEN facts := {NotBelow} END;
+    IF (NotZero IN base) OR Below0(exponent) THEN INCL(facts, NotZero); IF NotBelow IN facts THEN INCL(facts, AboveZero) END END
+  END;
+  IF Total IN every THEN                               (* n has a value where its operands have one, but for these *)
+    INCL(facts, Total);
+    IF n.kind = Power THEN
+      IF ~(AboveZero IN base) & ~((exponent.kind = Number) & (IsWhole(exponent) OR (NotBelow IN base)) & (~Below0(exponent) OR (NotZero IN base))) THEN EXCL(facts, Total) END
+    ELSIF n.kind = Log THEN IF ~(AboveZero IN base) THEN EXCL(facts, Total) END
+    ELSIF ((n.kind = Tan) OR (n.kind = Asin) OR (n.kind = Acos)) & ~Is(n.child, 0) THEN EXCL(facts, Total)
+    END
+  END
+RETURN facts
+END Facts;
+
+PROCEDURE IsPositive*(n: Node): BOOLEAN;
+RETURN AboveZero IN Facts(n)
+END IsPositive;
+
+PROCEDURE IsNotNegative*(n: Node): BOOLEAN;
+RETURN NotBelow IN Facts(n)
+END IsNotNegative;
+
+PROCEDURE IsNonzero*(n: Node): BOOLEAN;
+RETURN NotZero IN Facts(n)
+END IsNonzero;
+
+(* N has a value for all values of its variables. FALSE means nothing. *)
+PROCEDURE IsTotal*(n: Node): BOOLEAN;
+RETURN Total IN Facts(n)
+END IsTotal;
+
+PROCEDURE Has*(n: Node; name: STRING): BOOLEAN;        (* any variable for "" *)
+VAR child: Node; found: BOOLEAN;
+BEGIN
+  found := (n.kind = Variable) & ((name = "") OR (n.name = name)); child := n.child; WHILE ~found & (child # NIL) DO found := Has(child, name); child := child.next END
+RETURN found
+END Has;
+
+(* ---- Building simple trees out of simple trees ---- *)
+
+(* N must have a value for a rule that was used. *)
+PROCEDURE Need(VAR w: Work; n: Node);
+VAR at: Node;
+BEGIN
+  IF n # NIL THEN at := w.where; WHILE (at # NIL) & (Compare(at, n) # 0) DO at := at.next END; IF at = NIL THEN Add(w.where, n) ELSE Free(w, n) END END
+END Need;
+
+(* x to a whole power, with its cost. X must not be 0 if the exponent is below 0. *)
+PROCEDURE WholePower(VAR w: Work; x: Rational.Number; exponent: INTEGER; VAR result: Rational.Number);
+VAR over, under, swap: B.Integer; a, b: Cell.Number;
+BEGIN
+  Rational.Numerator(x, over); Rational.Denominator(x, under); IF exponent < 0 THEN swap := over; over := under; under := swap END; Cell.FromBig(over, a); Cell.FromBig(under, b);
+  Terms.PowerOf(w, a, ABS(exponent), a); Terms.PowerOf(w, b, ABS(exponent), b); IF w.stop = 0 THEN Cell.ToBig(a, over); Cell.ToBig(b, under); ASSERT(Rational.FromFraction(over, under, result) = Rational.Ok) END
+END WholePower;
+
+(* Split a # 0 into its coefficient, which is taken out, and the rest. *)
+PROCEDURE SplitCoefficient(VAR w: Work; VAR n: Node; VAR c: Rational.Number);
+VAR first: Node;
+BEGIN
+  Rational.FromInteger(1, c);
+  IF n.kind = Number THEN c := n.value; Rational.FromInteger(1, n.value)
+  ELSIF n.kind = Product THEN
+    IF n.child.kind = Number THEN c := n.child.value; first := Take(n.child); Free(w, first); IF n.child.next = NIL THEN first := Take(n.child); Free(w, n); n := first END END
+  END
+END SplitCoefficient;
+
+(* The exponent of a factor, 1 if there is none, when it is a number. *)
+PROCEDURE NumberAt(exponent: Node; VAR x: Rational.Number): BOOLEAN;
+VAR good: BOOLEAN;
+BEGIN good := TRUE; IF exponent = NIL THEN Rational.FromInteger(1, x) ELSIF exponent.kind = Number THEN x := exponent.value ELSE good := FALSE END
+RETURN good
+END NumberAt;
+
+(* As Has(n, ""), and steps grows by the work it took. *)
+PROCEDURE Varies(n: Node; VAR steps: INTEGER): BOOLEAN;
+VAR child: Node; found: BOOLEAN;
+BEGIN
+  INC(steps); found := n.kind = Variable; child := n.child; WHILE ~found & (child # NIL) DO found := Varies(child, steps); child := child.next END
+RETURN found
+END Varies;
+
+(* The order of the terms of a sum: by their factors, the highest power first,
+   and 0 only for equal ones. *)
+PROCEDURE CompareTerms(a, b: Node; VAR steps: INTEGER): INTEGER;
+VAR order, i: INTEGER; u, v, x, y: Node; p, q: Rational.Number; done: BOOLEAN;
+
+  PROCEDURE Factor(n: Node; i: INTEGER; VAR base, exponent: Node);
+  BEGIN
+    base := NIL; exponent := NIL;
+    IF n.kind = Product THEN                           (* those with variables first, though the others are written first *)
+      base := n.child; WHILE (base # NIL) & ((i > 0) OR ~base.varies) DO IF base.varies THEN DEC(i) END; base := base.next END;
+      IF base = NIL THEN base := n.child; WHILE (base # NIL) & ((i > 0) OR base.varies) DO IF ~base.varies THEN DEC(i) END; base := base.next END END
+    ELSIF i = 0 THEN base := n
+    END;
+    IF base # NIL THEN IF base.kind = Power THEN exponent := base.child.next; base := base.child END END
+  END Factor;
+
+BEGIN
+  order := 0; i := 0; done := FALSE;
+  WHILE (order = 0) & ~done DO
+    Factor(a, i, u, x); Factor(b, i, v, y); INC(i);
+    IF (u = NIL) OR (v = NIL) THEN order := ORD(u = NIL) - ORD(v = NIL); done := TRUE
+    ELSE
+      order := Ordered(u, v, steps);
+      IF order = 0 THEN
+        IF NumberAt(x, p) THEN IF NumberAt(y, q) THEN order := Rational.Compare(q, p) ELSE order := 1 END
+        ELSIF NumberAt(y, q) THEN order := -1
+        ELSE order := Ordered(x, y, steps)
+        END
+      END
+    END
+  END;
+  IF order = 0 THEN order := Ordered(a, b, steps) END
+RETURN order
+END CompareTerms;
+
+(* Equal nodes have equal hashes. Steps grows by the work it took. *)
+PROCEDURE Hash(n: Node; VAR steps: INTEGER): INTEGER;
+VAR hash, i: INTEGER; child: Node;
+BEGIN
+  INC(steps); hash := n.kind + 1; child := n.child; IF n.kind = Variable THEN FOR i := 0 TO LEN(n.name) - 1 DO hash := (hash * 1000003 + ORD(n.name[i])) MOD 1099511627689 END END;
+  WHILE child # NIL DO hash := (hash * 1000003 + Hash(child, steps)) MOD 1099511627689; child := child.next END
+RETURN hash
+END Hash;
+
+PROCEDURE MergeSort(VAR w: Work; VAR list: Node; terms: BOOLEAN);
+VAR slow, fast, a, b, last, n: Node; order, steps: INTEGER;
+BEGIN
+  steps := 0;
+  IF list # NIL THEN IF list.next # NIL THEN
+    slow := list; fast := list.next; WHILE fast # NIL DO fast := fast.next; IF fast # NIL THEN fast := fast.next; slow := slow.next END END;
+    a := list; b := slow.next; slow.next := NIL; MergeSort(w, a, terms); MergeSort(w, b, terms); list := NIL; last := NIL;
+    WHILE (a # NIL) OR (b # NIL) DO
+      IF a = NIL THEN order := 1 ELSIF b = NIL THEN order := -1 ELSE order := 0; IF ~terms THEN order := ORD(a.varies) - ORD(b.varies) END; IF order = 0 THEN order := CompareTerms(a, b, steps) END END;
+      IF order <= 0 THEN n := Take(a) ELSE n := Take(b) END; IF last = NIL THEN list := n ELSE last.next := n END; last := n; Modular.Spend(w, steps + 1); steps := 0
+    END
+  END END
+END MergeSort;
+
+PROCEDURE Sort(VAR w: Work; VAR list: Node; terms: BOOLEAN);
+VAR n, child: Node; steps: INTEGER;
+BEGIN
+  n := list; steps := 0;
+  WHILE n # NIL DO n.varies := Varies(n, steps); IF n.kind = Product THEN child := n.child; WHILE child # NIL DO child.varies := Varies(child, steps); child := child.next END END; n := n.next END;
+  Modular.Spend(w, steps); MergeSort(w, list, terms)
+END Sort;
+
+(* c times a simple node that has no coefficient. *)
+PROCEDURE Times(VAR w: Work; c: Rational.Number; n: Node): Node;
+VAR number: Node; one: Rational.Number;
+BEGIN
+  Rational.FromInteger(1, one);
+  IF (n # NIL) & ~Rational.Equal(c, one) THEN
+    IF n.kind = Number THEN Rational.Multiply(c, n.value, n.value)
+    ELSE number := FromNumber(w, c); IF number = NIL THEN Free(w, n) ELSIF n.kind = Product THEN number.next := n.child; n.child := number ELSE number.next := n; n := Over(w, Product, number) END
+    END
+  END
+RETURN n
+END Times;
+
+(* The largest whole number below or at x, and the rest. *)
+PROCEDURE SplitWhole(x: Rational.Number; VAR whole: INTEGER; VAR rest: Rational.Number): BOOLEAN;  (* LIMITS.md#whole-numbers-in-64-bits *)
+VAR f: Rational.Number; n: B.Integer; good: BOOLEAN;
+BEGIN Rational.Floor(x, f); Rational.Subtract(x, f, rest); Rational.Numerator(f, n); good := B.BitLength(n) < 40; IF good THEN ASSERT(B.ToInteger(n, whole) = B.Ok) END
+RETURN good
+END SplitWhole;
+
+(* The sum, the product or the power of a list of simple operands, or a function
+   of one, which is again simple. The rules are listed in Numbers.Expression.
+   They are in one procedure because each of them needs the others. *)
+PROCEDURE Simple*(VAR w: Work; kind: INTEGER; list: Node): Node;
+VAR result, operand: Node;
+
+PROCEDURE ToPower(base, exponent: Node): Node;
+VAR list: Node;
+BEGIN list := NIL; Add(list, base); Add(list, exponent)
+RETURN Simple(w, Power, list)
+END ToPower;
+
+PROCEDURE Apply(kind: INTEGER; u: Node): Node;
+RETURN Simple(w, kind, u)
+END Apply;
+
+PROCEDURE ProductOf(list: Node): Node;
+TYPE
+  Entry = POINTER TO EntryData;
+  EntryData = RECORD
+    next: Entry; base, exponents: Node;                (* exponents that are not numbers *)
+    sum, above, below: Rational.Number;                (* of the numbers, of those above 0, and of those below *)
+    count, hash: INTEGER; whole, positive: BOOLEAN     (* all of them *)
+  END;
+VAR entries, roots, entry, other: Entry; coefficient, x, half, one, zero: Rational.Number; result, n, t: Node; again, plain: BOOLEAN; i: INTEGER;
+
+  PROCEDURE Find(VAR first: Entry; base: Node): Entry;             (* uses base up *)
+  VAR e, last: Entry; steps, hash: INTEGER;
+  BEGIN
+    steps := 0;
+    e := NIL;
+    IF base # NIL THEN
+      hash := Hash(base, steps); e := first; last := NIL; WHILE (e # NIL) & ((e.hash # hash) OR (Ordered(e.base, base, steps) # 0)) DO last := e; e := e.next; INC(steps) END; Modular.Spend(w, steps + 1); steps := 0;
+      IF e = NIL THEN
+        NEW(e); IF e = NIL THEN w.stop := Modular.OutOfMemory; Free(w, base) ELSE e.base := base; e.hash := hash; e.whole := TRUE; e.positive := TRUE; IF last = NIL THEN first := e ELSE last.next := e END END
+      ELSE Free(w, base)
+      END
+    END
+  RETURN e
+  END Find;
+
+  PROCEDURE Count(e: Entry; x: Rational.Number);
+  BEGIN
+    IF e # NIL THEN
+      Rational.Add(e.sum, x, e.sum); INC(e.count); e.whole := e.whole & Rational.IsInteger(x);
+      IF Rational.Sign(x) > 0 THEN Rational.Add(e.above, x, e.above) ELSE e.positive := FALSE; Rational.Add(e.below, x, e.below) END
+    END
+  END Count;
+
+  (* A number above 0 to a fraction: as primes to fractions. *)
+  PROCEDURE Root(value, exponent: Rational.Number);
+  VAR n, m, root, back: B.Integer; c, by, q, rest: Cell.Number; side, p: INTEGER; total: Rational.Number; more: BOOLEAN; x: Rational.Number;
+
+    PROCEDURE Put(c: Cell.Number; x: Rational.Number);
+    VAR n: B.Integer; value: Rational.Number; one: B.Integer;
+    BEGIN Cell.ToBig(c, n); B.FromInteger(1, one); ASSERT(Rational.FromFraction(n, one, value) = Rational.Ok); Count(Find(roots, FromNumber(w, value)), x)
+    END Put;
+
+  BEGIN
+    FOR side := 0 TO 1 DO
+      x := exponent; IF side = 0 THEN Rational.Numerator(value, n) ELSE Rational.Denominator(value, n); Rational.Negate(x, x) END; Cell.FromBig(n, c); p := 2;
+      WHILE (p < LastTrial) & ~Cell.IsOne(c) & (w.stop = 0) DO
+        Rational.FromInteger(0, total); Modular.Spend(w, 1); WHILE Cell.Residue(c, p) = 0 DO Cell.FromInteger(p, by); Cell.DivMod(c, by, c, rest); Rational.Add(total, x, total) END;
+        IF Rational.Sign(total) # 0 THEN Cell.FromInteger(p, by); Put(by, total) END; p := Modular.NextPrime(p)
+      END;
+      more := ~Cell.IsOne(c);
+      WHILE more DO Cell.ToBig(c, m); ASSERT(B.Sqrt(m, root) = B.Ok); B.Multiply(root, root, back); more := B.Equal(back, m); IF more THEN Cell.FromBig(root, c); Rational.Add(x, x, x) END END;
+      IF ~Cell.IsOne(c) THEN Put(c, x) END
+    END
+  END Root;
+
+  PROCEDURE Put(n: Node);                              (* one factor, which is used up *)
+  VAR child, base, exponent: Node; e: Entry;
+  BEGIN
+    IF n.kind = Product THEN WHILE n.child # NIL DO child := Take(n.child); Put(child) END; Free(w, n)
+    ELSIF n.kind = Number THEN Rational.Multiply(coefficient, n.value, coefficient); Free(w, n)
+    ELSIF n.kind = E THEN Count(Find(entries, n), one)
+    ELSIF n.kind = Exp THEN base := New(w, E); exponent := Take(n.child); Free(w, n); e := Find(entries, base); IF e = NIL THEN Free(w, exponent) ELSIF exponent.kind = Number THEN Count(e, exponent.value); Free(w, exponent) ELSE INC(e.count); Add(e.exponents, exponent) END
+    ELSIF (n.kind = Power) & (n.child.next.kind = Number) & ((n.child.kind # Number) OR IsPositive(n.child)) THEN
+      IF n.child.kind = Number THEN Root(n.child.value, n.child.next.value); Free(w, n)
+      ELSE x := n.child.next.value; base := Take(n.child); Free(w, n); Count(Find(entries, base), x)
+      END
+    ELSIF (n.kind = Power) & IsPositive(n.child) THEN base := Take(n.child); exponent := Take(n.child); Free(w, n); e := Find(entries, base); IF e = NIL THEN Free(w, exponent) ELSE INC(e.count); Add(e.exponents, exponent) END
+    ELSE Count(Find(entries, n), one)
+    END
+  END Put;
+
+  PROCEDURE Raw(e: Entry; x: Rational.Number): Node;   (* base ^ x *)
+  VAR n: Node;
+  BEGIN n := Copy(w, e.base); IF ~Rational.Equal(x, one) THEN n := Pair(w, Power, n, FromNumber(w, x)) END
+  RETURN n
+  END Raw;
+
+  PROCEDURE Two(e: Entry; x: Rational.Number);         (* base ^ x * base ^ (sum - x) *)
+  VAR rest: Rational.Number;
+  BEGIN Add(result, Raw(e, x)); Rational.Subtract(e.sum, x, rest); Add(result, Raw(e, rest))
+  END Two;
+
+  PROCEDURE Close(e: Entry);                           (* the factors that an entry gives *)
+  VAR ok, needWhole, needZero, wholeSum: BOOLEAN; n: Node; x: Rational.Number;
+  BEGIN
+    IF e.exponents # NIL THEN
+      IF Rational.Sign(e.sum) # 0 THEN Add(e.exponents, FromNumber(w, e.sum)) END; n := Simple(w, Sum, e.exponents); e.exponents := NIL; IF n # NIL THEN n := ToPower(Copy(w, e.base), n) END; again := again OR (n # NIL) & (n.kind = Product); Add(result, n)
+    ELSIF e.count = 1 THEN Add(result, Raw(e, e.sum))
+    ELSE
+      wholeSum := Rational.IsInteger(e.sum); needWhole := (e.whole # wholeSum) & ~IsNotNegative(e.base); needZero := (e.positive # (Rational.Sign(e.sum) >= 0)) & ~IsNonzero(e.base);
+      ok := ~needWhole & ~needZero & ((Rational.Sign(e.sum) # 0) OR IsTotal(e.base));
+      IF ok OR w.cancel THEN
+        IF ~ok THEN
+          x := half; IF needZero THEN Rational.Negate(x, x); IF ~needWhole THEN Rational.FromInteger(-1, x) END ELSIF ~needWhole THEN x := one END; Need(w, Raw(e, x))
+        END;
+        IF Rational.Sign(e.sum) # 0 THEN n := ToPower(Copy(w, e.base), FromNumber(w, e.sum)); again := again OR (n # NIL) & (n.kind = Product); Add(result, n) END
+      ELSIF ~needWhole THEN IF needZero THEN Two(e, e.above) ELSE Two(e, one) END                    (* sum = 0 in the second case *)
+      ELSIF ~needZero THEN Two(e, half)
+      ELSIF ~wholeSum THEN Rational.FromInteger(-1, x); Two(e, x)
+      ELSIF Rational.Sign(e.sum) < 0 THEN Two(e, half)
+      ELSE Rational.Negate(half, x); Two(e, x)
+      END
+    END
+  END Close;
+
+BEGIN
+  entries := NIL; roots := NIL; result := NIL; again := FALSE; Rational.FromInteger(1, coefficient); Rational.FromInteger(1, one); Rational.FromInteger(0, zero); Rational.FromRatio(1, 2, half);
+  WHILE list # NIL DO n := Take(list); IF w.stop = 0 THEN Put(n) ELSE Free(w, n) END END;
+  entry := roots;                                      (* p^(whole + rest): the whole part goes into the coefficient *)
+  WHILE entry # NIL DO
+    IF w.stop = 0 THEN IF SplitWhole(entry.sum, i, entry.sum) THEN WholePower(w, entry.base.value, i, x); IF w.stop = 0 THEN Rational.Multiply(coefficient, x, coefficient) END ELSE w.stop := Modular.OutOfSteps END END; entry := entry.next
+  END;
+  entry := roots;                                      (* sqrt(2) sqrt(3) is sqrt(6) *)
+  WHILE entry # NIL DO
+    IF (w.stop = 0) & (Rational.Sign(entry.sum) # 0) THEN
+      other := entry.next; WHILE other # NIL DO IF Rational.Equal(entry.sum, other.sum) THEN Rational.Multiply(entry.base.value, other.base.value, entry.base.value); other.sum := zero END; other := other.next END; Add(result, Raw(entry, entry.sum))
+    END;
+    entry := entry.next
+  END;
+  entry := entries; WHILE entry # NIL DO IF w.stop = 0 THEN Close(entry) END; entry := entry.next END;
+  WHILE entries # NIL DO entry := entries.next; Free(w, entries.base); FreeList(w, entries.exponents); FREE(entries); entries := entry END;
+  WHILE roots # NIL DO entry := roots.next; Free(w, roots.base); FREE(roots); roots := entry END;
+  IF (w.stop = 0) & (Rational.Sign(coefficient) = 0) THEN    (* only what may have no value stays *)
+    list := result; result := NIL; WHILE list # NIL DO n := Take(list); IF IsTotal(n) THEN Free(w, n) ELSIF w.cancel THEN Need(w, n) ELSE Add(result, n) END END
+  END;
+  IF w.stop # 0 THEN FreeList(w, result); result := NIL
+  ELSIF again THEN Add(result, FromNumber(w, coefficient)); result := Simple(w, Product, result)
+  ELSE
+    Sort(w, result, FALSE); plain := Rational.Equal(coefficient, one);
+    IF result = NIL THEN result := FromNumber(w, coefficient)
+    ELSE IF ~plain THEN t := FromNumber(w, coefficient); IF t # NIL THEN t.next := result; result := t END END; IF result.next # NIL THEN result := Over(w, Product, result) END
+    END;
+    IF w.stop # 0 THEN FreeList(w, result); result := NIL END
+  END
+RETURN result
+END ProductOf;
+
+PROCEDURE SumOf(list: Node): Node;
+VAR constant, c, d: Rational.Number; terms, n, t, last, result: Node;
+
+  (* Take it apart into terms that keep their coefficient in value. *)
+  PROCEDURE Put(n: Node; c: Rational.Number);
+  VAR child: Node; own: Rational.Number;
+  BEGIN
+    IF n.kind = Sum THEN WHILE n.child # NIL DO child := Take(n.child); Put(child, c) END; Free(w, n)
+    ELSE
+      SplitCoefficient(w, n, own); Rational.Multiply(c, own, own);
+      IF n.kind = Number THEN Rational.Add(constant, own, constant); Free(w, n) ELSIF n.kind = Sum THEN Put(n, own) ELSE n.value := own; n.next := terms; terms := n END
+    END
+  END Put;
+
+  (* c sin(u)^2 m + c cos(u)^2 m is c m. *)
+  PROCEDURE Pythagoras(): BOOLEAN;
+  VAR a, b, factor, partner, rest, u: Node; found: BOOLEAN; i, k: INTEGER;
+
+    (* A without factor i, times cos(u)^2 if with. *)
+    PROCEDURE Without(a: Node; i: INTEGER; with: BOOLEAN): Node;
+    VAR list, at: Node; k: INTEGER;
+    BEGIN
+      list := NIL; k := 0; at := a; IF a.kind = Product THEN at := a.child END;
+      WHILE (at # NIL) & (w.stop = 0) DO IF k # i THEN Add(list, Copy(w, at)) END; INC(k); IF a.kind = Product THEN at := at.next ELSE at := NIL END END;
+      IF with THEN Add(list, Pair(w, Power, Over(w, Cos, Copy(w, u)), FromRatio(w, 2, 1))) END
+    RETURN Simple(w, Product, list)
+    END Without;
+
+  BEGIN
+    found := FALSE; a := terms;
+    WHILE ~found & (a # NIL) & (w.stop = 0) DO
+      factor := a; IF a.kind = Product THEN factor := a.child END; i := 0;
+      WHILE ~found & (factor # NIL) & (w.stop = 0) DO
+        IF factor.kind = Power THEN
+          IF (factor.child.kind = Sin) & Is(factor.child.next, 2) THEN
+            u := factor.child.child;
+            IF w.cancel OR IsTotal(u) THEN
+              partner := Without(a, i, TRUE);
+              IF partner # NIL THEN
+                b := terms; WHILE (b # NIL) & ~found DO IF (Compare(b, partner) = 0) & Rational.Equal(a.value, b.value) THEN found := TRUE ELSE b := b.next END END;
+                IF found THEN
+                  IF ~IsTotal(u) THEN Need(w, Copy(w, u)) END; rest := Without(a, i, FALSE); IF rest # NIL THEN c := a.value; Rational.FromInteger(0, a.value); Rational.FromInteger(0, b.value); Put(rest, c) END
+                END;
+                Free(w, partner)
+              END
+            END
+          END
+        END;
+        IF a.kind = Product THEN factor := factor.next ELSE factor := NIL END; INC(i)
+      END;
+      a := a.next
+    END;
+    k := 0; IF found & (w.stop = 0) THEN               (* the two are gone for good *)
+      a := terms; terms := NIL; WHILE a # NIL DO b := Take(a); IF (Rational.Sign(b.value) = 0) & (k < 2) THEN INC(k); Free(w, b) ELSE b.next := terms; terms := b END END
+    END
+  RETURN found
+  END Pythagoras;
+
+  PROCEDURE Merge;                                     (* equal terms *)
+  BEGIN
+    Sort(w, terms, TRUE); n := terms;
+    WHILE n # NIL DO
+      WHILE (n.next # NIL) & (Compare(n, n.next) = 0) DO t := n.next; n.next := t.next; Rational.Add(n.value, t.value, n.value); t.next := NIL; Free(w, t) END; n := n.next
+    END;
+    n := terms; last := NIL;                           (* 0 times what always has a value *)
+    WHILE n # NIL DO
+      t := n.next;
+      IF (Rational.Sign(n.value) = 0) & (w.cancel OR IsTotal(n)) THEN IF last = NIL THEN terms := t ELSE last.next := t END; n.next := NIL; IF ~IsTotal(n) THEN Need(w, n) ELSE Free(w, n) END ELSE last := n END;
+      n := t
+    END
+  END Merge;
+
+BEGIN
+  Rational.FromInteger(0, constant); Rational.FromInteger(1, d); terms := NIL; WHILE list # NIL DO n := Take(list); IF w.stop = 0 THEN Put(n, d) ELSE Free(w, n) END END;
+  Merge; WHILE (w.stop = 0) & Pythagoras() DO Merge END; result := NIL; last := NIL;
+  WHILE terms # NIL DO
+    n := Take(terms); c := n.value;
+    IF w.stop # 0 THEN Free(w, n)
+    ELSE
+      IF Rational.Sign(c) = 0 THEN t := FromNumber(w, c); IF t = NIL THEN Free(w, n) ELSE t.next := n; n := Simple(w, Product, t) END ELSE n := Times(w, c, n) END;
+      IF n # NIL THEN IF last = NIL THEN result := n ELSE last.next := n END; last := n END
+    END
+  END;
+  IF (w.stop = 0) & ((result = NIL) OR (Rational.Sign(constant) # 0)) THEN n := FromNumber(w, constant); IF last = NIL THEN result := n ELSE last.next := n END END;
+  IF w.stop # 0 THEN FreeList(w, result); result := NIL ELSIF result.next # NIL THEN result := Over(w, Sum, result) END
+RETURN result
+END SumOf;
+
+PROCEDURE PowerOf(base, exponent: Node): Node;
+VAR result, list, rest, u, n: Node; i: INTEGER; x, inner, c, one: Rational.Number; whole, even, allowed, zeros, fits: BOOLEAN;
+BEGIN
+  result := NIL; Rational.FromInteger(1, one);
+  IF (base = NIL) OR (exponent = NIL) THEN (* nothing *)
+  ELSIF Is(exponent, 1) THEN result := base; base := NIL
+  ELSIF Is(exponent, 0) & (w.cancel OR IsTotal(base)) THEN IF ~IsTotal(base) THEN Need(w, base); base := NIL END; result := FromRatio(w, 1, 1)
+  ELSIF Is(base, 1) & (w.cancel OR IsTotal(exponent)) THEN IF ~IsTotal(exponent) THEN Need(w, exponent); exponent := NIL END; result := FromRatio(w, 1, 1)
+  ELSIF base.kind = E THEN result := Apply(Exp, exponent); exponent := NIL
+  ELSIF base.kind = Exp THEN list := Take(base.child); Add(list, exponent); exponent := NIL; result := Simple(w, Product, list); IF result # NIL THEN result := Apply(Exp, result) END
+  ELSIF exponent.kind = Number THEN
+    x := exponent.value; whole := Rational.IsInteger(x);
+    IF base.kind = Number THEN
+      IF Rational.Sign(base.value) = 0 THEN IF Rational.Sign(x) > 0 THEN result := base; base := NIL END
+      ELSIF whole THEN IF Is(base, -1) THEN result := FromRatio(w, 1 - 2 * ORD(~IsEven(exponent)), 1) ELSIF ~IsSmall(exponent, i) THEN w.stop := Modular.OutOfSteps ELSE WholePower(w, base.value, i, x); IF w.stop = 0 THEN result := FromNumber(w, x) END END
+      ELSIF Rational.Sign(base.value) > 0 THEN result := Simple(w, Product, Pair(w, Power, base, exponent)); base := NIL; exponent := NIL
+      END
+    ELSIF base.kind = Power THEN
+      IF base.child.next.kind = Number THEN            (* (u^a)^x *)
+        u := base.child; inner := u.next.value; even := IsEven(u.next); Rational.Multiply(inner, x, c);
+        allowed := Rational.IsInteger(inner) & (even OR whole); zeros := (Rational.Sign(inner) > 0) & (Rational.Sign(x) > 0); fits := (zeros = (Rational.Sign(c) > 0)) & ((Rational.Sign(inner) >= 0) OR (Rational.Sign(x) # 0)) OR IsNonzero(u);         (* (1/u)^0 is not 1 for u = 0 *)
+        rest := FromNumber(w, c); even := even & (rest # NIL) & ~IsNotNegative(u); IF even THEN even := ~IsEven(rest) END;                        (* then only the absolute value counts *)
+        IF ~even THEN fits := fits & ((allowed = Rational.IsInteger(c)) OR IsNotNegative(u)) END;
+        IF (fits OR w.cancel) & (w.stop = 0) THEN
+          IF ~fits THEN Need(w, Pair(w, Power, Copy(w, base), Copy(w, exponent))) END;
+          n := Take(base.child); IF even THEN n := Apply(Abs, n) END; result := ToPower(n, rest)
+        ELSE Free(w, rest)
+        END
+      ELSIF IsPositive(base.child) THEN u := Take(base.child); n := Take(base.child); n.next := exponent; exponent := NIL; result := Simple(w, Product, n); IF result = NIL THEN Free(w, u) ELSE result := ToPower(u, result) END
+      END
+    ELSIF (base.kind = Abs) & IsEven(exponent) THEN n := Take(base.child); result := ToPower(n, exponent); exponent := NIL
+    ELSIF base.kind = Product THEN                     (* all factors if x is whole, else those above 0 *)
+      list := NIL; rest := NIL;
+      WHILE base.child # NIL DO n := Take(base.child); IF whole OR IsPositive(n) THEN n := ToPower(n, Copy(w, exponent)); Add(list, n) ELSE Add(rest, n) END END;
+      IF rest # NIL THEN IF rest.next # NIL THEN rest := Over(w, Product, rest) END; IF (rest # NIL) & (rest.kind = Product) THEN Add(list, Pair(w, Power, rest, exponent)) ELSE Add(list, ToPower(rest, exponent)) END; exponent := NIL END;
+      IF w.stop # 0 THEN FreeList(w, list) ELSE result := Simple(w, Product, list) END
+    END
+  END;
+  IF (result = NIL) & (w.stop = 0) THEN result := Pair(w, Power, base, exponent) ELSE Free(w, base); Free(w, exponent) END
+RETURN result
+END PowerOf;
+
+(* A number, or a product or sum that starts with a negative one. *)
+PROCEDURE StartsBelow(n: Node): BOOLEAN;
+RETURN Below0(n) OR (n.kind = Product) & Below0(n.child) OR (n.kind = Sum) & (Below0(n.child) OR (n.child.kind = Product) & Below0(n.child.child))
+END StartsBelow;
+
+PROCEDURE Minus(n: Node): Node;
+VAR list, child, one: Node; kind: INTEGER;
+BEGIN
+  kind := Product;
+  IF n.kind = Sum THEN kind := Sum; list := NIL; WHILE n.child # NIL DO child := Take(n.child); one := FromRatio(w, -1, 1); Add(one, child); IF w.stop = 0 THEN Add(list, Simple(w, Product, one)) ELSE FreeList(w, one) END END; Free(w, n)
+  ELSE list := FromRatio(w, -1, 1); Add(list, n)
+  END
+RETURN Simple(w, kind, list)
+END Minus;
+
+(* sin(k pi / 12), or NIL if it is not in the table. *)
+PROCEDURE SinOf(k: INTEGER): Node;
+VAR n: Node; sign, square: INTEGER;
+BEGIN
+  k := k MOD 24; sign := 1; IF k >= 12 THEN DEC(k, 12); sign := -1 END; IF k > 6 THEN k := 12 - k END; n := NIL; square := -1;  (* LIMITS.md#facts-of-mathematics *)
+  IF k = 0 THEN square := 0 ELSIF k = 2 THEN square := 1 ELSIF k = 3 THEN square := 2 ELSIF k = 4 THEN square := 3 ELSIF k = 6 THEN square := 4 END;
+  IF square >= 0 THEN n := Simple(w, Product, FromRatio(w, sign, 2)); Add(n, ToPower(FromRatio(w, square, 1), FromRatio(w, 1, 2))); n := Simple(w, Product, n) END
+RETURN n
+END SinOf;
+
+PROCEDURE TanOf(k: INTEGER): Node;
+VAR list: Node;
+BEGIN list := SinOf(k); IF (list # NIL) & (k MOD 12 # 6) THEN Add(list, ToPower(SinOf(k + 6), FromRatio(w, -1, 1))); list := Simple(w, Product, list) ELSE Free(w, list) END
+RETURN list
+END TanOf;
+
+(* U is k pi / 12. *)
+PROCEDURE Twelfths(u: Node; VAR k: INTEGER): BOOLEAN;  (* LIMITS.md#whole-numbers-in-64-bits *)
+VAR c, twelve: Rational.Number; good: BOOLEAN; n: B.Integer;
+BEGIN
+  good := FALSE; Rational.FromInteger(0, c);
+  IF u.kind = Number THEN good := Rational.Sign(u.value) = 0 ELSIF u.kind = Pi THEN Rational.FromInteger(1, c); good := TRUE
+  ELSIF u.kind = Product THEN IF (u.child.kind = Number) & (u.child.next.kind = Pi) & (u.child.next.next = NIL) THEN c := u.child.value; good := TRUE END
+  END;
+  IF good THEN Rational.FromInteger(12, twelve); Rational.Multiply(c, twelve, c); Rational.Numerator(c, n); good := Rational.IsInteger(c) & (B.BitLength(n) < 60); IF good THEN ASSERT(B.ToInteger(n, k) = B.Ok) END END
+RETURN good
+END Twelfths;
+
+(* k / 12 pi *)
+PROCEDURE Angle(k: INTEGER): Node;
+VAR list: Node;
+BEGIN list := FromRatio(w, k, 12); Add(list, New(w, Pi))
+RETURN Simple(w, Product, list)
+END Angle;
+
+PROCEDURE FunctionOf(kind: INTEGER; u: Node): Node;  (* LIMITS.md#facts-of-mathematics *)
+VAR result, n: Node; k: INTEGER; odd: BOOLEAN; c, one: Rational.Number;
+BEGIN
+  result := NIL; odd := (kind = Sin) OR (kind = Tan) OR (kind = Asin) OR (kind = Atan) OR (kind = Sinh) OR (kind = Tanh);
+  IF u = NIL THEN (* nothing *)
+  ELSIF kind = Exp THEN
+    IF Is(u, 0) THEN result := FromRatio(w, 1, 1) ELSIF Is(u, 1) THEN result := New(w, E)
+    ELSIF u.kind = Log THEN IF w.cancel OR IsPositive(u.child) THEN IF ~IsPositive(u.child) THEN Need(w, Copy(w, u)) END; result := Take(u.child) END
+    END
+  ELSIF kind = Log THEN
+    IF Is(u, 1) THEN result := FromRatio(w, 0, 1) ELSIF u.kind = E THEN result := FromRatio(w, 1, 1) ELSIF u.kind = Exp THEN result := Take(u.child)
+    ELSIF u.kind = Power THEN IF IsPositive(u.child) THEN n := Take(u.child); n := Apply(Log, n); IF n # NIL THEN Add(n, Take(u.child)); result := Simple(w, Product, n) END END
+    END
+  ELSIF (odd OR (kind = Cos) OR (kind = Cosh) OR (kind = Abs)) & StartsBelow(u) THEN u := Minus(u); result := Apply(kind, u); u := NIL; IF odd & (result # NIL) THEN result := Minus(result) END
+  ELSIF (kind = Sin) OR (kind = Cos) OR (kind = Tan) THEN
+    IF Twelfths(u, k) THEN IF kind = Sin THEN result := SinOf(k) ELSIF kind = Cos THEN result := SinOf(k + 6) ELSE result := TanOf(k) END END
+  ELSIF kind = Abs THEN
+    IF IsNotNegative(u) THEN result := u; u := NIL
+    ELSE SplitCoefficient(w, u, c); IF Rational.Sign(c) < 0 THEN Rational.Negate(c, c) END; Rational.FromInteger(1, one); IF ~Rational.Equal(c, one) THEN result := Times(w, c, Apply(Abs, u)); u := NIL END
+    END
+  ELSIF kind = Cosh THEN IF Is(u, 0) THEN result := FromRatio(w, 1, 1) END
+  ELSIF kind = Acos THEN
+    IF StartsBelow(u) THEN n := Apply(Acos, Minus(u)); u := NIL; IF n # NIL THEN n := Minus(n) END; Add(n, New(w, Pi)); result := Simple(w, Sum, n)
+    ELSE k := 0; WHILE (k <= 6) & (result = NIL) DO n := SinOf(6 - k); IF n # NIL THEN IF Compare(n, u) = 0 THEN result := Angle(k) END; Free(w, n) END; INC(k) END
+    END
+  ELSIF kind = Asin THEN k := 0; WHILE (k <= 6) & (result = NIL) DO n := SinOf(k); IF n # NIL THEN IF Compare(n, u) = 0 THEN result := Angle(k) END; Free(w, n) END; INC(k) END
+  ELSIF kind = Atan THEN k := 0; WHILE (k <= 4) & (result = NIL) DO n := TanOf(k); IF n # NIL THEN IF Compare(n, u) = 0 THEN result := Angle(k) END; Free(w, n) END; INC(k) END
+  ELSIF Is(u, 0) THEN result := u; u := NIL            (* sinh, tanh *)
+  END;
+  IF (result = NIL) & (u # NIL) & (w.stop = 0) THEN result := Over(w, kind, u) ELSE Free(w, u) END
+RETURN result
+END FunctionOf;
+
+BEGIN
+  IF w.stop # 0 THEN FreeList(w, list) END;
+  IF w.stop # 0 THEN result := NIL
+  ELSIF kind = Product THEN result := ProductOf(list)
+  ELSIF kind = Sum THEN result := SumOf(list)
+  ELSIF list = NIL THEN result := NIL
+  ELSE operand := Take(list); IF kind = Power THEN result := PowerOf(operand, list) ELSE result := FunctionOf(kind, operand) END
+  END;
+  IF w.stop # 0 THEN Free(w, result) END
+RETURN result
+END Simple;
+
+(* ---- Whole trees ---- *)
+
+(* The same value, by the rules of Simple from the bottom up. *)
+PROCEDURE Simplify*(VAR w: Work; n: Node): Node;
+VAR list, last, child: Node; kind: INTEGER;
+BEGIN
+  IF (n # NIL) & (n.kind >= Sum) THEN
+    kind := n.kind; list := NIL; last := NIL;
+    WHILE n.child # NIL DO child := Take(n.child); child := Simplify(w, child); IF child # NIL THEN IF last = NIL THEN list := child ELSE last.next := child END; last := child END END;
+    Free(w, n); n := Simple(w, kind, list)
+  END
+RETURN n
+END Simplify;
+
+(* The sum of these terms to the power of exponent, by the multinomial theorem: each product of powers is made once, and not
+   once for every way to come to it. Nothing is lost that may have no value, for each term is there with the whole exponent. *)
+PROCEDURE PowerOfSum(VAR w: Work; terms: Node; exponent: INTEGER): Node;
+TYPE
+  Part = POINTER TO PartData;
+  PartData = RECORD next: Part; factors: Node; times: Rational.Number; left: INTEGER END;          (* left: what the terms to come have together *)
+VAR parts, new, part, p: Part; term, power, list, all: Node; ratio: Rational.Number; k: INTEGER;
+BEGIN
+  all := NIL; NEW(parts); IF parts = NIL THEN w.stop := Modular.OutOfMemory ELSE parts.next := NIL; parts.factors := NIL; Rational.FromInteger(1, parts.times); parts.left := exponent END;
+  WHILE terms # NIL DO
+    term := Take(terms); new := NIL;
+    WHILE parts # NIL DO
+      part := parts; parts := part.next; k := 0; IF terms = NIL THEN k := part.left END;           (* the last one takes all *)
+      WHILE (k <= part.left) & (w.stop = 0) DO
+        Modular.Spend(w, 10); NEW(p); IF p = NIL THEN w.stop := Modular.OutOfMemory
+        ELSE
+          p.next := new; new := p; p.factors := NIL; p.times := part.times; p.left := part.left - k; list := part.factors; WHILE list # NIL DO Add(p.factors, Copy(w, list)); list := list.next END;
+          IF k > 0 THEN power := NIL; Add(power, Copy(w, term)); Add(power, FromRatio(w, k, 1)); Add(p.factors, Simple(w, Power, power)) END
+        END;
+        IF terms # NIL THEN Rational.FromRatio(part.left - k, k + 1, ratio); Rational.Multiply(part.times, ratio, part.times) END; INC(k)
+      END;
+      FreeList(w, part.factors); FREE(part)
+    END;
+    Free(w, term); parts := new
+  END;
+  WHILE parts # NIL DO
+    part := parts; parts := part.next; list := FromNumber(w, part.times);
+    IF list # NIL THEN list.next := part.factors; list := Simple(w, Product, list); IF list # NIL THEN list.next := all; all := list END ELSE FreeList(w, part.factors) END; FREE(part)
+  END;
+  IF w.stop # 0 THEN FreeList(w, all) ELSE all := Simple(w, Sum, all) END
+RETURN all
+END PowerOfSum;
+
+(* Multiply out products and whole powers of sums. N is simple, and so is the
+   result. *)
+PROCEDURE Expand*(VAR w: Work; n: Node): Node;
+VAR list, child, all, term, new, next, factor: Node; kind, times, i: INTEGER;
+BEGIN
+  IF (n # NIL) & (n.kind >= Sum) THEN
+    kind := n.kind; list := NIL; WHILE n.child # NIL DO child := Take(n.child); Add(list, Expand(w, child)) END; Free(w, n); n := Simple(w, kind, list);
+    IF (n # NIL) & ((n.kind = Product) OR (n.kind = Power)) THEN
+      kind := n.kind; list := n; IF kind = Product THEN list := n.child; n.child := NIL; Free(w, n) END; all := FromRatio(w, 1, 1);
+      WHILE (list # NIL) & (w.stop = 0) DO
+        factor := Take(list); times := 1;
+        IF factor.kind = Power THEN IF (factor.child.kind = Sum) & IsSmall(factor.child.next, i) THEN IF i > 1 THEN child := Take(factor.child); Free(w, factor); factor := PowerOfSum(w, child.child, i); child.child := NIL; Free(w, child) END END END;
+        IF (factor # NIL) & Is(all, 1) THEN Free(w, all); all := factor; factor := NIL; times := 0 END;
+        WHILE (times > 0) & (w.stop = 0) DO            (* all := all * factor, term by term *)
+          new := NIL; term := all; IF all.kind = Sum THEN term := all.child END;
+          WHILE (term # NIL) & (w.stop = 0) DO
+            child := factor; IF factor.kind = Sum THEN child := factor.child END;
+            WHILE (child # NIL) & (w.stop = 0) DO
+              next := Copy(w, term); IF next # NIL THEN Add(next, Copy(w, child)); next := Simple(w, Product, next) END; IF next # NIL THEN next.next := new; new := next END;
+              IF factor.kind = Sum THEN child := child.next ELSE child := NIL END
+            END;
+            IF all.kind = Sum THEN term := term.next ELSE term := NIL END
+          END;
+          Free(w, all); all := Simple(w, Sum, new); DEC(times)
+        END;
+        Free(w, factor)
+      END;
+      FreeList(w, list); n := all
+    END
+  END
+RETURN n
+END Expand;
+
+(* The derivative by the variable, simple, for a simple n, which stays. *)
+PROCEDURE Derivative*(VAR w: Work; n: Node; name: STRING): Node;
+VAR result, list, child, u, v, du, dv, t: Node; i, k: INTEGER;
+
+  PROCEDURE Of(kind: INTEGER; a: Node): Node;          (* a function of a copy *)
+  RETURN Simple(w, kind, Copy(w, a))
+  END Of;
+
+  PROCEDURE Raise(a: Node; over, under: INTEGER): Node;            (* uses a up *)
+  VAR list: Node;
+  BEGIN list := NIL; Add(list, a); Add(list, FromRatio(w, over, under))
+  RETURN Simple(w, Power, list)
+  END Raise;
+
+  PROCEDURE Mul(a, b: Node): Node;
+  VAR list: Node;
+  BEGIN list := NIL; Add(list, a); Add(list, b)
+  RETURN Simple(w, Product, list)
+  END Mul;
+
+  PROCEDURE Plus(a, b: Node): Node;
+  VAR list: Node;
+  BEGIN list := NIL; Add(list, a); Add(list, b)
+  RETURN Simple(w, Sum, list)
+  END Plus;
+
+  PROCEDURE Whole(value: INTEGER): Node;
+  RETURN FromRatio(w, value, 1)
+  END Whole;
+
+BEGIN
+  result := NIL; u := n.child; Modular.Spend(w, 1);
+  IF w.stop # 0 THEN (* nothing *)
+  ELSIF ~Has(n, name) THEN result := Whole(0)
+  ELSIF n.kind = Variable THEN result := Whole(1)
+  ELSIF n.kind = Sum THEN list := NIL; WHILE u # NIL DO Add(list, Derivative(w, u, name)); u := u.next END; result := Simple(w, Sum, list)
+  ELSIF n.kind = Product THEN
+    list := NIL; i := 0;
+    WHILE u # NIL DO
+      IF Has(u, name) THEN t := Derivative(w, u, name); child := n.child; k := 0; WHILE child # NIL DO IF k # i THEN Add(t, Copy(w, child)) END; child := child.next; INC(k) END; Add(list, Simple(w, Product, t)) END;
+      u := u.next; INC(i)
+    END;
+    result := Simple(w, Sum, list)
+  ELSIF n.kind = Power THEN
+    v := u.next;
+    IF ~Has(v, name) THEN                              (* v u^(v - 1) u' *)
+      t := Plus(Copy(w, v), Whole(-1)); list := Copy(w, u); IF list # NIL THEN Add(list, t); t := Simple(w, Power, list); result := Mul(Mul(Copy(w, v), t), Derivative(w, u, name)) ELSE Free(w, t) END
+    ELSE                                               (* u^v (v' log(u) + v u' / u) *)
+      dv := Mul(Derivative(w, v, name), Of(Log, u));
+      IF Has(u, name) THEN du := Mul(Mul(Copy(w, v), Derivative(w, u, name)), Raise(Copy(w, u), -1, 1)); dv := Plus(dv, du) END;
+      result := Mul(Copy(w, n), dv)
+    END
+  ELSE                                                 (* all functions inside each other at once: this is quicker *)
+    list := NIL;
+    REPEAT
+      IF n.kind = Exp THEN t := Copy(w, n)
+      ELSIF n.kind = Log THEN t := Raise(Copy(w, u), -1, 1)
+      ELSIF n.kind = Sin THEN t := Of(Cos, u)
+      ELSIF n.kind = Cos THEN t := Mul(Whole(-1), Of(Sin, u))
+      ELSIF n.kind = Tan THEN t := Raise(Of(Cos, u), -2, 1)
+      ELSIF (n.kind = Asin) OR (n.kind = Acos) THEN t := Raise(Plus(Whole(1), Mul(Whole(-1), Raise(Copy(w, u), 2, 1))), -1, 2); IF n.kind = Acos THEN t := Mul(Whole(-1), t) END
+      ELSIF n.kind = Atan THEN t := Raise(Plus(Whole(1), Raise(Copy(w, u), 2, 1)), -1, 1)
+      ELSIF n.kind = Sinh THEN t := Of(Cosh, u)
+      ELSIF n.kind = Cosh THEN t := Of(Sinh, u)
+      ELSIF n.kind = Tanh THEN t := Raise(Of(Cosh, u), -2, 1)
+      ELSE t := Mul(Copy(w, u), Raise(Of(Abs, u), -1, 1))                                      (* abs *)
+      END;
+      Add(list, t);
+      IF u.kind = Sum THEN v := NIL; i := 0; child := u.child; WHILE child # NIL DO IF Has(child, name) THEN v := child; INC(i) END; child := child.next END; IF i = 1 THEN u := v END END;
+      n := u; u := n.child
+    UNTIL (n.kind < Exp) OR (w.stop # 0);
+    Add(list, Derivative(w, n, name)); result := Simple(w, Product, list)
+  END;
+  IF w.stop # 0 THEN Free(w, result) END
+RETURN result
+END Derivative;
+END Numbers.Internal.Tree.

@@ -1,0 +1,206 @@
+(** Statistics of a whole vector of Numbers.Matrix: a matrix with one column or one row, of any
+   length. For a column of a table take it out first:
+
+     M.Column(table, 2, v); status := S.Mean(v, mean)
+
+   Results, statuses and accuracy are those of the calls with the same names in
+   Numbers.Statistics, bit for bit. Numbers.Statistics works on arrays and needs no heap.
+
+   Every call leaves its result alone unless it is Ok. TooFew: the vector is empty or too short.
+   NotFinite: it holds a NaN or an infinity. Undefined: the value does not exist, as the
+   correlation of a constant. TooLarge: the result exceeds the REALs.
+   A table with more than one row and column, or x and y of different lengths, is a mistake in the
+   program: a line on stderr says so, and the program stops, as in Numbers.Matrix. *)
+MODULE Numbers.Samples;
+IMPORT Math, Text, N := Numbers, W := Numbers.Internal.Wide, R := Numbers.Running, P := Numbers.Pairs, U := Numbers.Statistics,
+  Order := Numbers.Internal.Order, Grid := Numbers.Internal.Grid, M := Numbers.Matrix, Store := Numbers.Internal.Store, Mistake := Numbers.Internal.Mistake;
+
+(* The values as the one line of a new grid. *)
+PROCEDURE Load(call: STRING; values: M.Matrix; VAR g: Grid.Grid);
+BEGIN
+  IF (M.Rows(values) > 1) & (M.Columns(values) > 1) THEN
+    Mistake.Stop("Samples." + call, "a " + M.Shape(values) + " matrix is not a vector, take a column first: Matrix.Column")
+  END;
+  IF M.Rows(values) * M.Columns(values) = 0 THEN Grid.Open(g, 1, 0) ELSE Store.Load(values, M.Columns(values) = 1, g) END
+END Load;
+
+PROCEDURE LoadPairs(call: STRING; x, y: M.Matrix; VAR g, h: Grid.Grid);
+BEGIN
+  Load(call, x, g); Load(call, y, h);
+  IF g.size # h.size THEN Mistake.Stop("Samples." + call, "x has " + Text.FromInt(g.size) + " values and y has " + Text.FromInt(h.size)) END
+END LoadPairs;
+
+(* ---- One variable ---- *)
+
+PROCEDURE Collect(call: STRING; values: M.Matrix; VAR s: R.Summary);
+VAR g: Grid.Grid; i: INTEGER;
+BEGIN Load(call, values, g); DEFER Grid.Close(g); R.Reset(s); FOR i := 0 TO g.size - 1 DO R.Add(s, Grid.Get(g, 0, i)) END END Collect;
+
+(** All statistics of one sample in one pass: then ask Numbers.Running for each. An empty vector
+   gives an empty summary. The status is always Ok. *)
+PROCEDURE Summarize*(values: M.Matrix; VAR s: R.Summary): INTEGER;
+BEGIN Collect("Summarize", values, s) RETURN N.Ok END Summarize;
+
+(** The mean, from the exact sum. *)
+PROCEDURE Mean*(values: M.Matrix; VAR mean: REAL): INTEGER;
+VAR s: R.Summary;
+BEGIN Collect("Mean", values, s) RETURN R.Mean(s, mean) END Mean;
+
+(** The sum of (x - mean)^2, over the number of values less 1: an estimate for the population that
+   the values were drawn from. Needs two values. *)
+PROCEDURE SampleVariance*(values: M.Matrix; VAR variance: REAL): INTEGER;
+VAR s: R.Summary;
+BEGIN Collect("SampleVariance", values, s) RETURN R.SampleVariance(s, variance) END SampleVariance;
+
+(** The sum of (x - mean)^2, over the number of values: they are the whole population. *)
+PROCEDURE PopulationVariance*(values: M.Matrix; VAR variance: REAL): INTEGER;
+VAR s: R.Summary;
+BEGIN Collect("PopulationVariance", values, s) RETURN R.PopulationVariance(s, variance) END PopulationVariance;
+
+(** The square root of SampleVariance. *)
+PROCEDURE SampleDeviation*(values: M.Matrix; VAR deviation: REAL): INTEGER;
+VAR s: R.Summary;
+BEGIN Collect("SampleDeviation", values, s) RETURN R.SampleDeviation(s, deviation) END SampleDeviation;
+
+(** The square root of PopulationVariance. *)
+PROCEDURE PopulationDeviation*(values: M.Matrix; VAR deviation: REAL): INTEGER;
+VAR s: R.Summary;
+BEGIN Collect("PopulationDeviation", values, s) RETURN R.PopulationDeviation(s, deviation) END PopulationDeviation;
+
+(* ---- Two variables ---- *)
+
+PROCEDURE CollectPairs(call: STRING; x, y: M.Matrix; VAR s: P.Summary);
+VAR g, h: Grid.Grid; i: INTEGER;
+BEGIN
+  LoadPairs(call, x, y, g, h); DEFER Grid.Close(g); DEFER Grid.Close(h);
+  P.Reset(s); FOR i := 0 TO g.size - 1 DO P.Add(s, Grid.Get(g, 0, i), Grid.Get(h, 0, i)) END
+END CollectPairs;
+
+(** The same as Summarize for the pairs of element i of x and element i of y: then ask Numbers.Pairs. *)
+PROCEDURE SummarizePairs*(x, y: M.Matrix; VAR s: P.Summary): INTEGER;
+BEGIN CollectPairs("SummarizePairs", x, y, s) RETURN N.Ok END SummarizePairs;
+
+(** The sum of (x - mean x) (y - mean y), over the number of pairs less 1. Needs two pairs. *)
+PROCEDURE SampleCovariance*(x, y: M.Matrix; VAR covariance: REAL): INTEGER;
+VAR s: P.Summary;
+BEGIN CollectPairs("SampleCovariance", x, y, s) RETURN P.SampleCovariance(s, covariance) END SampleCovariance;
+
+(** The sum of (x - mean x) (y - mean y), over the number of pairs: they are the whole population. *)
+PROCEDURE PopulationCovariance*(x, y: M.Matrix; VAR covariance: REAL): INTEGER;
+VAR s: P.Summary;
+BEGIN CollectPairs("PopulationCovariance", x, y, s) RETURN P.PopulationCovariance(s, covariance) END PopulationCovariance;
+
+(** Pearson's r, from -1 to 1. Undefined when all x or all y are equal. *)
+PROCEDURE Correlation*(x, y: M.Matrix; VAR r: REAL): INTEGER;
+VAR s: P.Summary;
+BEGIN CollectPairs("Correlation", x, y, s) RETURN P.Correlation(s, r) END Correlation;
+
+(** The line y = intercept + slope * x with the least sum of squared errors in y. x comes first: it
+   is what was set or is known, y what was measured. FitLine(y, x, line) is a different line, not the
+   same one turned about, and nothing can warn of the mistake. Numbers.Pairs.At(line, x) reads a value
+   off it. Undefined when all x are equal. *)
+PROCEDURE FitLine*(x, y: M.Matrix; VAR line: P.Line): INTEGER;
+VAR s: P.Summary;
+BEGIN CollectPairs("FitLine", x, y, s) RETURN P.Fit(s, line) END FitLine;
+
+(* ---- Order ---- *)
+
+PROCEDURE Check(g: Grid.Grid): INTEGER;
+VAR i, status: INTEGER;
+BEGIN
+  status := N.Ok; IF g.size = 0 THEN status := N.TooFew END;
+  FOR i := 0 TO g.size - 1 DO IF ~Math.IsFinite(Grid.Get(g, 0, i)) THEN status := N.NotFinite END END
+RETURN status
+END Check;
+
+PROCEDURE Find(call: STRING; values: M.Matrix; p: REAL; VAR quantile: REAL): INTEGER;
+VAR g: Grid.Grid; cell: Grid.Cell; s: Order.Search; status, i, k, n: INTEGER; part: W.Real;
+BEGIN
+  Load(call, values, g); DEFER Grid.Close(g);
+  status := Check(g); IF ~((p >= 0.0) & (p <= 1.0)) THEN status := N.InvalidRange END;
+  IF status = N.Ok THEN
+    Order.Locate(g.size, p, k, part); Order.Begin(s, k);
+    REPEAT
+      i := 0; WHILE i < g.size DO n := Math.Min(LEN(cell), g.size - i); Grid.Read(g, 0, i, n, cell, 0); Order.See(s, cell, n); INC(i, n) END
+    UNTIL ~Order.Again(s);
+    quantile := Order.Blend(s.low, s.high, part)
+  END
+RETURN status
+END Find;
+
+(** The quantile for p from 0 to 1: the value at place (n - 1) * p in ascending order, counted from
+   0, with a straight line between neighbours. This is type 7 of Hyndman and Fan, the default of R,
+   NumPy and spreadsheets. The values need not be sorted. InvalidRange for another p. *)
+PROCEDURE Quantile*(values: M.Matrix; p: REAL; VAR quantile: REAL): INTEGER;
+BEGIN RETURN Find("Quantile", values, p, quantile) END Quantile;
+
+(** The middle value, or the mean of the two middle ones. *)
+PROCEDURE Median*(values: M.Matrix; VAR median: REAL): INTEGER;
+BEGIN RETURN Find("Median", values, 0.5, median) END Median;
+
+(* One line of h := the runs of "run" sorted values in g, merged by two. *)
+PROCEDURE Merge(g: Grid.Grid; run: INTEGER; VAR h: Grid.Grid);
+VAR at, i, j, middle, end: INTEGER; x, y: REAL;
+BEGIN
+  at := 0;
+  WHILE at < g.size DO
+    i := at; middle := Math.Min(at + run, g.size); j := middle; end := Math.Min(at + 2 * run, g.size); x := Grid.Get(g, 0, i); IF j < end THEN y := Grid.Get(g, 0, j) ELSE y := 0.0 END;
+    WHILE at < end DO
+      IF (j = end) OR (i < middle) & ~Order.Before(y, x) THEN Grid.Put(h, 0, at, x); INC(i); IF i < middle THEN x := Grid.Get(g, 0, i) END
+      ELSE Grid.Put(h, 0, at, y); INC(j); IF j < end THEN y := Grid.Get(g, 0, j) END
+      END;
+      INC(at)
+    END
+  END
+END Merge;
+
+(** The values in ascending order, in a vector of the same shape: a column stays a column. sorted may
+   be the variable values itself, and it changes only at the end. NotFinite if a value is a NaN;
+   infinities have their place, and -0 comes before 0. An empty vector is Ok and stays empty. *)
+PROCEDURE Sort*(values: M.Matrix; VAR sorted: M.Matrix): INTEGER;
+VAR g, h: Grid.Grid; cell: Grid.Cell; i, n, run, status: INTEGER; inG, column: BOOLEAN;
+BEGIN
+  Load("Sort", values, g); DEFER Grid.Close(g); status := N.Ok; i := 0; column := M.Columns(values) = 1;
+  WHILE (status = N.Ok) & (i < g.size) DO
+    n := Math.Min(LEN(cell), g.size - i); Grid.Read(g, 0, i, n, cell, 0); status := U.Sort(cell, n); Grid.Write(g, 0, i, n, cell, 0); INC(i, n)
+  END;
+  IF status = N.Ok THEN
+    Grid.Open(h, 1, g.size); DEFER Grid.Close(h); run := LEN(cell); inG := TRUE;
+    WHILE run < g.size DO IF inG THEN Merge(g, run, h) ELSE Merge(h, run, g) END; inG := ~inG; run := 2 * run END;
+    IF g.size = 0 THEN sorted := values ELSIF inG THEN Store.Save(g, column, sorted) ELSE Store.Save(h, column, sorted) END
+  END
+RETURN status
+END Sort;
+
+(** Quantile for values that are already in ascending order, as Sort leaves them, faster than Quantile.
+   InvalidRange if they are not, or for a p outside 0 to 1. *)
+PROCEDURE SortedQuantile*(values: M.Matrix; p: REAL; VAR quantile: REAL): INTEGER;
+VAR g: Grid.Grid; status, i, k: INTEGER; part: W.Real;
+BEGIN
+  Load("SortedQuantile", values, g); DEFER Grid.Close(g);
+  status := Check(g); IF ~((p >= 0.0) & (p <= 1.0)) THEN status := N.InvalidRange END;
+  IF status = N.Ok THEN FOR i := 1 TO g.size - 1 DO IF Grid.Get(g, 0, i - 1) > Grid.Get(g, 0, i) THEN status := N.InvalidRange END END END;
+  IF status = N.Ok THEN
+    Order.Locate(g.size, p, k, part); quantile := Order.Blend(Grid.Get(g, 0, k), Grid.Get(g, 0, Math.Min(k + 1, g.size - 1)), part)
+  END
+RETURN status
+END SortedQuantile;
+
+(** Count the values in LEN(bins) equal intervals from low to high. An interval holds its lower
+   edge, and the last one also high. Values outside low .. high are left out, so the bins may add
+   up to less than there are values. The edges are exact fractions: Numbers.Statistics.BinEdge reads
+   them. An empty vector gives empty bins. InvalidRange unless low < high, both finite. *)
+PROCEDURE Histogram*(values: M.Matrix; low, high: REAL; VAR bins: ARRAY OF INTEGER): INTEGER;
+VAR g: Grid.Grid; status, i, k: INTEGER;
+BEGIN
+  Load("Histogram", values, g); DEFER Grid.Close(g);
+  status := Check(g); IF status = N.TooFew THEN status := N.Ok END;
+  IF ~Order.IsRange(low, high) THEN status := N.InvalidRange END;
+  IF status = N.Ok THEN
+    FOR i := 0 TO LEN(bins) - 1 DO bins[i] := 0 END;
+    FOR i := 0 TO g.size - 1 DO k := Order.Bin(Grid.Get(g, 0, i), low, high, LEN(bins)); IF k >= 0 THEN INC(bins[k]) END END
+  END
+RETURN status
+END Histogram;
+
+END Numbers.Samples.

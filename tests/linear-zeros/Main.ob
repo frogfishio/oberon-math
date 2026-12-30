@@ -1,0 +1,142 @@
+MODULE Main;
+(* Zeros of functions with known zeros, and functions made to mislead. The
+   constants were computed once with 50 digits, by halving, and are recorded here. *)
+IMPORT SYSTEM, Math, F := Numbers.Functions, S := Numbers.Zeros, Text, IO, C := IO.Console;
+
+CONST Infinity = SYSTEM.VAL(REAL, SYSTEM.VAL(UINT64, 7FF0000000000000H));
+
+TYPE Shape = RECORD (F.Context) kind, calls: INTEGER; at: REAL END;
+
+VAR most, total, count: INTEGER;
+
+(* The kinds up to 9 have an ordinary zero. *)
+PROCEDURE Curve(x: REAL; VAR c: F.Context): REAL;
+VAR k: INTEGER; y, p: REAL;
+BEGIN
+  k := c(Shape).kind; p := c(Shape).at; INC(c(Shape).calls); y := x - p;
+  IF k = 1 THEN y := Math.Cos(x) - x ELSIF k = 2 THEN y := x * Math.Exp(x) - 1.0 ELSIF k = 3 THEN y := x * x * x - 2.0 * x - 5.0
+  ELSIF k = 4 THEN y := Math.Log(x) - 1.0 ELSIF k = 5 THEN y := Math.Sin(x) - x * Math.Cos(x) ELSIF k = 6 THEN y := y * y * y
+  ELSIF k = 7 THEN y := Math.Exp(y) - 1.0 ELSIF k = 8 THEN y := y * 1.0E-300 ELSIF k = 9 THEN y := y / (1.0 + ABS(y))
+  (* misleading ones *)
+  ELSIF k = 10 THEN y := 1.0 / y ELSIF k = 11 THEN IF y < 0.0 THEN y := -1.0 ELSE y := 1.0 END
+  ELSIF k = 12 THEN IF y < 0.0 THEN y := y - 1.0 ELSE y := y + 1.0 END
+  ELSIF k = 13 THEN IF y < 0.0 THEN y := y ELSE y := 1.0 END
+  ELSIF k = 14 THEN y := Math.Sin(y) / Math.Cos(y)
+  ELSIF k = 15 THEN IF ABS(y) < 0.125 THEN y := 0.0 END
+  ELSIF k = 16 THEN y := x * x * x - 3.0 * x * x + 3.0 * x - 1.0
+  ELSIF k = 17 THEN y := 1.0E+20 * (y + 1.0E-17); y := y / (1.0 + ABS(y))
+  ELSIF k = 18 THEN IF (x > 0.4) & (x < 0.6) THEN y := Infinity - Infinity END
+  ELSIF k = 19 THEN y := y * y + 1.0E-3
+  END
+RETURN y
+END Curve;
+
+PROCEDURE Find(kind: INTEGER; at, a, b: REAL; VAR z: S.Zero): INTEGER;
+VAR s: Shape; status: INTEGER;
+BEGIN
+  s.kind := kind; s.at := at; s.calls := 0; z.value := 77.0; status := S.FindWith(Curve, s, a, b, z);
+  ASSERT(s.calls <= 700); IF status = S.Ok THEN ASSERT(z.calls = s.calls) ELSE ASSERT(z.value = 77.0) END
+RETURN status
+END Find;
+
+(* An ordinary zero, from either end. "places" is what the rounding of the
+   function itself may move it, in units of 2^-52 relative. *)
+PROCEDURE Known(kind: INTEGER; a, b, want, places: REAL);
+VAR z: S.Zero; k: INTEGER;
+BEGIN
+  FOR k := 0 TO 1 DO
+    ASSERT(Find(kind, want, a, b, z) = S.Ok); ASSERT(ABS(z.value - want) <= z.error + places * 2.3E-16 * ABS(want)); ASSERT(z.error <= (1.0 + 4.0 * places) * 2.3E-16 * ABS(want) + 5.0E-324);
+    IF z.calls > most THEN most := z.calls END; INC(total, z.calls); INC(count); a := a + b; b := a - b; a := a - b
+  END
+END Known;
+
+PROCEDURE Ordinary;
+VAR k: INTEGER; at: REAL;
+BEGIN
+  Known(1, 0.0, 1.0, 0.7390851332151607, 2.0); Known(2, 0.0, 2.0, 0.5671432904097838, 2.0); Known(3, 2.0, 3.0, 2.0945514815423265, 2.0);
+  Known(4, 1.0, 16.0, 2.718281828459045, 2.0); Known(5, 4.0, 5.0, 4.493409457909064, 4.0);
+  FOR k := 0 TO 9 DO
+    IF (k = 0) OR (k > 5) THEN Known(k, 0.0, 1.0, 0.25, 1.0); Known(k, -1.0, 1.0, 0.3, 1.0); Known(k, -4.0, 0.5, -0.7, 1.0) END
+  END;
+  at := 1.0E-200; Known(0, 0.0, 1.0, at, 0.0); Known(0, -1.0E+300, 1.0E+300, at, 0.0); Known(9, -1.0E+300, 1.0E+300, -12345.678, 2.0); Known(0, 1.0, 1.7E+308, 1.0E+308, 0.0)
+END Ordinary;
+
+PROCEDURE Misleading;
+VAR z: S.Zero; at: REAL; k: INTEGER;
+BEGIN
+  FOR k := 0 TO 2 DO
+    at := 0.3; IF k = 1 THEN at := 0.0 ELSIF k = 2 THEN at := -0.7 END;
+    ASSERT(Find(10, at, -1.0, 1.5, z) = S.NotSettled);                                                 (* a pole *)
+    ASSERT(Find(11, at, -1.0, 1.5, z) = S.NotSettled); ASSERT(Find(12, at, -1.0, 1.5, z) = S.NotSettled);  (* jumps *)
+    ASSERT(Find(13, at, -1.0, 1.5, z) = S.NotSettled)
+  END;
+  ASSERT(Find(14, 0.0, 1.0, 2.0, z) = S.NotSettled); ASSERT(Find(17, 0.3, 0.0, 1.0, z) = S.NotSettled);    (* tan, and as good as a jump *)
+  ASSERT(Find(15, 0.5, 0.0, 1.0, z) = S.Ok); ASSERT((z.rest = 0.0) & (z.error >= 0.125) & (z.error <= 0.251) & (ABS(z.value - 0.5) <= 0.125));     (* 0 on a stretch: the error says so *)
+  ASSERT(Find(16, 0.0, 0.0, 2.5, z) = S.Ok); ASSERT(ABS(z.value - 1.0) < 2.0E-5);                          (* rounding near a threefold zero is not taken for a jump *)
+  ASSERT(Find(18, 0.5, 0.0, 1.0, z) = S.NotFinite); ASSERT(Find(19, 0.5, 0.0, 1.0, z) = S.SameSign)
+END Misleading;
+
+PROCEDURE Cubic(x: REAL; VAR y, slope: REAL);
+BEGIN y := x * x * x - 2.0 * x - 5.0; slope := 3.0 * x * x - 2.0 END Cubic;
+
+PROCEDURE Wrong(x: REAL; VAR y, slope: REAL);
+BEGIN y := x * x * x - 2.0 * x - 5.0; slope := -0.001 END Wrong;
+
+PROCEDURE Bend(x: REAL; VAR y, slope: REAL);        (* Newton alone runs away from here *)
+BEGIN y := x / (1.0 + ABS(x)); slope := 1.0 / (1.0 + ABS(x)) / (1.0 + ABS(x)) END Bend;
+
+PROCEDURE Power(x: REAL; VAR y, slope: REAL; VAR c: F.Context);
+VAR k: INTEGER;
+BEGIN y := 1.0; FOR k := 2 TO c(Shape).kind DO y := y * x END; slope := FLT(c(Shape).kind) * y; y := y * x - c(Shape).at END Power;
+
+PROCEDURE Line(x: REAL): REAL;
+RETURN x - 1000.0
+END Line;
+
+PROCEDURE Hill(x: REAL): REAL;
+RETURN 1.0 / (1.0 + x * x)
+END Hill;
+
+PROCEDURE Fade(x: REAL): REAL;
+RETURN Math.Exp(-x)
+END Fade;
+
+PROCEDURE Twice(x: REAL): REAL;
+RETURN (x - 10.0) * (x - 10.1)
+END Twice;
+
+PROCEDURE Above(x: REAL): REAL;
+BEGIN ASSERT(Math.IsFinite(x))
+RETURN 1.0
+END Above;
+
+(* The ends run up to the largest REAL, and f is not asked beyond it. *)
+PROCEDURE Edge;
+VAR a, b: REAL;
+BEGIN a := 1.0E+300; b := 1.7E+308; ASSERT(S.Widen(a, b, Above) = S.NotFinite); ASSERT((a = 1.0E+300) & (b = 1.7E+308))
+END Edge;
+
+PROCEDURE Others;
+VAR z: S.Zero; s: Shape; a, b: REAL;
+BEGIN
+  ASSERT(S.Newton(Cubic, 2.0, 3.0, z) = S.Ok); ASSERT((ABS(z.value - 2.0945514815423265) <= 5.0E-16) & (z.calls <= 14));
+  ASSERT(S.Newton(Wrong, 2.0, 3.0, z) = S.Ok); ASSERT(ABS(z.value - 2.0945514815423265) <= 5.0E-16);
+  ASSERT(S.Newton(Bend, -30.0, 1000.0, z) = S.Ok); ASSERT(z.value = 0.0);
+  s.kind := 5; s.at := 2.0; ASSERT(S.NewtonWith(Power, s, 1.0, 2.0, z) = S.Ok); ASSERT(ABS(z.value - 1.148698354997035) <= 5.0E-16);
+  ASSERT(S.Find(Line, 0.0, 1.0E+6, z) = S.Ok); ASSERT((z.value = 1000.0) & (z.rest = 0.0) & (z.error < 3.0E-13));
+  ASSERT(S.Find(Line, 1000.0, 2000.0, z) = S.Ok); ASSERT(z.value = 1000.0); ASSERT(S.Find(Line, 1000.0, 1000.0, z) = S.Ok); ASSERT((z.value = 1000.0) & (z.error = 0.0));
+  ASSERT(S.Find(Line, 0.0, Infinity, z) = S.NotFinite); ASSERT(S.Find(Line, 1.0, 1.0, z) = S.SameSign);
+  a := 0.0; b := 1.0; ASSERT(S.Widen(a, b, Line) = S.Ok); ASSERT((a < 1000.0) & (b >= 1000.0) & (b < 1.0E+4));
+  a := 5000.0; b := 5001.0; ASSERT(S.Widen(a, b, Line) = S.Ok); ASSERT((a <= 1000.0) & (b = 5001.0));
+  a := 0.0; b := 1.0; ASSERT(S.Widen(a, b, Hill) = S.SameSign); ASSERT((a = 0.0) & (b = 1.0)); b := 0.0; ASSERT(S.Widen(a, b, Line) = S.InvalidRange); b := Infinity; ASSERT(S.Widen(a, b, Line) = S.NotFinite);
+  (* What Widen says of itself: a REAL that is 0 by underflow counts, and two zeros within one stride are passed over. *)
+  a := 0.0; b := 1.0; ASSERT(S.Widen(a, b, Fade) = S.Ok); ASSERT((a = 0.0) & (b > 745.0)); b := 1.0; ASSERT(S.Widen(a, b, Twice) = S.SameSign)
+END Others;
+
+PROCEDURE main(): INTEGER;
+BEGIN
+  Ordinary; Misleading; Others; Edge;
+  ASSERT(C.PrintLine("calls for an ordinary zero: " + Text.FromInt(total DIV count) + " on average, " + Text.FromInt(most) + " at most") = IO.Ok)
+RETURN 0
+END main;
+END Main.

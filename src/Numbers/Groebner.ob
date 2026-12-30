@@ -1,0 +1,520 @@
+(** Groebner bases: systems of polynomial equations in a form that answers
+    questions about them. With the order Lexicographic, unknowns go away one
+    after the other, as in elimination for linear equations.
+
+      VAR equations, basis: Algebra.List; p, rest: Algebra.Polynomial;
+      ... Algebra.AddTo(equations, p) for x^2 + y^2 + z^2 - 1, x^2 + z^2 - y and x - z
+      ASSERT(Groebner.Basis(equations, "x y z", Groebner.Lexicographic, basis) = Groebner.Ok);
+                                                         4 z^4 + 2 z^2 - 1, y - 2 z^2, x - z
+      ASSERT(Groebner.Reduce(p, basis, "x y z", Groebner.Lexicographic, rest) = Groebner.Ok)
+                                                         0 exactly if p follows from the equations
+
+    The basis is the reduced one, which is the same for all equations with the
+    same consequences, with whole coefficients without a common divisor, and the
+    first one above 0. The polynomial with the lowest first term comes first. It
+    is 1 alone if the equations have no solution, also among complex numbers.
+
+    A basis can be far larger than the equations, and finding it can take far
+    longer. Then the status is Unfinished and nothing is given.
+
+    BasisWithCofactors gives a certificate, which Check goes through.
+
+    Where `oberon doc` shows Lexicographic = Terms.Lexicographic, Terms is a private module
+    of this package. Use the name on the left. *)
+MODULE Numbers.Groebner;
+IMPORT Algebra := Numbers.Algebra, Cell := Numbers.Internal.Cell, Numbers.Internal.Modular, Packed := Numbers.Internal.Packed, Terms := Numbers.Internal.Terms, Text;
+
+CONST
+  (** The call did what it says. With any other status its results are unchanged, unless their description says more. *)
+  Ok* = Algebra.Ok;
+  (** Names are not names with spaces between them, or one is there twice. *)
+  Syntax* = Algebra.Syntax;
+  (** More variables or higher powers than Numbers.Algebra allows. *)
+  TooLarge* = Algebra.TooLarge;
+  (** A polynomial has a variable that is not in names. *)
+  WrongVariables* = Algebra.WrongVariables;
+  (** A limit was reached, or more than MaxElements polynomials were needed. *)
+  Unfinished* = Algebra.Unfinished;
+  (** The computer has not enough memory for this. *)
+  NoMemory* = Algebra.NoMemory;
+  (** A result did not pass its own check: a fault in this library. The result is not given out. Please report it. *)
+  Internal* = Algebra.Internal;
+  (** Check found that something does not hold. *)
+  Refused* = 47;
+
+  (* Orders of terms. In names the highest variable comes first. *)
+  (** The order of terms by the power of the first variable, then of the next. It is the one for solving equations. *)
+  Lexicographic* = Terms.Lexicographic;
+  (** The order of terms by the sum of the powers first. Mostly much quicker, and right for all other questions. *)
+  GradedReverse* = Terms.GradedReverse;
+
+  Page = 1024;                              (* elements in one record. LIMITS.md#pages-of-a-table *)
+  (** So many polynomials can come up in one search, those included that the basis does not need in the end. *)
+  MaxElements* = 1048576;  (* LIMITS.md#polynomials-of-a-basis *)
+
+TYPE
+  Row = POINTER TO RowData;                 (* what each generator is multiplied by, for those where it is not 0 *)
+  RowData = RECORD next: Row; generator: INTEGER; poly: Terms.Term END;
+
+  (* below * poly = the sum of row * generator *)
+  Element = POINTER TO ElementData;
+  ElementData = RECORD poly: Terms.Term; row: Row; below: Cell.Number; gone, passed: BOOLEAN END;             (* passed: gets no more couples *)
+  PageData = RECORD at: ARRAY Page OF Element END;
+  Couple = POINTER TO CoupleData;
+  (* The couples that are left are a pairing heap: each is done before those below it, which are child and what follows
+     that by next. Common is the least common multiple of the first terms of elements a and b, a < b. *)
+  CoupleData = RECORD next, child: Couple; a, b: INTEGER; common: Terms.Term; apart: BOOLEAN END;
+
+  Work = RECORD
+    r: Terms.Run; ring: Packed.Ring; rows: BOOLEAN; status: INTEGER;
+    count: INTEGER; couples, spare: Couple;                     (* spare: to be used again *)
+    page: ARRAY MaxElements DIV Page OF POINTER TO PageData
+  END;
+
+(** What a status of this module means, in a sentence for a person. *)
+PROCEDURE Describe*(status: INTEGER): STRING;
+VAR text: STRING;
+BEGIN
+  IF status = Syntax THEN text := "The names are not different variable names with spaces between them."
+  ELSIF status = WrongVariables THEN text := "A polynomial has a variable that is not among the names."
+  ELSIF status = Refused THEN text := "This is not a Groebner basis with its cofactors for these polynomials."
+  ELSE text := Algebra.Describe(status)
+  END
+RETURN text
+END Describe;
+
+(* ---- Memory ---- *)
+
+PROCEDURE At(VAR w: Work; i: INTEGER): Element;
+RETURN w.page[i DIV Page].at[i MOD Page]
+END At;
+
+PROCEDURE Poly(VAR w: Work; i: INTEGER): Terms.Term;
+RETURN w.page[i DIV Page].at[i MOD Page].poly
+END Poly;
+
+PROCEDURE Gone(VAR w: Work; i: INTEGER): BOOLEAN;
+RETURN w.page[i DIV Page].at[i MOD Page].gone
+END Gone;
+
+PROCEDURE Set(VAR w: Work; i: INTEGER; e: Element);
+BEGIN w.page[i DIV Page].at[i MOD Page] := e
+END Set;
+
+PROCEDURE FreeRow(VAR w: Work; VAR row: Row);
+VAR next: Row;
+BEGIN WHILE row # NIL DO next := row.next; Terms.Free(w.r, row.poly); FREE(row); row := next END
+END FreeRow;
+
+PROCEDURE FreeElement(VAR w: Work; VAR e: Element);
+BEGIN IF e # NIL THEN Terms.Free(w.r, e.poly); FreeRow(w, e.row); FREE(e) END; e := NIL
+END FreeElement;
+
+PROCEDURE End(VAR w: Work): INTEGER;
+VAR couple, last: Couple; e: Element; i: INTEGER;
+BEGIN
+  WHILE w.count > 0 DO DEC(w.count); e := At(w, w.count); FreeElement(w, e) END;
+  FOR i := 0 TO LEN(w.page) - 1 DO IF w.page[i] # NIL THEN FREE(w.page[i]) END END;
+  IF w.couples = NIL THEN w.couples := w.spare ELSE w.couples.next := w.spare END;
+  WHILE w.couples # NIL DO                             (* those below it go before the rest of the list *)
+    couple := w.couples; w.couples := couple.next;
+    IF couple.child # NIL THEN last := couple.child; WHILE last.next # NIL DO last := last.next END; last.next := w.couples; w.couples := couple.child END;
+    Terms.Free(w.r, couple.common); FREE(couple)
+  END;
+  IF w.status = Ok THEN w.status := Packed.Status(w.r) END
+RETURN w.status
+END End;
+
+PROCEDURE NewElement(VAR w: Work; poly: Terms.Term): Element;                    (* uses poly up *)
+VAR e: Element;
+BEGIN
+  e := NIL; IF w.r.stop = 0 THEN NEW(e); IF e = NIL THEN w.r.stop := Modular.OutOfMemory END END;
+  IF e = NIL THEN Terms.Free(w.r, poly) ELSE e.poly := poly; Cell.FromInteger(1, e.below) END
+RETURN e
+END NewElement;
+
+(* Uses e up. *)
+PROCEDURE Put(VAR w: Work; e: Element);
+BEGIN
+  IF (w.count = MaxElements) & (w.r.stop = 0) THEN w.r.stop := Modular.OutOfTerms END;
+  IF (w.r.stop = 0) & (w.count MOD Page = 0) THEN IF w.page[w.count DIV Page] = NIL THEN NEW(w.page[w.count DIV Page]); IF w.page[w.count DIV Page] = NIL THEN w.r.stop := Modular.OutOfMemory END END END;
+  IF w.r.stop # 0 THEN FreeElement(w, e) ELSE Set(w, w.count, e); INC(w.count) END
+END Put;
+
+(* ---- Arithmetic with cofactors ---- *)
+
+(* row := row + c shift other *)
+PROCEDURE AddRow(VAR w: Work; VAR row: Row; other: Row; c: Cell.Number; shift: Terms.Term);
+VAR at: Row;
+BEGIN
+  WHILE (other # NIL) & (w.r.stop = 0) DO
+    at := row; WHILE (at # NIL) & (at.generator # other.generator) DO at := at.next END;
+    IF at = NIL THEN NEW(at); IF at = NIL THEN w.r.stop := Modular.OutOfMemory ELSE at.generator := other.generator; at.next := row; row := at END END;
+    IF at # NIL THEN Terms.AddScaled(w.r, at.poly, other.poly, c, shift) END; other := other.next
+  END
+END AddRow;
+
+(* Leave out numbers that all have in common. Done holds more terms of e. *)
+PROCEDURE Tidy(VAR w: Work; e: Element; done: Terms.Term);
+VAR c, g: Cell.Number; at: Row;
+BEGIN
+  IF ((e.poly # NIL) OR (done # NIL)) & (w.r.stop = 0) THEN
+    Terms.Content(w.r, e.poly, c); Terms.Content(w.r, done, g); Cell.GCD(c, g, c); IF done = NIL THEN IF Cell.Sign(e.poly.c) < 0 THEN Cell.Negate(c) END END; Terms.Shrink(e.poly, c); Terms.Shrink(done, c);
+    IF w.rows THEN
+      Cell.Multiply(e.below, c, e.below); g := e.below; at := e.row; WHILE at # NIL DO Terms.Content(w.r, at.poly, c); Cell.GCD(g, c, g); at := at.next END;
+      IF Cell.Sign(e.below) < 0 THEN Cell.Negate(g) END; Cell.Divide(e.below, g, e.below); at := e.row; WHILE at # NIL DO Terms.Shrink(at.poly, g); at := at.next END
+    END
+  END
+END Tidy;
+
+(* e := m e + c shift other, and m times done, where the terms stand that e has no more. *)
+PROCEDURE AddTo(VAR w: Work; e: Element; m: Cell.Number; other: Element; c: Cell.Number; shift, done: Terms.Term);
+VAR at: Row; k, g, theirs: Cell.Number;
+BEGIN
+  Terms.Grow(w.r, e.poly, m); Terms.Grow(w.r, done, m); Terms.AddScaled(w.r, e.poly, other.poly, c, shift);
+  IF w.rows & (w.r.stop = 0) THEN                      (* times the least common multiple of the numbers below *)
+    Cell.GCD(e.below, other.below, g); Cell.Divide(other.below, g, theirs); Cell.Multiply(m, theirs, k); at := e.row; WHILE at # NIL DO Terms.Grow(w.r, at.poly, k); at := at.next END;
+    Cell.Divide(e.below, g, k); Cell.Multiply(c, k, k); AddRow(w, e.row, other.row, k, shift); Cell.Multiply(e.below, theirs, e.below)
+  END
+END AddTo;
+
+(* Take multiples of the elements away from e until no term of it is divisible
+   by the first term of an element, or only the first term if first is set. *)
+PROCEDURE Normal(VAR w: Work; e: Element; first: BOOLEAN);
+VAR done, last, t, shift: Terms.Term; i, turns: INTEGER; g, m, c: Cell.Number;
+BEGIN
+  done := NIL; last := NIL; turns := 0;
+  WHILE (w.r.stop = 0) & (e.poly # NIL) & ~(first & (done # NIL)) DO
+    i := 0; WHILE (i < w.count) & (Gone(w, i) OR ~Terms.Divides(w.r, Poly(w, i), e.poly)) DO INC(i) END; Modular.Spend(w.r, i + 1);
+    IF i = w.count THEN t := e.poly; e.poly := t.next; t.next := NIL; IF last = NIL THEN done := t ELSE last.next := t END; last := t
+    ELSE
+      shift := Terms.New(w.r);
+      IF shift # NIL THEN
+        t := Poly(w, i); Terms.Mix(w.r, shift, e.poly, 1, t, -1);
+        Cell.GCD(e.poly.c, t.c, g); Cell.Divide(t.c, g, m); Cell.Divide(e.poly.c, g, c); Cell.Negate(c); AddTo(w, e, m, At(w, i), c, shift, done); Terms.Free(w.r, shift);
+        INC(turns); IF turns MOD 16 = 0 THEN Tidy(w, e, done) END
+      END
+    END
+  END;
+  IF last # NIL THEN last.next := e.poly; e.poly := done END; Tidy(w, e, NIL)
+END Normal;
+
+(* ---- Buchberger's algorithm ---- *)
+
+(* Common divided by the first term of element i. *)
+PROCEDURE Shift(VAR w: Work; common: Terms.Term; i: INTEGER): Terms.Term;
+VAR t, first: Terms.Term;
+BEGIN first := Poly(w, i); t := Terms.New(w.r); IF t # NIL THEN Terms.Mix(w.r, t, common, 1, first, -1) END
+RETURN t
+END Shift;
+
+(* T becomes the common multiple. Apart: the first terms have no variable in common. *)
+PROCEDURE Fill(VAR w: Work; a, b: INTEGER; t: Terms.Term; VAR apart: BOOLEAN);
+BEGIN apart := TRUE; IF t # NIL THEN Terms.Common(w.r, t, Poly(w, a), Poly(w, b), apart) END
+END Fill;
+
+PROCEDURE Common(VAR w: Work; a, b: INTEGER; VAR apart: BOOLEAN): Terms.Term;
+VAR t: Terms.Term;
+BEGIN t := Terms.New(w.r); Fill(w, a, b, t, apart)
+RETURN t
+END Common;
+
+(* The combination of two elements in which their first terms cancel, reduced. *)
+PROCEDURE Cancelled(VAR w: Work; a, b: INTEGER; common: Terms.Term): Element;
+VAR e: Element; g, one, c: Cell.Number; shift, u, v: Terms.Term;
+BEGIN
+  e := NewElement(w, NIL); Cell.FromInteger(1, one);
+  IF e # NIL THEN
+    u := Poly(w, a); v := Poly(w, b); Cell.GCD(u.c, v.c, g);
+    Cell.Divide(v.c, g, c); shift := Shift(w, common, a); IF shift # NIL THEN AddTo(w, e, one, At(w, a), c, shift, NIL); Terms.Free(w.r, shift) END;
+    Cell.Divide(u.c, g, c); Cell.Negate(c); shift := Shift(w, common, b); IF shift # NIL THEN AddTo(w, e, one, At(w, b), c, shift, NIL); Terms.Free(w.r, shift) END;
+    Normal(w, e, FALSE)
+  END
+RETURN e
+END Cancelled;
+
+(* The heap of both. The lowest common multiple comes first, and of equal ones the newest couple. *)
+PROCEDURE Joined(VAR w: Work; a, b: Couple): Couple;
+VAR order: INTEGER; other: Couple;
+BEGIN
+  IF a = NIL THEN a := b
+  ELSIF b # NIL THEN
+    order := Terms.Compare(w.r, a.common, b.common); IF order = 0 THEN order := b.b - a.b; IF order = 0 THEN order := b.a - a.a END END;
+    IF order > 0 THEN other := a; a := b; b := other END;
+    b.next := a.child; a.child := b; a.next := NIL
+  END
+RETURN a
+END Joined;
+
+(* Sort a list of couples, the lowest common multiple first. Of equal ones those come first that need not be done, and
+   then the newest. *)
+PROCEDURE Sort(VAR w: Work; VAR list: Couple);
+VAR a, b, end: Couple; order: INTEGER; first: BOOLEAN;
+BEGIN
+  a := list; b := list; IF b # NIL THEN b := b.next END;
+  IF b # NIL THEN
+    WHILE b # NIL DO b := b.next; IF b # NIL THEN b := b.next; a := a.next END END;
+    b := a.next; a.next := NIL; a := list; Sort(w, a); Sort(w, b); list := NIL; end := NIL;
+    WHILE (a # NIL) OR (b # NIL) DO
+      first := b = NIL; IF (a # NIL) & (b # NIL) THEN order := Terms.Compare(w.r, a.common, b.common); IF order = 0 THEN order := ORD(b.apart) - ORD(a.apart) END; first := (order < 0) OR (order = 0) & (a.a > b.a) END;
+      IF first THEN IF end = NIL THEN list := a ELSE end.next := a END; end := a; a := a.next ELSE IF end = NIL THEN list := b ELSE end.next := b END; end := b; b := b.next END
+    END;
+    end.next := NIL
+  END
+END Sort;
+
+(* Dropped couples are used again: each element that comes makes one with every other, and most are dropped at once. *)
+PROCEDURE Forget(VAR w: Work; couple: Couple);
+BEGIN couple.next := w.spare; w.spare := couple
+END Forget;
+
+PROCEDURE NewCouple(VAR w: Work): Couple;
+VAR couple: Couple;
+BEGIN
+  IF w.spare # NIL THEN couple := w.spare; w.spare := couple.next
+  ELSE
+    NEW(couple); IF couple = NIL THEN w.r.stop := Modular.OutOfMemory ELSE couple.common := Terms.New(w.r); IF couple.common = NIL THEN FREE(couple); couple := NIL END END
+  END
+RETURN couple
+END NewCouple;
+
+(* Remember those couples of the last element with the others that have to be done, by the criteria of Gebauer and Moeller
+   (1988): a couple is of no use if the first terms have no variable in common, or if the common multiple of another
+   couple of the last element divides its own; of those with the same one only one counts, and none if there is one
+   without a common variable among them. An element whose first term the new one divides gets no more couples. *)
+PROCEDURE Match(VAR w: Work);
+VAR i, last: INTEGER; couple, list, rest, kept: Couple; e, x: Element;
+BEGIN
+  last := w.count - 1; e := At(w, last); list := NIL;
+  FOR i := 0 TO last - 1 DO
+    x := At(w, i);
+    IF (w.r.stop = 0) & ~x.passed THEN
+      x.passed := Terms.Divides(w.r, e.poly, x.poly); couple := NewCouple(w);
+      IF couple # NIL THEN couple.next := list; couple.child := NIL; couple.a := i; couple.b := last; Fill(w, i, last, couple.common, couple.apart); list := couple END
+    END
+  END;
+  Modular.Spend(w.r, last); IF w.r.stop = 0 THEN Sort(w, list) END; kept := NIL;
+  WHILE list # NIL DO                                  (* what divides a term is not above it, so it came before *)
+    couple := list; list := list.next; rest := kept;
+    IF w.r.stop = 0 THEN i := 1; WHILE (rest # NIL) & ~Terms.Divides(w.r, rest.common, couple.common) DO rest := rest.next; INC(i) END; Modular.Spend(w.r, i) END;
+    IF (rest = NIL) & (w.r.stop = 0) THEN couple.next := kept; kept := couple ELSE Forget(w, couple) END
+  END;
+  WHILE kept # NIL DO couple := kept; kept := kept.next; couple.next := NIL; IF couple.apart THEN Forget(w, couple) ELSE w.couples := Joined(w, couple, w.couples) END END
+END Match;
+
+(* Take out the couple that comes first. What was below it is joined two by two, and then all of that from the last to the
+   first: so the steps for a couple grow with the logarithm of how many there are. *)
+PROCEDURE Lowest(VAR w: Work): Couple;
+VAR best, list, pairs, a, b, rest: Couple;
+BEGIN
+  best := w.couples; list := best.child; best.child := NIL; pairs := NIL;
+  WHILE list # NIL DO
+    a := list; b := a.next; list := NIL; IF b # NIL THEN list := b.next; b.next := NIL END; a.next := NIL;
+    a := Joined(w, a, b); a.next := pairs; pairs := a
+  END;
+  rest := NIL; WHILE pairs # NIL DO a := pairs; pairs := a.next; a.next := NIL; rest := Joined(w, rest, a) END;
+  w.couples := rest
+RETURN best
+END Lowest;
+
+(* An element that came after both of the couple divides the common multiple, and makes a lower one with each of the two:
+   then this couple is of no use, for those two were enough (the last criterion of Gebauer and Moeller). *)
+PROCEDURE Covered(VAR w: Work; couple: Couple): BOOLEAN;
+VAR k: INTEGER; found: BOOLEAN; x: Terms.Term;
+
+  PROCEDURE Lower(i: INTEGER): BOOLEAN;                (* the common multiple of i and x is not the whole common multiple of the couple *)
+  RETURN ~Terms.IsCommon(Poly(w, i), x, couple.common)
+  END Lower;
+
+BEGIN
+  found := FALSE; k := couple.b + 1; WHILE ~found & (k < w.count) DO x := Poly(w, k); found := Terms.Divides(w.r, x, couple.common) & Lower(couple.a) & Lower(couple.b); INC(k) END
+RETURN found
+END Covered;
+
+PROCEDURE Above(VAR w: Work; i: INTEGER; e: Element): BOOLEAN;                 (* by first terms *)
+RETURN Terms.Compare(w.r, Poly(w, i), e.poly) > 0
+END Above;
+
+(* Make the elements a reduced Groebner basis, the lowest first term first. *)
+PROCEDURE Complete(VAR w: Work);
+VAR couple: Couple; e, x: Element; i, j, kept: INTEGER; rows: BOOLEAN;
+BEGIN
+  rows := w.rows;
+  WHILE (w.couples # NIL) & (w.r.stop = 0) DO
+    couple := Lowest(w); Modular.Spend(w.r, w.count);
+    IF ~Covered(w, couple) THEN
+      w.rows := FALSE; e := Cancelled(w, couple.a, couple.b, couple.common); w.rows := rows;                  (* most come to 0, and need no cofactors *)
+      IF rows & (e # NIL) THEN IF e.poly # NIL THEN FreeElement(w, e); e := Cancelled(w, couple.a, couple.b, couple.common) END END;
+      IF e # NIL THEN IF (e.poly = NIL) OR (w.r.stop # 0) THEN FreeElement(w, e) ELSE Put(w, e); IF w.r.stop = 0 THEN Match(w) END END END END;
+    Forget(w, couple)
+  END;
+  IF w.r.stop = 0 THEN
+    FOR i := 0 TO w.count - 1 DO j := 0; x := At(w, i); WHILE (j < w.count) & ~x.gone DO x.gone := (j # i) & ~Gone(w, j) & Terms.Divides(w.r, Poly(w, j), Poly(w, i)); INC(j) END END;
+    kept := 0; FOR i := 0 TO w.count - 1 DO e := At(w, i); IF e.gone OR (w.r.stop # 0) THEN FreeElement(w, e) ELSE Set(w, kept, e); INC(kept) END END; w.count := kept;
+    FOR i := 1 TO w.count - 1 DO e := At(w, i); j := i; WHILE (j > 0) & Above(w, j - 1, e) DO Set(w, j, At(w, j - 1)); DEC(j) END; Set(w, j, e) END;
+    (* The lowest first: so all are taken away as they will be, and powers do not pile up. *)
+    FOR i := 0 TO w.count - 1 DO x := At(w, i); x.gone := TRUE; Normal(w, x, FALSE); x.gone := FALSE END
+  END
+END Complete;
+
+(* ---- The operations ---- *)
+
+(* Read the names and prepare. *)
+PROCEDURE Begin(VAR w: Work; names: STRING; order: INTEGER; rows: BOOLEAN; limits: Algebra.Limits);
+VAR scan: Text.Scanner; name: STRING;
+BEGIN
+  ASSERT((order = Lexicographic) OR (order = GradedReverse)); w.status := Ok; w.count := 0; w.couples := NIL; w.spare := NIL; w.rows := rows; Packed.Empty(w.ring);
+  IF Text.Fields(names, " ", scan) THEN
+    WHILE Text.NextField(scan, name) DO
+      IF (LEN(name) > 0) & (w.status = Ok) THEN
+        IF ~Packed.IsName(name) OR (Packed.Find(w.ring, name) >= 0) THEN w.status := Syntax ELSIF ~Packed.Insert(w.ring, w.ring.count, name) THEN w.status := TooLarge END
+      END
+    END
+  END;
+  Packed.Start(w.ring, limits, w.r); w.r.order := order
+END Begin;
+
+(* p as an element that is itself: generator # -1 says which one. *)
+PROCEDURE Take(VAR w: Work; p: Algebra.Polynomial; generator: INTEGER): Element;
+VAR e: Element; i: INTEGER;
+BEGIN
+  e := NIL; FOR i := 0 TO p.variables - 1 DO IF (Packed.Find(w.ring, Packed.Name(p, i)) < 0) & (w.status = Ok) THEN w.status := WrongVariables END END;
+  IF w.status = Ok THEN
+    e := NewElement(w, Packed.Load(w.r, p, w.ring));
+    IF (e # NIL) & (generator >= 0) THEN NEW(e.row); IF e.row = NIL THEN w.r.stop := Modular.OutOfMemory ELSE e.row.generator := generator; Packed.Below(p, e.below); e.row.poly := Terms.FromCell(w.r, e.below); Cell.FromInteger(1, e.below) END END
+  END
+RETURN e
+END Take;
+
+PROCEDURE Find(generators: Algebra.List; names: STRING; order: INTEGER; limits: Algebra.Limits; rows: BOOLEAN; VAR basis, cofactors: Algebra.List): INTEGER;
+VAR w: Work; e: Element; p: Algebra.Polynomial; i, j, status: INTEGER; new, factors: Algebra.List; one: Cell.Number; row: Row; t: Terms.Term;
+BEGIN
+  Begin(w, names, order, rows, limits); Cell.FromInteger(1, one);
+  FOR i := 0 TO Algebra.Count(generators) - 1 DO
+    IF (w.status = Ok) & (w.r.stop = 0) THEN
+      Algebra.Get(generators, i, p); e := Take(w, p, i * ORD(rows) - ORD(~rows)); IF e # NIL THEN Normal(w, e, FALSE); IF (e.poly = NIL) OR (w.r.stop # 0) THEN FreeElement(w, e) ELSE Put(w, e); IF w.r.stop = 0 THEN Match(w) END END END
+    END
+  END;
+  IF w.status = Ok THEN Complete(w) END;
+  FOR i := 0 TO w.count - 1 DO
+    IF (w.status = Ok) & (w.r.stop = 0) THEN
+      e := At(w, i); Packed.Store(w.r, e.poly, one, w.ring, p); Algebra.AddTo(new, p);
+      IF rows THEN
+        FOR j := 0 TO Algebra.Count(generators) - 1 DO
+          row := e.row; WHILE (row # NIL) & (row.generator # j) DO row := row.next END; t := NIL; IF row # NIL THEN t := row.poly; row.poly := NIL END; IF w.r.stop = 0 THEN Packed.Store(w.r, t, e.below, w.ring, p); Algebra.AddTo(factors, p) ELSE Terms.Free(w.r, t) END
+        END
+      END
+    END
+  END;
+  status := End(w); IF status = Ok THEN basis := new; IF rows THEN cofactors := factors END END
+RETURN status
+END Find;
+
+(** The same as Basis, within limits. *)
+PROCEDURE BasisWithin*(generators: Algebra.List; names: STRING; order: INTEGER; limits: Algebra.Limits; VAR basis: Algebra.List): INTEGER;
+VAR none: Algebra.List;
+BEGIN
+RETURN Find(generators, names, order, limits, FALSE, basis, none)
+END BasisWithin;
+
+(** The reduced Groebner basis of the generators. Names are all variables that occur, the highest first, with spaces between them.
+    Order is Lexicographic or GradedReverse.
+    The limits are those of Defaults. *)
+PROCEDURE Basis*(generators: Algebra.List; names: STRING; order: INTEGER; VAR basis: Algebra.List): INTEGER;
+VAR limits: Algebra.Limits;
+BEGIN Algebra.Defaults(limits)
+RETURN BasisWithin(generators, names, order, limits, basis)
+END Basis;
+
+(** Also how the basis comes from the generators: number i of it is the sum of
+    cofactor i * n + j times generator j, for the n generators. This takes more
+    time and memory. *)
+PROCEDURE BasisWithCofactors*(generators: Algebra.List; names: STRING; order: INTEGER; VAR basis, cofactors: Algebra.List): INTEGER;
+VAR limits: Algebra.Limits;
+BEGIN Algebra.Defaults(limits)
+RETURN Find(generators, names, order, limits, TRUE, basis, cofactors)
+END BasisWithCofactors;
+
+(* Load a list that is said to be a basis. *)
+PROCEDURE Load(VAR w: Work; basis: Algebra.List);
+VAR i: INTEGER; p: Algebra.Polynomial; e: Element;
+BEGIN FOR i := 0 TO Algebra.Count(basis) - 1 DO IF (w.status = Ok) & (w.r.stop = 0) THEN Algebra.Get(basis, i, p); IF p.terms > 0 THEN e := Take(w, p, -1); IF e # NIL THEN Put(w, e) END END END END
+END Load;
+
+(** What is left of p when multiples of the basis are taken away until no term is
+    divisible by the first term of one of them. For a Groebner basis there is
+    only one such remainder, and it is 0 exactly if p is a combination of the
+    basis. Give the names and the order with which the basis was made: with another order, or for a list that is no basis,
+    a rest that is not 0 says nothing. *)
+PROCEDURE Reduce*(p: Algebra.Polynomial; basis: Algebra.List; names: STRING; order: INTEGER; VAR remainder: Algebra.Polynomial): INTEGER;
+VAR w: Work; e: Element; limits: Algebra.Limits; new: Algebra.Polynomial; status: INTEGER;
+BEGIN
+  Algebra.Defaults(limits); Begin(w, names, order, TRUE, limits); Load(w, basis); e := NIL; IF w.status = Ok THEN e := Take(w, p, 0) END;
+  IF e # NIL THEN
+    Normal(w, e, FALSE);                               (* below * poly = row * p - multiples of the basis, and row is a number *)
+    IF (e.poly # NIL) & (w.r.stop = 0) THEN Terms.Grow(w.r, e.poly, e.below); Packed.Store(w.r, e.poly, e.row.poly.c, w.ring, new) END; FreeElement(w, e)
+  END;
+  status := End(w); IF status = Ok THEN remainder := new END
+RETURN status
+END Reduce;
+
+(* The combination of a and b need not be looked at, because of a third element k whose first term divides their common
+   multiple. The combination of a and b is then made of those of a with k and of b with k, times terms (Buchberger's second
+   criterion, 1979). These two must count themselves, and nothing may lean on itself in a circle: so both must come before
+   the couple in one order of all couples. That order is by the common multiple, and of equal ones by the numbers of the
+   elements. The common multiples with k divide that of a and b, so they are lower unless they are the same. Then the
+   couple with k comes first if k is less than the element that it stands for. *)
+PROCEDURE Follows(VAR w: Work; a, b: INTEGER; common: Terms.Term): BOOLEAN;
+VAR k: INTEGER; found: BOOLEAN; x: Terms.Term;
+
+  PROCEDURE Before(i, other: INTEGER): BOOLEAN;        (* the couple of i and k comes before that of i and the other *)
+  RETURN ~Terms.IsCommon(Poly(w, i), x, common) OR (k < other)
+  END Before;
+
+BEGIN
+  found := FALSE; k := 0;
+  WHILE ~found & (k < w.count) DO IF (k # a) & (k # b) THEN x := Poly(w, k); found := Terms.Divides(w.r, x, common) & Before(a, b) & Before(b, a) END; INC(k) END;
+  Modular.Spend(w.r, k)
+RETURN found
+END Follows;
+
+(** Go through a result of BasisWithCofactors, or of another program, without
+    finding a basis. Ok means that this is certain: every polynomial of the
+    basis is the sum of cofactors times generators, by multiplying out; every
+    generator is a combination of the basis; and the basis is a Groebner basis,
+    because each combination of two in which the first terms cancel comes to 0
+    (Buchberger's theorem). Two kinds of combinations are known to come to 0
+    from the first terms alone and are passed over: those of two elements whose
+    first terms have no variable in common, and those that others are enough
+    for (Buchberger's two criteria). Refused means that something of this does not hold. *)
+PROCEDURE Check*(generators, basis, cofactors: Algebra.List; names: STRING; order: INTEGER): INTEGER;
+VAR w: Work; e: Element; limits: Algebra.Limits; status, i, j, n: INTEGER; p, q, sum: Algebra.Polynomial; common: Terms.Term; apart: BOOLEAN;
+BEGIN
+  n := Algebra.Count(generators); status := Ok; IF Algebra.Count(cofactors) # n * Algebra.Count(basis) THEN status := Refused END;
+  FOR i := 0 TO Algebra.Count(basis) - 1 DO
+    IF status = Ok THEN
+      Algebra.Get(basis, i, sum);
+      FOR j := 0 TO n - 1 DO IF status = Ok THEN Algebra.Get(cofactors, i * n + j, p); Algebra.Get(generators, j, q); status := Algebra.Multiply(p, q, p); IF status = Ok THEN status := Algebra.Subtract(sum, p, sum) END END END;
+      IF (status = Ok) & ~Algebra.IsZero(sum) THEN status := Refused END
+    END
+  END;
+  FOR j := 0 TO n - 1 DO IF status = Ok THEN Algebra.Get(generators, j, p); status := Reduce(p, basis, names, order, q); IF (status = Ok) & ~Algebra.IsZero(q) THEN status := Refused END END END;
+  IF status = Ok THEN
+    Algebra.Defaults(limits); Begin(w, names, order, FALSE, limits); Load(w, basis);
+    FOR i := 0 TO w.count - 1 DO
+      FOR j := 0 TO i - 1 DO
+        IF (w.r.stop = 0) & (w.status = Ok) THEN
+          common := Common(w, i, j, apart); e := NIL;
+          (* Apart: f = u + p and g = v + q with the first terms u and v. The combination v f - u g is g p - f q. If the first terms of these two
+             were the same, u would divide that of p, which is below u. So nothing cancels, and taking off multiples of g and f leaves 0. *)
+          IF (common # NIL) & ~apart THEN IF ~Follows(w, i, j, common) THEN e := Cancelled(w, i, j, common) END END;
+          IF common # NIL THEN Terms.Free(w.r, common) END;
+          IF e # NIL THEN IF (e.poly # NIL) & (w.r.stop = 0) THEN w.status := Refused END; FreeElement(w, e) END
+        END
+      END
+    END;
+    status := End(w)
+  END
+RETURN status
+END Check;
+END Numbers.Groebner.

@@ -1,0 +1,56 @@
+MODULE Main;
+(* Parameters from end to end of the REALs: no trap, no endless loop, no NaN, and two parts
+   of 1. tests/special and tests/distributions compare values. *)
+IMPORT N := Numbers, F := Numbers.Special, D := Numbers.Distributions, Random;
+CONST Sizes = 9;
+VAR size: ARRAY Sizes OF REAL;
+
+PROCEDURE Two(p, q: REAL);
+BEGIN ASSERT((p >= 0.0) & (q >= 0.0) & (ABS(p + q - 1.0) < 3.0E-16)) END Two;
+
+PROCEDURE Law(status: INTEGER; d: D.Distribution; hasMean: BOOLEAN; VAR s: Random.State);
+VAR k: INTEGER; x, y: REAL;
+BEGIN
+  ASSERT(status = N.Ok); ASSERT(~hasMean OR (D.Mean(d) = D.Mean(d)) & (D.Variance(d) >= 0.0));
+  FOR k := 0 TO 3 DO
+    CASE k OF 0: x := 1.0E-300 | 1: x := 0.3 | 2: x := N.NextDown(1.0) | 3: x := D.Sample(s, d) END;
+    ASSERT(x = x);
+    IF k < 3 THEN y := D.InverseUpper(d, x); ASSERT(y = y); y := D.InverseLower(d, x); ASSERT(y = y) ELSE y := x END;
+    Two(D.Lower(d, y), D.Upper(d, y)); ASSERT(D.Density(d, y) >= 0.0)
+  END
+END Law;
+
+PROCEDURE Extremes;
+VAR i, j, k: INTEGER; a, b, x, y: REAL; s: Random.State; d: D.Distribution;
+BEGIN
+  Random.Seed(s, 7);
+  size[0] := N.MinReal; size[1] := 1.0E-200; size[2] := 1.0E-30; size[3] := 0.5; size[4] := 37.0; size[5] := 1.0E+30;
+  size[6] := 1.0E+60; size[7] := 1.0E+101; size[8] := N.MaxReal;
+  FOR i := 0 TO Sizes - 1 DO
+    a := size[i]; x := F.InverseGammaP(a, 0.5); ASSERT(x >= 0.0); x := F.InverseGammaQ(a, 1.0E-300); ASSERT(x >= 0.0);
+    IF i > 0 THEN Law(D.Student(a, d), d, FALSE, s) END; Law(D.Poisson(a, d), d, TRUE, s);
+    FOR j := 0 TO Sizes - 1 DO
+      b := size[j]; Two(F.GammaP(a, b), F.GammaQ(a, b)); ASSERT(F.Beta(a, b) >= 0.0); ASSERT(F.LogBeta(a, b) = F.LogBeta(b, a));
+      FOR k := 0 TO 4 DO
+        CASE k OF 0: x := N.MinReal | 1: x := 1.0E-9 | 2: x := 0.5 | 3: x := a / (a + b) | 4: x := N.NextDown(1.0) END;
+        Two(F.BetaP(a, b, x), F.BetaQ(a, b, x))
+      END;
+      x := F.InverseBetaP(a, b, 0.25); ASSERT((x >= 0.0) & (x <= 1.0)); x := F.InverseBetaQ(a, b, 1.0E-300); ASSERT((x >= 0.0) & (x <= 1.0));
+      Law(D.Gamma(a, b, d), d, TRUE, s); Law(D.Weibull(a, b, d), d, TRUE, s); Law(D.Beta(a, b, d), d, TRUE, s); Law(D.LogNormal(-a, b, d), d, TRUE, s);
+      IF (i > 0) & (j > 0) THEN Law(D.F(a, b, d), d, FALSE, s) END;
+      IF b < 1.0 THEN Law(D.NegativeBinomial(a, b, d), d, TRUE, s) END
+    END
+  END;
+  y := F.LogBeta(N.MaxReal, N.MaxReal); ASSERT((y < 0.0) & N.IsInfinite(y));
+  (* These once ran for ever: one end of the range is out of sight from the other. *)
+  x := F.InverseBetaP(0.027974984083842358, 1.1863642752407852E+27, 0.5844608707784413); ASSERT((x > 0.0) & (x < 1.0E-26));
+  ASSERT(F.GammaP(29.176025788065417, N.MinReal) = 0.0);
+  ASSERT(F.InverseBetaP(1.386587044435668E+37, 0.01894848646384606, 0.4395504051815695) = 1.0);
+  x := F.InverseBetaQ(0.030845393804523336, 5.255770325236037E+82, 0.3359061455075366); ASSERT((x > 0.0) & (x < 1.0E-81))
+END Extremes;
+
+PROCEDURE main(): INTEGER;
+BEGIN Extremes
+RETURN 0
+END main;
+END Main.

@@ -1,0 +1,112 @@
+MODULE Main;
+(* The constants of Numbers.Differential and Numbers.Quadrature, judged by the
+   equations that define them: first those that the modules really use, seen from
+   outside, and then the tables, also what only the estimates of errors use. *)
+IMPORT Math, M := Numbers.Matrix, F := Numbers.Functions, E := Numbers.Differential, Q := Numbers.Quadrature, Grid := Numbers.Internal.Grid, Tables := Numbers.Internal.Tables;
+
+CONST Stages = 7;
+
+TYPE
+  Row = ARRAY Stages OF REAL;
+  Watch = RECORD (F.Context) calls: INTEGER; time: Row; seen: ARRAY Stages OF Row END;
+  Power = RECORD (F.Context) n: INTEGER END;
+
+VAR a: ARRAY Stages OF Row; c, one: Row;
+
+(* In call j only the slope of element j is 1. So a state holds in element j what
+   the slope of call j counts for, times the step: the table itself. *)
+PROCEDURE Show(t: REAL; y: ARRAY OF REAL; VAR dy: ARRAY OF REAL; VAR w: F.Context);
+VAR i, k: INTEGER;
+BEGIN
+  k := w(Watch).calls; INC(w(Watch).calls); FOR i := 0 TO Stages - 1 DO dy[i] := 0.0 END;
+  IF k < Stages THEN w(Watch).time[k] := t; FOR i := 0 TO Stages - 1 DO w(Watch).seen[k][i] := y[i] END; dy[k] := 1.0 END
+END Show;
+
+PROCEDURE Times(x, y: Row; VAR z: Row);
+VAR i: INTEGER;
+BEGIN FOR i := 0 TO Stages - 1 DO z[i] := x[i] * y[i] END END Times;
+
+PROCEDURE Through(x: Row; VAR y: Row);  (* y := a x *)
+VAR i, j: INTEGER; s: REAL;
+BEGIN FOR i := 0 TO Stages - 1 DO s := 0.0; FOR j := 0 TO Stages - 1 DO s := s + a[i][j] * x[j] END; y[i] := s END END Through;
+
+(* The last row is the result. For order 5 it must give 1 / density for each of the
+   17 rooted trees with up to 5 nodes (Butcher). *)
+PROCEDURE Tree(x: Row; density: REAL);
+VAR j: INTEGER; s: REAL;
+BEGIN s := 0.0; FOR j := 0 TO Stages - 1 DO s := s + a[Stages - 1][j] * x[j] END; ASSERT(ABS(s - 1.0 / density) <= 2.0E-15) END Tree;
+
+PROCEDURE Method;
+VAR w: Watch; first: M.Matrix; path: E.Path; i, j, status: INTEGER; h, s: REAL; c2, c3, c4, ac, ac2, ac3, aac, x, y: Row;
+BEGIN
+  w.calls := 0; M.Zero(Stages, 1, first); ASSERT(E.Start(0.0, first, path) = E.Ok); status := E.SolveWith(path, Show, w, 1.0); ASSERT(w.calls >= Stages); h := w.time[Stages - 1]; ASSERT(h > 0.0);
+  FOR i := 0 TO Stages - 1 DO c[i] := w.time[i] / h; one[i] := 1.0; s := 0.0; FOR j := 0 TO Stages - 1 DO a[i][j] := w.seen[i][j] / h; s := s + a[i][j] END; ASSERT(ABS(s - c[i]) <= 4.0E-15) END;
+  Times(c, c, c2); Times(c2, c, c3); Times(c2, c2, c4); Through(c, ac); Through(c2, ac2); Through(c3, ac3); Through(ac, aac);
+  Tree(one, 1.0); Tree(c, 2.0); Tree(c2, 3.0); Tree(ac, 6.0); Tree(c3, 4.0); Times(c, ac, x); Tree(x, 8.0); Tree(ac2, 12.0); Tree(aac, 24.0);
+  Tree(c4, 5.0); Times(c2, ac, y); Tree(y, 10.0); Times(c, ac2, y); Tree(y, 15.0); Times(c, aac, y); Tree(y, 30.0); Times(ac, ac, y); Tree(y, 20.0);
+  Tree(ac3, 20.0); Through(x, y); Tree(y, 40.0); Through(ac2, y); Tree(y, 60.0); Through(aac, y); Tree(y, 120.0)
+END Method;
+
+PROCEDURE Raise(x: REAL; VAR p: F.Context): REAL;
+VAR i: INTEGER; y: REAL;
+BEGIN y := 1.0; FOR i := 1 TO p(Power).n DO y := y * x END
+RETURN y
+END Raise;
+
+(* A rule with 21 points and the right constants is exact for every power up to 31. *)
+PROCEDURE Rule;
+VAR p: Power; r: Q.Integral; n: INTEGER; want: REAL;
+BEGIN
+  FOR n := 0 TO 31 DO
+    p.n := n; want := 0.0; IF ~ODD(n) THEN want := 2.0 / FLT(n + 1) END; ASSERT(Q.IntegrateWith(Raise, p, -1.0, 1.0, r) = Q.Ok); ASSERT(ABS(r.value - want) <= 4.5E-16);
+    ASSERT(Q.IntegrateWith(Raise, p, 0.0, 1.0, r) = Q.Ok); ASSERT(ABS(r.value * FLT(n + 1) - 1.0) <= 1.0E-15)
+  END
+END Rule;
+
+(* What the results of order 5 and 4 differ in gives 0 for each of the 8 trees with up
+   to 4 nodes. That leaves its size open, and the size is chosen: the weight of the last
+   slope in the result of order 4 is 1/40 (Dormand and Prince, 1980). *)
+PROCEDURE Comparison;
+VAR i, j: INTEGER; c2, c3, ac, ac2, aac, x: Row;
+
+  PROCEDURE None(x: Row);
+  VAR j: INTEGER; s: REAL;
+  BEGIN s := 0.0; FOR j := 0 TO Stages - 1 DO s := s + Tables.e[j] * x[j] END; ASSERT(ABS(s) <= 5.0E-17) END None;
+
+BEGIN
+  FOR i := 0 TO Stages - 1 DO c[i] := Tables.c[i]; FOR j := 0 TO Stages - 1 DO a[i][j] := Tables.a[i, j] END END;
+  Times(c, c, c2); Times(c2, c, c3); Through(c, ac); Through(c2, ac2); Through(ac, aac); Times(c, ac, x);
+  None(one); None(c); None(c2); None(ac); None(c3); None(x); None(ac2); None(aac); ASSERT(Tables.e[Stages - 1] = -1.0 / 40.0)
+END Comparison;
+
+(* The rule of Gauss with 10 points is exact for powers up to 19, that of Kronrod up to
+   31, and the value at the end for powers up to 20, where it is 1. Odd powers cancel
+   in the rules. All sums are made with about 32 digits. *)
+PROCEDURE Rules;
+VAR n, i, k: INTEGER; hi, lo, p, high, low, want: REAL;
+BEGIN
+  FOR n := 0 TO 31 DO
+    want := 2.0 / FLT(n + 1); high := 0.0; low := 0.0; hi := 0.0; lo := 0.0;
+    FOR i := 0 TO 10 DO
+      p := 1.0; FOR k := 1 TO n DO p := p * Tables.node[i] END; k := 2; IF i = 0 THEN k := 1 END;
+      Grid.AddProduct(FLT(k) * Tables.gauss[i], p, hi, lo); Grid.AddProduct(FLT(k) * Tables.kronrod[i], p, high, low)
+    END;
+    IF ~ODD(n) THEN
+      IF n < 20 THEN ASSERT(ABS((hi - want) + lo) <= 3.0E-16) END;
+      ASSERT(ABS((high - want) + low) <= 3.0E-16)
+    END;
+    IF n <= 20 THEN
+      hi := -1.0; lo := 0.0;
+      FOR i := 0 TO 10 DO
+        p := 1.0; FOR k := 1 TO n DO p := p * Tables.node[i] END; Grid.AddProduct(Tables.near[i], p, hi, lo); IF ODD(n) THEN p := -p END; Grid.AddProduct(Tables.far[i], p, hi, lo)
+      END;
+      ASSERT(ABS(hi + lo) <= 1.0E-15)
+    END
+  END
+END Rules;
+
+PROCEDURE main*(): INTEGER;
+BEGIN Method; Comparison; Rules; Rule
+RETURN 0
+END main;
+END Main.

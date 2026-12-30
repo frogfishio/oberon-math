@@ -1,0 +1,114 @@
+(* What happens when memory runs out: the answer is right, or it is undecided
+   because of NoMemory. The program takes all memory but for a few blocks, more
+   of them each time, so it must have a bound: copy it to tests/src/Main.ob and call
+     oberon run --release --member tests --heap-size 8M
+   Without a bound it stops at once. Each of the seven must have been on both sides:
+   too little memory, and enough. How much is enough may change with the library, so
+   no number of blocks is asked. At the end nearly as many blocks must fit as at the
+   first time, or memory was lost. Texts and lists are another matter: when there is no
+   memory for a longer STRING or List, as for a proof or the certificate of a long
+   search, the program traps. Here no proof is kept, and the certificates are short. *)
+MODULE Main;
+IMPORT Program := Numbers.Program, Optimum := Numbers.Optimum, Certificate := Numbers.Certificate, SAT := Numbers.SAT, Formula := Numbers.Formula,
+  Breaking := Numbers.Breaking, Cases := Numbers.Cases, Proof := Numbers.Proof, List := Numbers.List, Search, Console := IO.Console, Files := IO.Files, IO, Text;
+
+CONST
+  Size = 12; Splits = 4;                               (* variables without and with whole values. If a list of the certificate meets the end
+                                                          of the memory first, this test traps: another number of splits helps then. The size of the heap
+                                                          counts too: 7 to 9 MB are right, and with 10 MB it traps *)
+  Most = 400; Few = 60;                                (* blocks with which everything, or the program with whole values, can be solved *)
+  Lost = 20;                                           (* blocks that may be in pieces at the end *)
+
+TYPE
+  Block = POINTER TO RECORD next: Block; fill: ARRAY 1000 OF INTEGER END;
+  Tally = RECORD blocked, solved: INTEGER END;
+
+VAR blocks: Block; taken, first: INTEGER;            (* first: the blocks that fitted the first time *)
+
+PROCEDURE Give(count: INTEGER);
+VAR b: Block; i: INTEGER;
+BEGIN FOR i := 1 TO count DO IF blocks # NIL THEN b := blocks; blocks := b.next; FREE(b); DEC(taken) END END
+END Give;
+
+PROCEDURE Leave(count: INTEGER);
+VAR b: Block;
+BEGIN
+  REPEAT NEW(b); IF b # NIL THEN b.next := blocks; blocks := b; INC(taken) END; ASSERT(taken < 2000) UNTIL b = NIL;       (* no bound: see above *)
+  IF first = 0 THEN first := taken END;
+  Give(count)
+END Leave;
+
+PROCEDURE Both(name: STRING; t: Tally);
+BEGIN
+  ASSERT(Console.PrintLine(name + ": " + Text.FromInt(t.blocked) + " times without memory, " + Text.FromInt(t.solved) + " times solved") = 0);
+  ASSERT((t.blocked > 0) & (t.solved > 0))
+END Both;
+
+(* The most of x1 + x2 + ..., all whole. Without that each would be 1 1/2, so each needs a split, and one side of it is empty at once. *)
+PROCEDURE MakeWhole(VAR p: Program.Program);
+VAR i, at: INTEGER; sum: STRING;
+BEGIN
+  sum := "0"; ASSERT(Program.Variable(p, "y") = 1); ASSERT(Program.Add(p, "0 <= y <= 1", at) = Program.Ok);
+  FOR i := 1 TO Splits DO
+    Program.MakeInteger(p, Program.Variable(p, "x" + Text.FromInt(i))); ASSERT(Program.Add(p, "0 <= x" + Text.FromInt(i), at) = Program.Ok);
+    ASSERT(Program.Add(p, "3 x" + Text.FromInt(i) + " - 1/2 y <= 4", at) = Program.Ok); sum := sum + " + x" + Text.FromInt(i)
+  END;
+  ASSERT(Program.Largest(p, sum, at) = Program.Ok)
+END MakeWhole;
+
+(* Right, or undecided because of the memory. *)
+PROCEDURE Try(p: Program.Program; best: Certificate.Answer; count: INTEGER; VAR t: Tally);
+VAR again: Certificate.Answer; verdict: INTEGER;
+BEGIN
+  Leave(count); verdict := Optimum.Solve(p, again); Give(2000);
+  IF verdict = Optimum.Undecided THEN ASSERT(again.reason = Optimum.NoMemory); INC(t.blocked)
+  ELSE ASSERT((verdict = Optimum.Optimal) & (Certificate.Format(p, again) = Certificate.Format(p, best))); INC(t.solved)
+  END
+END Try;
+
+PROCEDURE main(): INTEGER;
+VAR p, q: Program.Program; best, whole: Certificate.Answer; f: Formula.Formula; answer: SAT.Answer; limits, all: SAT.Limits; b, c: Breaking.Order;
+  table: List.List; i, j, k, at, verdict: INTEGER; largest, splits, clauses, order, checks, turns, records, searches: Tally; small: Formula.Formula; run, again: Cases.Run; none: List.List;
+BEGIN
+  FOR i := 1 TO Size DO k := Program.Variable(p, "x" + Text.FromInt(i)); ASSERT(Program.Add(p, "0 <= x" + Text.FromInt(i), at) = Program.Ok) END;
+  FOR i := 2 TO Size DO ASSERT(Program.Add(p, "x" + Text.FromInt(i) + " + x1 <= " + Text.FromInt(i), at) = Program.Ok) END;
+  ASSERT(Program.Largest(p, "x1 + x2 + x3 + 2 x12", at) = Program.Ok); ASSERT(Optimum.Solve(p, best) = Optimum.Optimal);
+  MakeWhole(q); ASSERT(Optimum.Solve(q, whole) = Optimum.Optimal); ASSERT(List.Count(whole.tree) > Splits);
+  FOR i := 0 TO 6 DO                                   (* seven pigeons, six holes *)
+    List.Clear(table); FOR j := 1 TO 6 DO List.Add(table, i * 6 + j); FOR k := 0 TO i - 1 DO Formula.Either(f, -(i * 6 + j), -(k * 6 + j)) END END;
+    Formula.Clause(f, table)
+  END;
+  List.Clear(table); FOR i := 1 TO 42 DO List.Add(table, i) END; Breaking.Start(f, b); SAT.Defaults(limits); limits.proof := FALSE;
+  FOR i := 0 TO Most BY 3 DO
+    Try(p, best, i, largest);
+    Leave(i); verdict := SAT.SolveWithin(f, limits, answer); Give(2000);
+    IF verdict = SAT.Undecided THEN ASSERT(answer.reason = SAT.NoMemory); INC(clauses.blocked) ELSE ASSERT(verdict = SAT.Unsatisfiable); INC(clauses.solved) END;
+    c := b; Leave(i); verdict := Breaking.Sort(c, table, 7, 0, at); Give(2000);
+    IF verdict # Breaking.Ok THEN ASSERT((verdict = Breaking.NoMemory) & (at = -1) & (Breaking.Lines(c) = 0)); INC(order.blocked) ELSE ASSERT(Breaking.Lines(c) > 0); INC(order.solved) END
+  END;
+  Formula.Require(small, 1); Formula.Require(small, -1);
+  FOR i := 0 TO Most BY 3 DO                           (* the solver needs less than the checker, so there are places for the one and not for the other *)
+    Leave(i); verdict := Proof.Check(small, "0\n", at); Give(2000);
+    IF verdict # Proof.Ok THEN ASSERT(verdict = Proof.NoMemory); INC(checks.blocked) ELSE INC(checks.solved) END;
+    Cases.Start(small, none, run); SAT.Defaults(all); Leave(i); verdict := Cases.Step(run, all, 0); Give(2000);
+    IF verdict # Cases.Ok THEN ASSERT(verdict = Cases.NoMemory); INC(turns.blocked) ELSE INC(turns.solved) END;
+    Cases.Start(small, none, run); Cases.Start(small, none, again); ASSERT(Cases.Next(run) = Cases.Ok);
+    Leave(i); verdict := Cases.Resume(again, Cases.Record(run), at); Give(2000);
+    IF verdict # Cases.Ok THEN ASSERT(verdict = Cases.NoMemory); INC(records.blocked) ELSE INC(records.solved) END
+  END;
+  FOR i := 0 TO Few DO Try(q, whole, i, splits) END;
+  Leave(0); ASSERT(taken > first - Lost); Give(2000);
+  FOR i := 0 TO Most BY 12 DO                          (* the program of docs/DISCRETE.md. With memory again it goes on from its file *)
+    Leave(i); verdict := Search.Solve(small, none, "memory.txt", all, 0, run); Give(2000);
+    IF verdict # Cases.Unsatisfiable THEN
+      ASSERT(verdict = Cases.NoMemory); INC(searches.blocked); ASSERT(Search.Solve(small, none, "memory.txt", all, 0, run) = Cases.Unsatisfiable)
+    ELSE INC(searches.solved)
+    END;
+    ASSERT(Files.Remove("memory.txt", at) = IO.Ok)
+  END;
+  Leave(0); ASSERT(first - taken < Lost); Give(2000);
+  Both("Optimum.Solve", largest); Both("Optimum.Solve with splits", splits); Both("SAT.SolveWithin", clauses); Both("Breaking.Sort", order);
+  Both("Proof.Check", checks); Both("Cases.Step", turns); Both("Cases.Resume", records); Both("Search.Solve", searches)
+RETURN 0
+END main;
+END Main.

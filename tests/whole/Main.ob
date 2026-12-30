@@ -1,0 +1,161 @@
+MODULE Main;
+(* Whole numbers and nearest fractions: every way to fail, and laws that need no table.
+   tests/integers compares values. *)
+IMPORT SYSTEM, N := Numbers, I := Numbers.Integers, F := Numbers.NearestFraction, Random;
+CONST Least = -I.MaxInteger - 1;
+
+(* |b| / 2g, rounded up. *)
+PROCEDURE Half(b, g: INTEGER): INTEGER;
+VAR q: INTEGER;
+BEGIN q := b DIV 2; IF q < 0 THEN q := -q END RETURN q DIV g + 1 END Half;
+
+(* a x + b y = g in 64 bits, with x and y as small as they can be. *)
+PROCEDURE Bezout(a, b: INTEGER);
+VAR g, x, y: INTEGER;
+
+  PROCEDURE Times(a, b: INTEGER): UINT64;
+  BEGIN RETURN SYSTEM.MUL64(SYSTEM.VAL(UINT64, a), SYSTEM.VAL(UINT64, b)) END Times;
+
+BEGIN
+  ASSERT(I.ExtendedGCD(a, b, g, x, y) = N.Ok); ASSERT(g = I.GCD(a, b));
+  ASSERT(SYSTEM.ADD64(Times(a, x), Times(b, y)) = SYSTEM.VAL(UINT64, g));
+  IF (a # 0) & (b # 0) THEN
+    ASSERT((x >= -I.MaxInteger) & (y >= -I.MaxInteger));
+    ASSERT((ABS(x) <= Half(b, g)) OR (ABS(x) = 1)); ASSERT((ABS(y) <= Half(a, g)) OR (ABS(y) = 1))
+  END
+END Bezout;
+
+(* Two moduli contradict each other and the third is too large: Undefined in every order. *)
+PROCEDURE Orders;
+VAR r, m: ARRAY 3 OF INTEGER; i, j, x, y: INTEGER;
+BEGIN
+  x := 7; y := 9;
+  FOR i := 0 TO 2 DO FOR j := 0 TO 2 DO IF i # j THEN
+    m[i] := 6; r[i] := 1; m[j] := 4; r[j] := 2; m[3 - i - j] := I.MaxInteger; r[3 - i - j] := 5;
+    ASSERT(I.ChineseRemainder(r, m, 3, x, y) = N.Undefined);
+    r[j] := 3; ASSERT(I.ChineseRemainder(r, m, 3, x, y) = N.TooLarge);
+    m[j] := 0; ASSERT(I.ChineseRemainder(r, m, 3, x, y) = N.InvalidRange); ASSERT((x = 7) & (y = 9))
+  END END END
+END Orders;
+
+PROCEDURE Failures;
+VAR a, b, c: ARRAY 3 OF INTEGER; x, y, z: INTEGER; f: I.Factors; flags: ARRAY 4 OF BOOLEAN;
+BEGIN
+  x := 7; y := 8; z := 9; a[0] := 4; a[1] := 6; a[2] := 0; b[0] := 1; b[1] := 2; f.count := 5;
+  ASSERT(I.LCM(I.MaxInteger, 2, x) = N.TooLarge); ASSERT(I.LCM(Least, 1, x) = N.TooLarge); ASSERT(I.ExtendedGCD(Least, 0, x, y, z) = N.TooLarge);
+  ASSERT(I.InverseMod(2, 4, x) = N.Undefined); ASSERT(I.InverseMod(2, 0, x) = N.InvalidRange);
+  ASSERT(I.ChineseRemainder(b, a, 2, x, y) = N.Undefined); b[1] := 3; ASSERT(I.ChineseRemainder(b, a, 3, x, y) = N.InvalidRange);
+  ASSERT(I.ChineseRemainder(b, a, 0, x, y) = N.TooFew); ASSERT(I.ChineseRemainder(b, a, 4, x, y) = N.InvalidRange);
+  c[0] := I.MaxInteger; c[1] := I.MaxInteger - 1; ASSERT(I.ChineseRemainder(b, c, 2, x, y) = N.TooLarge);
+  Orders;
+  ASSERT(I.NextPrime(I.MaxInteger, x) = N.TooLarge); ASSERT(I.PreviousPrime(2, x) = N.Undefined);
+  ASSERT(I.Factor(0, f) = N.InvalidRange); ASSERT(f.count = 5); ASSERT(I.DivisorSum(0, x) = N.InvalidRange); ASSERT(I.DivisorSum(I.MaxInteger - 1, x) = N.TooLarge);
+  ASSERT(I.Divisors(6, a, x) = N.NoSpace); ASSERT(a[0] = 4); ASSERT(I.Divisors(-6, a, x) = N.InvalidRange);
+  ASSERT(I.Power(10, 19, x) = N.TooLarge); ASSERT(I.Power(2, -1, x) = N.InvalidRange); ASSERT(I.Root(-4, 2, x) = N.InvalidRange); ASSERT(I.Root(4, 0, x) = N.InvalidRange);
+  ASSERT(I.Factorial(21, x) = N.TooLarge); ASSERT(I.Factorial(-1, x) = N.InvalidRange); ASSERT(I.Binomial(70, 35, x) = N.TooLarge); ASSERT(I.Binomial(-1, 0, x) = N.InvalidRange);
+  flags[0] := TRUE; ASSERT(I.Sieve(-1, flags) = N.InvalidRange); ASSERT(I.Sieve(I.MaxInteger - 2, flags) = N.InvalidRange); ASSERT(flags[0]);
+  ASSERT((x = 7) & (y = 8) & (z = 9))
+END Failures;
+
+(* The sieve and IsPrime, which have nothing in common, agree. *)
+PROCEDURE Sieves(from, count: INTEGER);
+VAR flags: ARRAY 5000 OF BOOLEAN; i, found, p: INTEGER;
+BEGIN
+  ASSERT(I.Sieve(from, flags) = N.Ok); found := 0; p := from - 1;
+  FOR i := 0 TO 4999 DO
+    ASSERT(flags[i] = I.IsPrime(from + i));
+    IF flags[i] THEN INC(found); ASSERT(I.NextPrime(p, p) = N.Ok); ASSERT(p = from + i) END
+  END;
+  ASSERT((count < 0) OR (found = count))
+END Sieves;
+
+(* The sum of the totients of the divisors is n, that of Moebius is 0, and the divisors
+   go in pairs. *)
+PROCEDURE Sums(n: INTEGER);
+VAR d: ARRAY 4096 OF INTEGER; i, count, phi, mu, all: INTEGER;
+BEGIN
+  ASSERT(I.Divisors(n, d, count) = N.Ok); ASSERT(count = I.DivisorCount(n)); phi := 0; mu := 0;
+  FOR i := 0 TO count - 1 DO
+    ASSERT(d[i] * d[count - 1 - i] = n); phi := phi + I.Totient(d[i]); mu := mu + I.Moebius(d[i]); IF i > 0 THEN ASSERT(d[i] > d[i - 1]) END
+  END;
+  ASSERT((phi = n) & (mu = ORD(n = 1)));
+  all := 0; FOR i := 0 TO count - 1 DO all := all + d[i] END; ASSERT(I.DivisorSum(n, i) = N.Ok); ASSERT(i = all)
+END Sums;
+
+(* a b MOD m by doubling, which needs only sums. *)
+PROCEDURE Doubled(a, b, m: INTEGER): INTEGER;
+VAR r: INTEGER;
+BEGIN
+  a := a MOD m; b := b MOD m; r := 0;
+  WHILE b > 0 DO
+    IF ODD(b) THEN IF r >= m - a THEN r := r - (m - a) ELSE r := r + a END END;
+    IF a >= m - a THEN a := a - (m - a) ELSE a := a + a END; b := b DIV 2
+  END
+RETURN r END Doubled;
+
+(* Products, powers, inverses and factors of random numbers, by their definitions. *)
+PROCEDURE Laws(a, b, m: INTEGER);
+VAR e, r, i, j: INTEGER; f: I.Factors;
+BEGIN
+  ASSERT(I.MulMod(a, b, m) = Doubled(a, b, m));
+  r := 1 MOD m; e := ABS(b) MOD 40; FOR i := 1 TO e DO r := Doubled(r, a, m) END; ASSERT(I.PowerMod(a, e, m) = r);
+  IF I.InverseMod(a, m, r) = N.Ok THEN ASSERT(Doubled(a, r, m) = 1 MOD m) ELSE ASSERT(I.GCD(a, m) # 1) END;
+  ASSERT(I.Factor(m, f) = N.Ok); r := 1;
+  FOR i := 0 TO f.count - 1 DO
+    ASSERT(I.IsPrime(f.prime[i]) & (f.power[i] > 0)); IF i > 0 THEN ASSERT(f.prime[i] > f.prime[i - 1]) END;
+    FOR j := 1 TO f.power[i] DO r := r * f.prime[i] END
+  END;
+  ASSERT(r = m)
+END Laws;
+
+(* The triangle of Pascal, by sums. Row 66 is the last that fits as a whole. *)
+PROCEDURE Pascal;
+VAR row: ARRAY 67 OF INTEGER; n, k, r: INTEGER;
+BEGIN
+  row[0] := 1;
+  FOR n := 0 TO 66 DO
+    FOR k := 0 TO n DO ASSERT(I.Binomial(n, k, r) = N.Ok); ASSERT(r = row[k]) END;
+    IF n < 66 THEN FOR k := n + 1 TO 1 BY -1 DO row[k] := row[k] + row[k - 1] END END
+  END
+END Pascal;
+
+(* The nearest fraction, against all denominators one by one. x = k / 2^40, so that the
+   distance of p / q is |k q - p 2^40| / (q 2^40) and fits. *)
+PROCEDURE Nearest(k, largest: INTEGER);
+CONST One = 1099511627776;
+VAR q, p, d, best, bestP, bestQ, above, below: INTEGER;
+BEGIN
+  best := One; bestP := 0; bestQ := 0;
+  FOR q := 1 TO largest DO
+    p := (k * q + One DIV 2) DIV One; d := ABS(k * q - p * One);
+    IF (bestQ = 0) OR (d * bestQ < best * q) THEN best := d; bestP := p; bestQ := q END
+  END;
+  ASSERT(F.Find(FLT(k) / FLT(One), largest, above, below) = N.Ok); ASSERT((above = bestP) & (below = bestQ));
+  ASSERT(F.Find(-FLT(k) / FLT(One), largest, above, below) = N.Ok); ASSERT((above = -bestP) & (below = bestQ))
+END Nearest;
+
+PROCEDURE Fractions;
+VAR a, b: INTEGER;
+BEGIN
+  a := 7; b := 8; ASSERT(F.Find(N.NaN, 5, a, b) = N.NotFinite); ASSERT(F.Find(1.0, 0, a, b) = N.InvalidRange);
+  ASSERT(F.Find(1.0E+19, 5, a, b) = N.TooLarge); ASSERT((a = 7) & (b = 8));
+  ASSERT(F.Find(N.Pi, 10, a, b) = N.Ok); ASSERT((a = 22) & (b = 7)); ASSERT(F.Find(-N.Pi, 1000, a, b) = N.Ok); ASSERT((a = -355) & (b = 113));
+  ASSERT(F.Find(0.5, 1, a, b) = N.Ok); ASSERT((a = 0) & (b = 1)); ASSERT(F.Find(1.0E-300, I.MaxInteger, a, b) = N.Ok); ASSERT((a = 0) & (b = 1))
+END Fractions;
+
+PROCEDURE main(): INTEGER;
+VAR s: Random.State; i, a, b: INTEGER;
+BEGIN
+  Failures; Fractions; Random.Seed(s, 1);
+  Bezout(0, 0); Bezout(Least, 1); Bezout(Least, -1); Bezout(1, Least); Bezout(Least, 3); Bezout(3, Least); Bezout(Least, 6); Bezout(I.MaxInteger, Least); Bezout(-4, 0); Bezout(0, -4); Bezout(5, 5);
+  FOR i := 0 TO 2000 DO
+    a := ASR(Random.Next(s), i MOD 60); b := ASR(Random.Next(s), i DIV 60); IF ODD(i) THEN a := -a END; IF ODD(i DIV 2) THEN b := -b END; Bezout(a, b);
+    IF i < 500 THEN Nearest(Random.Next(s) MOD 1099511627776, Random.Next(s) MOD 200 + 1) END;
+    IF i < 500 THEN Laws(a, b, Random.Next(s) MOD I.MaxInteger + 1) END
+  END;
+  Pascal;
+  Sieves(0, 669); Sieves(1000000000000, -1); Sieves(999999999995001, -1); Sieves(I.MaxInteger - 4999, -1);
+  Sums(1); Sums(2); Sums(360); Sums(9223372036854775783 DIV 7 * 6 MOD 1000003 + 1); Sums(735134400); Sums(614889782588491410 DIV 47 DIV 43 DIV 41)
+RETURN 0
+END main;
+END Main.

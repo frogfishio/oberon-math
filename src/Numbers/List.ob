@@ -1,0 +1,90 @@
+(** A list of INTEGER that grows as needed. It is a plain value: a new variable
+    is empty, assignment copies, and there is nothing to close. *)
+MODULE Numbers.List;
+IMPORT Numbers.Internal.Words, Text;
+
+CONST Block = 16;  (* LIMITS.md#blocks-of-text-and-bytes *)
+
+TYPE
+  (** Whole numbers in a row, at positions from 0. A plain value: a new list is empty, assignment copies, and there is nothing to
+      close. Adding at the end and copying take the same short time for a long list as for a short one, on average. *)
+  List* = RECORD data: BYTES; tail: ARRAY Block OF INTEGER; count: INTEGER END;
+
+(** No values any more. *)
+PROCEDURE Clear*(VAR list: List);
+VAR empty: BYTES;
+BEGIN list.data := empty; list.count := 0
+END Clear;
+
+(** The number of values. *)
+PROCEDURE Count*(list: List): INTEGER;
+RETURN list.count
+END Count;
+
+(** The value at position i, from 0. Another position traps. *)
+PROCEDURE Get*(list: List; i: INTEGER): INTEGER;
+VAR stored, value: INTEGER;
+BEGIN
+  ASSERT((0 <= i) & (i < list.count)); stored := Words.Count(list.data);
+  IF i < stored THEN value := Words.Get(list.data, i) ELSE value := list.tail[i - stored] END
+RETURN value
+END Get;
+
+PROCEDURE Encoded(tail: ARRAY OF INTEGER): BYTES;
+VAR raw: ARRAY 8 * Block OF BYTE; i: INTEGER;  (* LIMITS.md#blocks-of-text-and-bytes *)
+BEGIN FOR i := 0 TO Block - 1 DO Words.Encode(raw, 8 * i, tail[i]) END
+RETURN BYTES(raw)
+END Encoded;
+
+(* Hand over the only reference, so + can extend the value in place. *)
+PROCEDURE Give(VAR data: BYTES): BYTES;
+VAR result, empty: BYTES;
+BEGIN result := data; data := empty
+RETURN result
+END Give;
+
+(** One more value at the end. *)
+PROCEDURE Add*(VAR list: List; value: INTEGER);
+VAR at: INTEGER;
+BEGIN
+  at := list.count - Words.Count(list.data);
+  IF at = Block THEN list.data := Give(list.data) + Encoded(list.tail); at := 0 END;
+  list.tail[at] := value; INC(list.count)
+END Add;
+
+(** Add every value of other to the end. *)
+PROCEDURE Append*(VAR list: List; other: List);
+VAR i, count: INTEGER;
+BEGIN count := other.count;                              (* other may be list *)
+  FOR i := 0 TO count - 1 DO Add(list, Get(other, i)) END
+END Append;
+
+(** The first values of list are those of start. *)
+PROCEDURE StartsWith*(list, start: List): BOOLEAN;
+VAR i: INTEGER;
+BEGIN
+  i := 0;
+  IF list.count >= start.count THEN
+    IF list.data = start.data THEN i := Words.Count(start.data) END;       (* the usual case is quick *)
+    WHILE (i < start.count) & (Get(list, i) = Get(start, i)) DO INC(i) END
+  END
+RETURN (list.count >= start.count) & (i = start.count)
+END StartsWith;
+
+(** Both have the same values in the same order. *)
+PROCEDURE Equal*(a, b: List): BOOLEAN;
+RETURN (a.count = b.count) & StartsWith(a, b)
+END Equal;
+
+(** The values with a space between them, such as "3 -4 5". *)
+PROCEDURE Format*(list: List): STRING;
+VAR text: STRING; i: INTEGER;
+BEGIN
+  text := "";
+  FOR i := 0 TO list.count - 1 DO
+    IF i > 0 THEN text := text + " " END;
+    text := text + Text.FromInt(Get(list, i))
+  END
+RETURN text
+END Format;
+END Numbers.List.

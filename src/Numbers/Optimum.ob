@@ -1,0 +1,810 @@
+(** Solves linear programs exactly. Every answer has a certificate, which
+    Numbers.Certificate has checked before the answer is given and can check
+    again.
+    A dictionary writes some variables as sums of the others. As long as it has
+    a value below 0 or a way to get better, two variables are exchanged. First
+    they are chosen as in the simplex method, which is quick but can go in
+    circles. After a number of exchanges the criss-cross method takes over, by
+    Terlaky's rule: the wrong place with the least number is mended. That ends
+    from every dictionary, because none of them can come twice.
+    For whole values it splits: where a variable that should be whole is not, it
+    is made at most the whole number below in one part, and at least the one
+    above in another. A part is done when it has no point, none that is better
+    than the best one so far, or its best point is whole. Before that it looks
+    at each equation between whole values: 2 x + 2 y = 3 has none, for 2 does not
+    divide 3. So it is after a split, with the variables taken out that can have
+    only one value left, or with their bounds. And 2 x + 2 y <= 3 is taken as 2 x + 2 y <= 2.
+    All numbers in a row of the dictionary are whole and have one divisor in
+    common, so nothing has to be reduced (Edmonds, Bareiss), and an exchange
+    leaves a row alone that has nothing in the column. *)
+MODULE Numbers.Optimum;
+IMPORT Common := Numbers, Sentences := Numbers.Text, B := BigNum, Cell := Numbers.Internal.Cell, Rational := Numbers.Rational, Numbers.Rationals, Numbers.List, Numbers.Internal.Arrays,
+  Program := Numbers.Program, Certificate := Numbers.Certificate;
+
+CONST
+  (* Verdicts, as in Numbers.Certificate. *)
+  (** The verdict when nothing was proved. The field reason of the answer says why. *)
+  Undecided* = Certificate.Undecided;
+  (** The verdict when a best point was found, or any point if the goal is Find. *)
+  Optimal* = Certificate.Optimal;
+  (** The verdict when no point meets the constraints. *)
+  Infeasible* = Certificate.Infeasible;
+  (** The verdict when there are better and better points without an end. *)
+  Unbounded* = Certificate.Unbounded;
+
+  (* Reasons *)
+  (** Undecided, since limits.steps was reached. *)
+  StepLimit* = 62;  (* LIMITS.md#codes-of-a-status *)
+  (* STOPGAP: List cannot refuse to grow. A list that answers when there is no memory replaces the trap. *)
+  (** Undecided, since there is no memory for the tables. If it is a list of the certificate that cannot grow, the program traps, and
+      with many splits that can come first. *)
+  NoMemory* = Common.NoMemory;
+  (** Undecided, since a search for whole values needed more than Certificate.MaxDepth splits above each other. Bounds for the
+      variables that must be whole can help. *)
+  DepthLimit* = 63;  (* LIMITS.md#codes-of-a-status *)
+  (** Undecided, since the answer did not pass its check: a fault in this library. Please report it. *)
+  Internal* = Common.Internal;
+
+  Block = 16; Blocks = 257;  (* LIMITS.md#pages-of-a-table *)
+  Page = 128;           (* Page * Page * Page is above the rows of the program and Certificate.MaxDepth. LIMITS.md#pages-of-a-table *)
+  Quick = 2;            (* exchanges by the simplex method for each row and column *)
+  Divisors = 3;         (* LIMITS.md#divisors-tried-for-an-equation *)
+  None = -1; Far = 9223372036854775807;
+
+TYPE
+  (** What a call may take. A step changes one number, and counts more for long ones, or looks at one row. quick is the number of exchanges by the
+      simplex method, which is mostly the faster rule but may go round in circles: with 0, and after so many, only the rule that
+      surely ends is used. Call Defaults first and then change what you need. *)
+  Limits* = RECORD
+    steps*: INTEGER;                (* a step changes one number, and counts more for long ones, or looks at one row *)
+    quick*: INTEGER                 (* exchanges by the simplex method. With 0 only the rule that surely ends is used. *)
+  END;
+
+  Part = POINTER TO RECORD cell: ARRAY Block OF Cell.Number END;
+  (* own * (variable "basic") = cell 0 + the sum of cell j times the variable of
+     column j. Own is above 0. It is the divisor after the exchange that last
+     changed the row. *)
+  Row = POINTER TO RECORD own: Cell.Number; basic: INTEGER; part: ARRAY Blocks OF Part END;
+
+  (* Four tables in one: entry i has row i, the variable of column i, the bounds of variable i, and split
+     i. There are always more rows than columns or splits. *)
+  Entry = RECORD
+    row: Row;
+    free: INTEGER;
+    low, high: Rational.Number; lowBy, highBy: INTEGER;      (* what FindGap knows of variable i, and which constraint or split says so *)
+    least, most: Rational.Number; leastBy, mostBy: INTEGER;  (* the same from the constraints alone *)
+    variable, side, bound: INTEGER; second: BOOLEAN  (* the split: bound is its place in answer.splits, and second says that one side was searched *)
+  END;
+  Shelf = POINTER TO RECORD at: ARRAY Page OF Entry END;
+  Rack = POINTER TO RECORD at: ARRAY Page OF Shelf END;
+
+  (* The dictionary. Variables are numbered: the slack of constraint i, which
+     is how far it is from being broken, is i, and variable v of the program is
+     -v. Numbers above those of the constraints are for splits. Row 0 is the
+     goal, and row 1 is for SetHelp. *)
+  Data = RECORD
+    p: Program.Program;
+    rack: ARRAY Page OF Rack; held: INTEGER;       (* held: the entries there is memory for *)
+    rows, columns, steps, quick: INTEGER; stop, full: BOOLEAN;
+    divisor: Cell.Number;                          (* what the cells of a row have as divisor if the last exchange changed it *)
+    scale: Rationals.List;                         (* the slack in the dictionary is this much larger. First for the goal. *)
+    divisors: Rationals.List;                      (* what the right side of each constraint was rounded by, or 0 *)
+    whole: List.List;                              (* equations with a whole value in them *)
+    constraints, depth: INTEGER;
+    deep, found, wrong: BOOLEAN; best: Cell.Number; under: Cell.Number;      (* the value of the best point so far is best / under *)
+    answer: Certificate.Answer
+  END;
+  Engine = POINTER TO Data;
+
+(** What a reason means, in a sentence for a person. *)
+PROCEDURE Why*(reason: INTEGER): STRING;
+VAR text: STRING;
+BEGIN
+  IF reason = 0 THEN text := "There is no reason to give: the question is decided, or was not asked yet."
+  ELSIF reason = StepLimit THEN text := "The limit on steps was reached."
+  ELSIF reason = DepthLimit THEN text := "The search went too deep. Perhaps a variable has no bounds."
+  ELSIF reason = Internal THEN text := "The answer did not pass its check. This is a fault in the solver."
+  ELSE text := Sentences.Describe(reason)
+  END
+RETURN text
+END Why;
+
+(** 250 million steps, which take about a minute on a computer of 2026, and any number of quick exchanges: there are never
+    more than twice as many as the dictionary has rows and columns. *)
+PROCEDURE Defaults*(VAR limits: Limits);
+BEGIN limits.steps := 250000000; limits.quick := Far      (* LIMITS.md#steps-of-a-program *)
+END Defaults;
+
+(* ---- The dictionary ---- *)
+
+PROCEDURE ShelfOf(VAR d: Data; i: INTEGER): Shelf;
+RETURN d.rack[i DIV (Page * Page)].at[i DIV Page MOD Page]
+END ShelfOf;
+
+PROCEDURE RowAt(VAR d: Data; i: INTEGER): Row;
+RETURN d.rack[i DIV (Page * Page)].at[i DIV Page MOD Page].at[i MOD Page].row
+END RowAt;
+
+PROCEDURE Basic(VAR d: Data; i: INTEGER): INTEGER;
+RETURN d.rack[i DIV (Page * Page)].at[i DIV Page MOD Page].at[i MOD Page].row.basic
+END Basic;
+
+PROCEDURE Free(VAR d: Data; j: INTEGER): INTEGER;
+RETURN d.rack[j DIV (Page * Page)].at[j DIV Page MOD Page].at[j MOD Page].free
+END Free;
+
+PROCEDURE SetRow(VAR d: Data; i: INTEGER; row: Row);
+VAR s: Shelf;
+BEGIN s := ShelfOf(d, i); s.at[i MOD Page].row := row
+END SetRow;
+
+PROCEDURE SetFree(VAR d: Data; j, variable: INTEGER);
+VAR s: Shelf;
+BEGIN s := ShelfOf(d, j); s.at[j MOD Page].free := variable
+END SetFree;
+
+(* Memory for entry i. *)
+PROCEDURE Hold(VAR d: Data; i: INTEGER);
+VAR r: Rack; s: Shelf;
+BEGIN
+  WHILE ~d.full & (i >= d.held) DO
+    r := d.rack[d.held DIV (Page * Page)]; IF r = NIL THEN NEW(r); d.rack[d.held DIV (Page * Page)] := r END;
+    IF r # NIL THEN NEW(s); r.at[d.held DIV Page MOD Page] := s; d.full := s = NIL ELSE d.full := TRUE END;
+    IF ~d.full THEN INC(d.held, Page) END
+  END
+END Hold;
+
+PROCEDURE Sign(VAR d: Data; i, j: INTEGER): INTEGER;
+VAR r: Row;
+BEGIN r := RowAt(d, i)
+RETURN Cell.Sign(r.part[j DIV Block].cell[j MOD Block])
+END Sign;
+
+PROCEDURE IsEqual(VAR d: Data; variable: INTEGER): BOOLEAN;     (* the slack of an equation, which must be 0 *)
+VAR equal: BOOLEAN;
+BEGIN equal := (variable > 0) & (variable <= d.constraints); IF equal THEN equal := Program.Relation(d.p, variable) = Program.Equal END
+RETURN equal
+END IsEqual;
+
+(* A row of zeros with the divisor 1. *)
+PROCEDURE NewRow(VAR d: Data; variable: INTEGER);
+VAR r: Row; k: INTEGER;
+BEGIN
+  Hold(d, d.rows);
+  IF ~d.full THEN
+    NEW(r); d.full := r = NIL; k := 0;
+    IF ~d.full THEN r.basic := variable; Cell.FromInteger(1, r.own); SetRow(d, d.rows, r); INC(d.rows) END;
+    WHILE ~d.full & (k <= d.columns DIV Block) DO NEW(r.part[k]); d.full := r.part[k] = NIL; INC(k) END
+  END
+END NewRow;
+
+PROCEDURE FreeRow(VAR d: Data; i: INTEGER);
+VAR k: INTEGER; r: Row;
+BEGIN
+  r := RowAt(d, i); FOR k := 0 TO d.columns DIV Block DO IF r.part[k] # NIL THEN FREE(r.part[k]) END END; FREE(r); SetRow(d, i, NIL)
+END FreeRow;
+
+PROCEDURE FreeAll(VAR d: Data);
+VAR i: INTEGER; s: Shelf;
+BEGIN
+  FOR i := 0 TO d.rows - 1 DO FreeRow(d, i) END;
+  FOR i := 0 TO d.held DIV Page - 1 DO s := ShelfOf(d, i * Page); FREE(s) END;
+  FOR i := 0 TO Page - 1 DO IF d.rack[i] # NIL THEN FREE(d.rack[i]) END END
+END FreeAll;
+
+(* So much work. FALSE if it is more than what is left. *)
+PROCEDURE Spend(VAR d: Data; steps: INTEGER): BOOLEAN;
+BEGIN IF d.steps < steps THEN d.stop := TRUE; d.steps := 0 ELSE DEC(d.steps, steps) END
+RETURN ~d.stop
+END Spend;
+
+(* Exchange the variable of row r with that of column s. The cell between them
+   is not 0. A row with 0 in column s stays as it is, with its own divisor. All
+   others get the new one. Whatever divisor a row had, its cells times the new
+   one are whole, for they are determinants of the numbers in the program. So
+   every division here comes out even. *)
+PROCEDURE Exchange(VAR d: Data; r, s: INTEGER);
+VAR i, j, k, variable: INTEGER; p, a, old, zero: Cell.Number; row, pivot: Row; negative: BOOLEAN;
+BEGIN
+  old := d.divisor; pivot := RowAt(d, r); Cell.FromInteger(0, zero);
+  IF Spend(d, d.rows) & (Cell.Order(pivot.own, old) # 0) THEN                      (* row r as if every exchange had changed it *)
+    IF Spend(d, (d.columns + 1) * Cell.Weight(old)) THEN FOR j := 0 TO d.columns DO Cell.Combine(pivot.part[j DIV Block].cell[j MOD Block], old, zero, zero, pivot.own) END; pivot.own := old END
+  END;
+  p := pivot.part[s DIV Block].cell[s MOD Block]; negative := Cell.Sign(p) < 0; i := 0;
+  WHILE ~d.stop & (i < d.rows) DO
+    row := RowAt(d, i); a := row.part[s DIV Block].cell[s MOD Block];
+    IF (i # r) & (Cell.Sign(a) # 0) THEN
+      IF Spend(d, (d.columns + 1) * Cell.Weight(p)) THEN
+        FOR j := 0 TO d.columns DO
+          k := j DIV Block;
+          IF j # s THEN Cell.Combine(row.part[k].cell[j MOD Block], p, a, pivot.part[k].cell[j MOD Block], row.own)
+          ELSE Cell.Combine(row.part[k].cell[j MOD Block], old, zero, zero, row.own)
+          END;
+          IF negative THEN Cell.Negate(row.part[k].cell[j MOD Block]) END
+        END;
+        row.own := p; IF negative THEN Cell.Negate(row.own) END
+      END
+    END;
+    INC(i)
+  END;
+  IF ~d.stop THEN
+    FOR j := 0 TO d.columns DO IF (j # s) & ~negative THEN Cell.Negate(pivot.part[j DIV Block].cell[j MOD Block]) END END;
+    pivot.part[s DIV Block].cell[s MOD Block] := old; IF negative THEN Cell.Negate(pivot.part[s DIV Block].cell[s MOD Block]); Cell.Negate(p) END;
+    d.divisor := p; pivot.own := p; variable := pivot.basic; pivot.basic := Free(d, s); SetFree(d, s, variable)
+  END
+END Exchange;
+
+(* ---- Equations without whole values ---- *)
+
+(* All variables in the constraint must be whole. Terms is the number of them, and variable is one with its factor. *)
+PROCEDURE IsWhole(VAR d: Data; constraint: INTEGER; VAR terms, variable: INTEGER; VAR factor: Rational.Number): BOOLEAN;
+VAR i, v: INTEGER; x: Rational.Number; whole: BOOLEAN;
+BEGIN
+  terms := 0; whole := TRUE;
+  FOR i := 0 TO Program.Terms(d.p, constraint) - 1 DO
+    Program.Term(d.p, constraint, i, x, v); IF Rational.Sign(x) # 0 THEN INC(terms); variable := v; factor := x; whole := whole & Program.IsInteger(d.p, v) END
+  END
+RETURN whole & (terms > 0)
+END IsWhole;
+
+(* The largest number of which both are multiples, or the one that is not 0. *)
+PROCEDURE CommonDivisor(x, y: Rational.Number; VAR result: Rational.Number);
+VAR a, b, c, d: B.Integer;
+BEGIN
+  Rational.Numerator(x, a); Rational.Denominator(x, b); Rational.Numerator(y, c); Rational.Denominator(y, d);
+  B.Multiply(a, d, a); B.Multiply(c, b, c); B.Multiply(b, d, b); B.GCD(a, c, a); ASSERT(Rational.FromFraction(a, b, result) = Rational.Ok)
+END CommonDivisor;
+
+(* The right side of a constraint. An inequality between whole values is as
+   good with the next multiple of what divides all its factors. Divisor is that
+   number, or 0 if this changes nothing. *)
+PROCEDURE RightSide(VAR d: Data; constraint: INTEGER; VAR right, divisor: Rational.Number);
+VAR i, v, terms: INTEGER; x, y, zero: Rational.Number;
+BEGIN
+  Program.Right(d.p, constraint, right); divisor := zero;
+  IF Program.Relation(d.p, constraint) # Program.Equal THEN
+    IF IsWhole(d, constraint, terms, v, x) THEN
+      FOR i := 0 TO Program.Terms(d.p, constraint) - 1 DO Program.Term(d.p, constraint, i, x, v); CommonDivisor(divisor, x, divisor) END;
+      ASSERT(Rational.Divide(right, divisor, x) = Rational.Ok);
+      IF Rational.IsInteger(x) THEN divisor := zero
+      ELSE
+        Rational.Floor(x, y); IF Program.Relation(d.p, constraint) = Program.AtLeast THEN Rational.FromInteger(1, x); Rational.Add(y, x, y) END;
+        Rational.Multiply(y, divisor, right)
+      END
+    END
+  END
+END RightSide;
+
+(* The variable has whole values, and its factor is a multiple of the divisor. With 0 as divisor only 0 is. *)
+PROCEDURE IsMultiple(VAR d: Data; variable: INTEGER; factor, divisor: Rational.Number): BOOLEAN;
+VAR x: Rational.Number; good: BOOLEAN;
+BEGIN
+  good := Rational.Sign(factor) = 0;
+  IF ~good & (Rational.Sign(divisor) # 0) & Program.IsInteger(d.p, variable) THEN ASSERT(Rational.Divide(factor, divisor, x) = Rational.Ok); good := Rational.IsInteger(x) END
+RETURN good
+END IsMultiple;
+
+(* A constraint with one variable is a bound for it. *)
+PROCEDURE AddBound(VAR d: Data; constraint: INTEGER);
+VAR v, terms, side, at: INTEGER; x, right, divisor: Rational.Number; whole: BOOLEAN; s: Shelf;
+BEGIN
+  whole := IsWhole(d, constraint, terms, v, x); RightSide(d, constraint, right, divisor); ASSERT((terms = 1) & (Rational.Divide(right, x, right) = Rational.Ok));
+  side := Program.Relation(d.p, constraint); IF Rational.Sign(x) < 0 THEN side := -side END; s := ShelfOf(d, v); at := v MOD Page;
+  IF side # Program.AtLeast THEN IF s.at[at].mostBy = 0 THEN s.at[at].most := right; s.at[at].mostBy := constraint ELSIF Rational.Compare(right, s.at[at].most) < 0 THEN s.at[at].most := right; s.at[at].mostBy := constraint END END;
+  IF side # Program.AtMost THEN IF s.at[at].leastBy = 0 THEN s.at[at].least := right; s.at[at].leastBy := constraint ELSIF Rational.Compare(right, s.at[at].least) > 0 THEN s.at[at].least := right; s.at[at].leastBy := constraint END END
+END AddBound;
+
+(* The bounds of all variables, from the constraints with one variable and the
+   splits above. Of the splits of a variable to one side the last is the closest,
+   and it is not wider than the constraints, for it is next to a point that
+   meets them. *)
+PROCEDURE SetBounds(VAR d: Data);
+VAR i, k, at, by: INTEGER; x, one: Rational.Number; s, of: Shelf;
+BEGIN
+  FOR i := 1 TO d.columns DO s := ShelfOf(d, i); at := i MOD Page; s.at[at].low := s.at[at].least; s.at[at].lowBy := s.at[at].leastBy; s.at[at].high := s.at[at].most; s.at[at].highBy := s.at[at].mostBy END;
+  Rational.FromInteger(1, one);
+  FOR i := d.depth TO 1 BY -1 DO
+    s := ShelfOf(d, i); at := i MOD Page; k := s.at[at].variable; of := ShelfOf(d, k); k := k MOD Page; by := d.constraints + i;
+    IF s.at[at].side = Program.AtLeast THEN IF of.at[k].lowBy <= d.constraints THEN Rationals.Get(d.answer.splits, s.at[at].bound, x); Rational.Add(x, one, of.at[k].low); of.at[k].lowBy := by END
+    ELSIF of.at[k].highBy <= d.constraints THEN Rationals.Get(d.answer.splits, s.at[at].bound, of.at[k].high); of.at[k].highBy := by
+    END
+  END
+END SetBounds;
+
+PROCEDURE AddUsed(VAR d: Data; by: INTEGER; factor, divisor: Rational.Number);
+BEGIN List.Add(d.answer.used, by); Rationals.Add(d.answer.factors, factor); Rationals.Add(d.answer.divisors, divisor)
+END AddUsed;
+
+(* An equation, taken as whole + rest = right: divisor divides the factors in
+   whole, where all variables have whole values, and those in rest have bounds.
+   Then whole / divisor lies between two numbers. Among them is no whole one: TRUE.
+   Largest is the largest factor in rest of a variable with whole values that has
+   more than one left, or 0. *)
+PROCEDURE NoneBetween(VAR d: Data; constraint: INTEGER; divisor: Rational.Number; VAR largest: Rational.Number): BOOLEAN;
+VAR i, v, at: INTEGER; x, y, z, low, high, zero: Rational.Number; s: Shelf; none: BOOLEAN;
+BEGIN
+  largest := zero; none := FALSE;
+  IF Rational.Sign(divisor) # 0 THEN Program.Right(d.p, constraint, low); ASSERT(Rational.Divide(low, divisor, low) = Rational.Ok); high := low END;
+  FOR i := 0 TO Program.Terms(d.p, constraint) - 1 DO
+    Program.Term(d.p, constraint, i, x, v);
+    IF ~IsMultiple(d, v, x, divisor) THEN
+      s := ShelfOf(d, v); at := v MOD Page;
+      IF Program.IsInteger(d.p, v) & ~Rational.Equal(s.at[at].low, s.at[at].high) THEN y := x; IF Rational.Sign(y) < 0 THEN Rational.Negate(y, y) END; IF Rational.Compare(y, largest) > 0 THEN largest := y END END;
+      IF Rational.Sign(divisor) # 0 THEN
+        ASSERT(Rational.Divide(x, divisor, x) = Rational.Ok); Rational.Multiply(x, s.at[at].low, y); Rational.Multiply(x, s.at[at].high, z);
+        IF Rational.Sign(x) > 0 THEN Rational.Subtract(low, z, low); Rational.Subtract(high, y, high) ELSE Rational.Subtract(low, y, low); Rational.Subtract(high, z, high) END
+      END
+    END
+  END;
+  IF Rational.Sign(divisor) # 0 THEN Rational.Floor(high, x); none := Rational.Compare(x, low) < 0 END
+RETURN none
+END NoneBetween;
+
+(* Some equation has no whole values here, and the leaf that says so is in the
+   answer. 4 x + 4 y + z = 3 with z from 0 to 1 is one: x + y would lie from 1/2
+   to 3/4. The divisor, 4, divides at least the factors of all variables without
+   bounds. If that one does not show it, the largest factor that it does not
+   divide is taken in, and so on; for the last one all are, but for the variables
+   that can have only one value. *)
+PROCEDURE FindGap(VAR d: Data): BOOLEAN;
+VAR at, c, i, v, by, turn, before, other, terms, tries: INTEGER; x, value, common, all, largest, one, unit, zero, divisor: Rational.Number; found, fits, open, whole: BOOLEAN; s: Shelf;
+BEGIN
+  found := FALSE; at := 0;                             (* a term costs as much as about 8 of the other steps *)
+  IF List.Count(d.whole) > 0 THEN IF Spend(d, d.columns + d.depth DIV 16) THEN SetBounds(d) END END;
+  WHILE ~found & ~d.stop & (at < List.Count(d.whole)) DO
+    c := List.Get(d.whole, at); INC(at);
+    IF Spend(d, 8 * Program.Terms(d.p, c)) THEN
+      common := zero; all := zero; fits := TRUE;
+      FOR i := 0 TO Program.Terms(d.p, c) - 1 DO
+        Program.Term(d.p, c, i, x, v); s := ShelfOf(d, v); open := (s.at[v MOD Page].lowBy = 0) OR (s.at[v MOD Page].highBy = 0);
+        IF ~Program.IsInteger(d.p, v) THEN fits := fits & (~open OR (Rational.Sign(x) = 0))
+        ELSIF open THEN CommonDivisor(common, x, common); CommonDivisor(all, x, all)
+        ELSIF ~Rational.Equal(s.at[v MOD Page].low, s.at[v MOD Page].high) THEN CommonDivisor(all, x, all)
+        END
+      END;
+      tries := 0;
+      WHILE fits & ~found DO
+        found := NoneBetween(d, c, common, largest); INC(tries); fits := Rational.Sign(largest) # 0;
+        IF fits & ~found THEN fits := Spend(d, 8 * Program.Terms(d.p, c)); IF tries < Divisors THEN CommonDivisor(common, largest, common) ELSE common := all END END
+      END
+    END
+  END;
+  IF found THEN
+    before := List.Count(d.answer.used); Rational.FromInteger(1, one); unit := one;
+    FOR turn := 1 TO 2 DO                              (* the equation as "at most", and as "at least" with all signs changed. LIMITS.md#counts-of-the-method *)
+      ASSERT(Rational.Divide(one, common, x) = Rational.Ok); AddUsed(d, c, x, zero);
+      FOR i := 0 TO Program.Terms(d.p, c) - 1 DO
+        Program.Term(d.p, c, i, x, v); Rational.Multiply(x, one, x); ASSERT(Rational.Divide(x, common, x) = Rational.Ok);
+        IF ~IsMultiple(d, v, x, unit) THEN            (* it goes to the right side, with its bound *)
+          Rational.Negate(x, x); s := ShelfOf(d, v); IF Rational.Sign(x) > 0 THEN by := s.at[v MOD Page].highBy ELSE by := s.at[v MOD Page].lowBy END; divisor := zero;
+          IF by <= d.constraints THEN RightSide(d, by, value, divisor); whole := IsWhole(d, by, terms, other, value); ASSERT((other = v) & (Rational.Divide(x, value, x) = Rational.Ok)) END;
+          AddUsed(d, by, x, divisor)
+        END
+      END;
+      Rational.Negate(one, one)
+    END;
+    List.Add(d.answer.tree, 0); List.Add(d.answer.tree, List.Count(d.answer.used) - before); List.Add(d.answer.tree, Certificate.Gap)
+  END
+RETURN found
+END FindGap;
+
+(* Write a constraint as a row, times the least number that makes all of it
+   whole, or the goal for constraint 0. At this time every column is a variable
+   of the program. *)
+PROCEDURE WriteRow(VAR d: Data; constraint: INTEGER);
+VAR i, sign, v, terms, count: INTEGER; common, under, g: B.Integer; x, factor, right, divisor: Rational.Number; at: Row; any: BOOLEAN;
+
+  PROCEDURE Widen(x: Rational.Number);               (* common := the least common multiple *)
+  VAR rest: B.Integer;
+  BEGIN Rational.Denominator(x, under); B.GCD(common, under, g); ASSERT(B.Divide(under, g, rest) = B.Ok); B.Multiply(common, rest, common)
+  END Widen;
+
+  PROCEDURE AddTo(column: INTEGER);                  (* the cell there + x * factor *)
+  VAR sum, part: B.Integer; y: Rational.Number;
+  BEGIN
+    Rational.Multiply(x, factor, y); Rational.Numerator(y, part); Cell.ToBig(at.part[column DIV Block].cell[column MOD Block], sum);
+    B.Add(sum, part, sum); Cell.FromBig(sum, at.part[column DIV Block].cell[column MOD Block])
+  END AddTo;
+
+BEGIN
+  NewRow(d, constraint);
+  IF ~d.full THEN
+    terms := Program.Terms(d.p, constraint); B.FromInteger(1, common); FOR i := 0 TO terms - 1 DO Program.Term(d.p, constraint, i, x, v); Widen(x) END;
+    (* The slack is the right side less the left one, or the other way round for
+       AtLeast. The goal is always maximized. *)
+    sign := -1; IF constraint = 0 THEN sign := Program.Goal(d.p) ELSE RightSide(d, constraint, right, divisor); Widen(right); IF Program.Relation(d.p, constraint) = Program.AtLeast THEN sign := 1 END END;
+    B.FromInteger(1, g); ASSERT(Rational.FromFraction(common, g, factor) = Rational.Ok); Rationals.Add(d.scale, factor); Rationals.Add(d.divisors, divisor);
+    IF sign < 0 THEN Rational.Negate(factor, factor) END; at := RowAt(d, d.rows - 1);
+    FOR i := 0 TO terms - 1 DO Program.Term(d.p, constraint, i, x, v); AddTo(v) END;
+    IF constraint > 0 THEN
+      Rational.Negate(right, x); AddTo(0);
+      any := FALSE; FOR i := 0 TO terms - 1 DO Program.Term(d.p, constraint, i, x, v); any := any OR (Rational.Sign(x) # 0) & Program.IsInteger(d.p, v) END;
+      IF any & (Program.Relation(d.p, constraint) = Program.Equal) THEN List.Add(d.whole, constraint) END;
+      any := IsWhole(d, constraint, count, v, x); IF count = 1 THEN AddBound(d, constraint) END
+    END
+  END
+END WriteRow;
+
+(* An equation is the best to make a variable from, then a bound. *)
+PROCEDURE Rank(VAR d: Data; constraint: INTEGER): INTEGER;
+VAR rank: INTEGER;
+BEGIN rank := 2 * ORD(IsEqual(d, constraint)); IF (rank = 0) & (constraint <= d.constraints) THEN rank := ORD(Program.Terms(d.p, constraint) = 1) END
+RETURN rank
+END Rank;
+
+(* Bring the variable of a column out if some slack needs it. *)
+PROCEDURE Release(VAR d: Data; j: INTEGER);
+VAR i, chosen: INTEGER;
+BEGIN
+  chosen := None;
+  FOR i := 1 TO d.rows - 1 DO
+    IF (Basic(d, i) > 0) & (Sign(d, i, j) # 0) THEN IF chosen = None THEN chosen := i ELSIF Rank(d, Basic(d, i)) > Rank(d, Basic(d, chosen)) THEN chosen := i END END
+  END;
+  IF (chosen # None) & ~d.stop THEN Exchange(d, chosen, j) END
+END Release;
+
+(* Bring every variable of the program out of the columns, and the slack of
+   every equation into them, where that is possible. FALSE if an equation is
+   left that cannot be true, in row wrong. *)
+PROCEDURE Settle(VAR d: Data; VAR wrong: INTEGER): BOOLEAN;
+VAR i, j: INTEGER; good: BOOLEAN;
+BEGIN
+  FOR j := 1 TO d.columns DO Release(d, j) END;
+  good := TRUE;
+  FOR i := 1 TO d.rows - 1 DO
+    IF IsEqual(d, Basic(d, i)) & good & ~d.stop THEN
+      j := 1; WHILE (j <= d.columns) & ((Sign(d, i, j) = 0) OR IsEqual(d, Free(d, j))) DO INC(j) END;
+      IF j <= d.columns THEN Exchange(d, i, j) ELSIF Sign(d, i, 0) # 0 THEN good := FALSE; wrong := i END
+    END
+  END
+RETURN good
+END Settle;
+
+(* ---- The search ---- *)
+
+(* The row where a slack is most below 0, or None. *)
+PROCEDURE Lowest(VAR d: Data): INTEGER;
+VAR i, r: INTEGER; row, best: Row;
+BEGIN
+  r := None;
+  FOR i := 1 TO d.rows - 1 DO
+    row := RowAt(d, i);
+    IF row.basic > 0 THEN
+      IF (Cell.Sign(row.part[0].cell[0]) < 0) & ~IsEqual(d, row.basic) THEN
+        IF r = None THEN r := i; best := row ELSIF Cell.Compare(best.part[0].cell[0], row.own, row.part[0].cell[0], best.own) > 0 THEN r := i; best := row END
+      END
+    END
+  END
+RETURN r
+END Lowest;
+
+(* The column along which the goal gets better fastest, or None. *)
+PROCEDURE Steepest(VAR d: Data): INTEGER;
+VAR j, s, sign: INTEGER; goal: Row;
+BEGIN
+  s := None; goal := RowAt(d, 0);
+  FOR j := 1 TO d.columns DO
+    IF ~IsEqual(d, Free(d, j)) THEN
+      sign := Sign(d, 0, j); IF (sign > 0) OR (Free(d, j) < 0) & (sign # 0) THEN IF s = None THEN s := j ELSIF Cell.Order(goal.part[j DIV Block].cell[j MOD Block], goal.part[s DIV Block].cell[s MOD Block]) > 0 THEN s := j END END
+    END
+  END
+RETURN s
+END Steepest;
+
+(* Mend row r and keep every cell of row "goal" from getting above 0. *)
+PROCEDURE ColumnFor(VAR d: Data; r, goal: INTEGER): INTEGER;
+VAR j, s: INTEGER; row, top: Row;
+BEGIN
+  s := None; row := RowAt(d, r); top := RowAt(d, goal);
+  FOR j := 1 TO d.columns DO
+    IF Cell.Sign(row.part[j DIV Block].cell[j MOD Block]) > 0 THEN
+      IF ~IsEqual(d, Free(d, j)) THEN
+        IF s = None THEN s := j
+        ELSIF Cell.Compare(top.part[j DIV Block].cell[j MOD Block], row.part[s DIV Block].cell[s MOD Block], top.part[s DIV Block].cell[s MOD Block], row.part[j DIV Block].cell[j MOD Block]) > 0 THEN s := j
+        END
+      END
+    END
+  END
+RETURN s
+END ColumnFor;
+
+(* Improve the goal along column s and keep every slack from getting below 0. *)
+PROCEDURE RowFor(VAR d: Data; s: INTEGER): INTEGER;
+VAR i, r: INTEGER; row, best: Row;
+BEGIN
+  r := None;
+  FOR i := 1 TO d.rows - 1 DO
+    row := RowAt(d, i);                                  (* the divisor of a row is in both of its cells and does not matter *)
+    IF row.basic > 0 THEN
+      IF (Cell.Sign(row.part[s DIV Block].cell[s MOD Block]) < 0) & ~IsEqual(d, row.basic) THEN
+        IF r = None THEN r := i; best := row
+        ELSIF Cell.Compare(row.part[0].cell[0], best.part[s DIV Block].cell[s MOD Block], best.part[0].cell[0], row.part[s DIV Block].cell[s MOD Block]) > 0 THEN r := i; best := row
+        END
+      END
+    END
+  END
+RETURN r
+END RowFor;
+
+(* Row 1 is a goal of our own, which gets worse along every column. It
+   leads to a point when the real one cannot. *)
+PROCEDURE SetHelp(VAR d: Data);
+VAR j: INTEGER; cell: Cell.Number; row: Row;
+BEGIN
+  row := RowAt(d, 1); Cell.FromInteger(1, row.own);
+  FOR j := 0 TO d.columns DO
+    Cell.FromInteger(0, cell); IF j > 0 THEN IF ~IsEqual(d, Free(d, j)) THEN Cell.FromInteger(-1, cell) END END;
+    row.part[j DIV Block].cell[j MOD Block] := cell
+  END
+END SetHelp;
+
+(* Mend until nothing is wrong. Verdict: Optimal, or Infeasible because of row
+   "at", or Unbounded because of column "at": then along it the goal gets
+   better for ever, if there is a point at all. With goal FALSE any point will
+   do. *)
+PROCEDURE Mend(VAR d: Data; goal: BOOLEAN; VAR at: INTEGER): INTEGER;
+VAR i, j, r, s, least, verdict, next, quick, way: INTEGER;
+BEGIN
+  verdict := Undecided; way := None; quick := Quick * (d.rows + d.columns); IF quick > d.quick THEN quick := d.quick END;
+  WHILE (verdict = Undecided) & (quick > 0) & ~d.stop DO
+    DEC(quick); r := Lowest(d); s := None;
+    IF r = None THEN way := None; IF goal THEN s := Steepest(d) END; IF s # None THEN r := RowFor(d, s) END
+    ELSE
+      IF way = None THEN way := 0; IF ~goal THEN way := 1 ELSIF Steepest(d) # None THEN way := 1 END; IF way > 0 THEN SetHelp(d) END END;
+      s := ColumnFor(d, r, way)
+    END;
+    IF (r # None) & (s # None) THEN Exchange(d, r, s)
+    ELSIF r # None THEN verdict := Infeasible; at := r ELSIF s # None THEN verdict := Unbounded; at := s ELSE verdict := Optimal
+    END
+  END;
+  WHILE (verdict = Undecided) & ~d.stop DO
+    least := Far; r := None; s := None;
+    FOR i := 1 TO d.rows - 1 DO IF (Basic(d, i) > 0) & (Basic(d, i) < least) THEN IF (Sign(d, i, 0) < 0) & ~IsEqual(d, Basic(d, i)) THEN least := Basic(d, i); r := i END END END;
+    IF goal THEN
+      FOR j := 1 TO d.columns DO
+        IF (Free(d, j) < least) & ~IsEqual(d, Free(d, j)) THEN
+          IF (Sign(d, 0, j) > 0) OR (Free(d, j) < 0) & (Sign(d, 0, j) # 0) THEN least := Free(d, j); s := j; r := None END
+        END
+      END
+    END;
+    next := Far;
+    IF r # None THEN
+      FOR j := 1 TO d.columns DO IF (Free(d, j) < next) & (Sign(d, r, j) > 0) & ~IsEqual(d, Free(d, j)) THEN next := Free(d, j); s := j END END;
+      IF s = None THEN verdict := Infeasible; at := r ELSE Exchange(d, r, s) END
+    ELSIF s # None THEN
+      FOR i := 1 TO d.rows - 1 DO IF (Basic(d, i) > 0) & (Basic(d, i) < next) THEN IF (Sign(d, i, s) < 0) & ~IsEqual(d, Basic(d, i)) THEN next := Basic(d, i); r := i END END END;
+      IF r = None THEN verdict := Unbounded; at := s ELSE Exchange(d, r, s) END
+    ELSE verdict := Optimal
+    END
+  END
+RETURN verdict
+END Mend;
+
+(* ---- The answer ---- *)
+
+(* The cell over the divisor of its row. *)
+PROCEDURE Value(VAR d: Data; i, j: INTEGER; VAR x: Rational.Number);
+VAR over, under: B.Integer; row: Row;
+BEGIN row := RowAt(d, i); Cell.ToBig(row.part[j DIV Block].cell[j MOD Block], over); Cell.ToBig(row.own, under); ASSERT(Rational.FromFraction(over, under, x) = Rational.Ok)
+END Value;
+
+(* The variables of the program, each from its cell in this column. A variable
+   that is itself the column counts as sign. *)
+PROCEDURE Read(VAR d: Data; column, sign: INTEGER; VAR point: Rationals.List);
+VAR v, i: INTEGER; where: ARRAY Program.MaxVariables + 1 OF INTEGER; x: Rational.Number; new: Rationals.List;
+BEGIN
+  FOR i := 1 TO d.rows - 1 DO IF Basic(d, i) < 0 THEN where[-Basic(d, i)] := i END END;
+  FOR v := 1 TO d.columns DO
+    IF where[v] # 0 THEN Value(d, where[v], column, x); IF sign < 0 THEN Rational.Negate(x, x) END
+    ELSE Rational.FromInteger(ORD(Free(d, column) = -v) * sign, x)
+    END;
+    Rationals.Add(new, x)
+  END;
+  point := new
+END Read;
+
+(* The factors of the constraints that prove what a row says: the goal is not
+   above its first cell, or a slack would be below 0. The slack of an equation
+   can be above 0 too, and then all factors change sides. *)
+PROCEDURE Prove(VAR d: Data; row: INTEGER; VAR answer: Certificate.Answer);
+VAR j, at, next, last: INTEGER; x: Rational.Number; above: BOOLEAN;
+
+  PROCEDURE Note(constraint: INTEGER; x: Rational.Number);
+  VAR y, x1, divisor: Rational.Number; side: INTEGER; split: Shelf;
+  BEGIN
+    IF Rational.Sign(x) # 0 THEN
+      x1 := x; IF constraint <= d.constraints THEN Rationals.Get(d.divisors, constraint, divisor); Rationals.Get(d.scale, constraint, y); Rational.Multiply(x, y, x1); side := Program.Relation(d.p, constraint) ELSE split := ShelfOf(d, constraint - d.constraints); side := split.at[(constraint - d.constraints) MOD Page].side END;
+      IF row = 0 THEN Rationals.Get(d.scale, 0, y); ASSERT(Rational.Divide(x1, y, x1) = Rational.Ok) END;
+      IF ((side = Program.AtLeast) # ((row = 0) & (Program.Goal(d.p) = Program.Minimize))) # above THEN Rational.Negate(x1, x1) END;
+      List.Add(answer.used, constraint); Rationals.Add(answer.factors, x1); Rationals.Add(answer.divisors, divisor)
+    END
+  END Note;
+
+BEGIN
+  above := row > 0; IF above THEN above := Sign(d, row, 0) > 0 END;
+  last := 0;
+  REPEAT                                               (* the constraints in order *)
+    next := Far; at := 0; IF row > 0 THEN IF Basic(d, row) > last THEN next := Basic(d, row) END END;
+    FOR j := 1 TO d.columns DO IF (Free(d, j) > last) & (Free(d, j) < next) THEN next := Free(d, j); at := j END END;
+    IF at > 0 THEN Value(d, row, at, x); Rational.Negate(x, x) ELSE Rational.FromInteger(1, x) END;
+    IF next # Far THEN Note(next, x) END; last := next
+  UNTIL last = Far
+END Prove;
+
+(* ---- Whole values ---- *)
+
+(* The goal here is best / under or less. *)
+PROCEDURE NotBetter(VAR d: Data): BOOLEAN;
+VAR goal: Row;
+BEGIN goal := RowAt(d, 0)
+RETURN Cell.Compare(goal.part[0].cell[0], d.under, d.best, goal.own) <= 0
+END NotBetter;
+
+(* The variable that should be whole and is farthest from it, or 0. Below is
+   the whole number below it, and high says that the one above is nearer. *)
+PROCEDURE Broken(VAR d: Data; VAR below: Rational.Number; VAR high: BOOLEAN): INTEGER;
+VAR i, chosen: INTEGER; x, floor, rest, half, most: Rational.Number;
+BEGIN
+  chosen := 0; Rational.FromRatio(1, 2, half);
+  FOR i := 1 TO d.rows - 1 DO
+    IF Basic(d, i) < 0 THEN
+      IF Program.IsInteger(d.p, -Basic(d, i)) THEN
+        Value(d, i, 0, x);
+        IF ~Rational.IsInteger(x) THEN
+          Rational.Floor(x, floor); Rational.Subtract(x, floor, rest); Rational.Subtract(rest, half, rest); IF Rational.Sign(rest) > 0 THEN Rational.Negate(rest, rest) END;
+          IF (chosen = 0) OR (Rational.Compare(rest, most) > 0) THEN
+            chosen := -Basic(d, i); most := rest; below := floor; Rational.Subtract(x, floor, rest); high := Rational.Compare(rest, half) >= 0
+          END
+        END
+      END
+    END
+  END
+RETURN chosen
+END Broken;
+
+PROCEDURE RowOf(VAR d: Data; variable: INTEGER): INTEGER;
+VAR i, at: INTEGER;
+BEGIN at := None; FOR i := 0 TO d.rows - 1 DO IF (i > 1) & (Basic(d, i) = variable) THEN at := i END END
+RETURN at
+END RowOf;
+
+(* One more constraint, for the split at this depth: its variable is at most, or
+   at least, a whole number. It has a row, and so has the slack then. *)
+PROCEDURE Bend(VAR d: Data; at: INTEGER);
+VAR j, k: INTEGER; one, zero: Cell.Number; whole: B.Integer; from, to: Row; s: Shelf; limit, step: Rational.Number;
+BEGIN
+  s := ShelfOf(d, d.depth); from := RowAt(d, RowOf(d, -s.at[at].variable)); NewRow(d, d.constraints + d.depth);
+  IF d.full THEN d.stop := TRUE
+  ELSE
+    Rationals.Get(d.answer.splits, s.at[at].bound, limit); IF s.at[at].side = Program.AtLeast THEN Rational.FromInteger(1, step); Rational.Add(limit, step, limit) END;
+    to := RowAt(d, d.rows - 1); to.own := from.own; Cell.FromInteger(1, one);
+    FOR j := 0 TO d.columns DO k := j DIV Block; to.part[k].cell[j MOD Block] := from.part[k].cell[j MOD Block] END;
+    Rational.Numerator(limit, whole); Cell.FromBig(whole, zero); Cell.Combine(to.part[0].cell[0], one, zero, from.own, one);      (* the variable less its limit *)
+    IF s.at[at].side = Program.AtMost THEN FOR j := 0 TO d.columns DO Cell.Negate(to.part[j DIV Block].cell[j MOD Block]) END END
+  END
+END Bend;
+
+(* Take the last row that Bend made away again. *)
+PROCEDURE Unbend(VAR d: Data; at: INTEGER);
+VAR i, j, s, slack: INTEGER; split: Shelf;
+BEGIN
+  slack := d.constraints + d.depth; i := RowOf(d, slack); s := None;
+  IF i = None THEN                                     (* it is a column. Its variable has a row with nothing else. *)
+    FOR j := 1 TO d.columns DO IF Free(d, j) = slack THEN s := j END END; split := ShelfOf(d, d.depth); i := RowOf(d, -split.at[at].variable); Exchange(d, i, s)
+  END;
+  IF ~d.stop THEN
+    FreeRow(d, i); DEC(d.rows); SetRow(d, i, RowAt(d, d.rows)); SetRow(d, d.rows, NIL);
+    IF s # None THEN Release(d, s) END
+  END
+END Unbend;
+
+(* Go through the tree of splits. With goal FALSE any point ends it. *)
+PROCEDURE Search(VAR d: Data; goal: BOOLEAN);
+VAR at, variable, count, verdict: INTEGER; below: Rational.Number; high, going, split, gap: BOOLEAN; s: Shelf; top: Row;
+
+  PROCEDURE Leaf(row, kind: INTEGER);
+  BEGIN
+    count := List.Count(d.answer.used); Prove(d, row, d.answer); List.Add(d.answer.tree, 0); List.Add(d.answer.tree, List.Count(d.answer.used) - count); List.Add(d.answer.tree, kind)
+  END Leaf;
+
+BEGIN
+  going := TRUE;
+  WHILE going & ~d.stop DO                             (* what the splits so far leave *)
+    split := FALSE; gap := FALSE;
+    IF (d.depth > 0) & (List.Count(d.whole) > 0) THEN gap := FindGap(d) END; IF ~gap THEN verdict := Mend(d, goal, at) END;
+    IF gap OR d.stop THEN                              (* nothing more *)
+    ELSIF verdict = Infeasible THEN Leaf(at, Certificate.Empty)
+    ELSIF verdict = Unbounded THEN d.wrong := TRUE; d.stop := TRUE
+    ELSE
+      variable := 0; IF ~(goal & d.found) OR ~NotBetter(d) THEN variable := Broken(d, below, high) END;
+      IF variable = 0 THEN
+        IF ~goal THEN d.found := TRUE; going := FALSE; Read(d, 0, 1, d.answer.point)
+        ELSE
+          IF ~d.found OR ~NotBetter(d) THEN d.found := TRUE; Read(d, 0, 1, d.answer.point); top := RowAt(d, 0); d.best := top.part[0].cell[0]; d.under := top.own END;
+          Leaf(0, Certificate.Bound)
+        END
+      ELSIF d.depth = Certificate.MaxDepth THEN d.deep := TRUE; d.stop := TRUE
+      ELSE
+        split := TRUE; INC(d.depth); s := ShelfOf(d, d.depth); at := d.depth MOD Page;             (* there are more rows than that *)
+        s.at[at].variable := variable; s.at[at].side := Program.AtMost; IF high THEN s.at[at].side := Program.AtLeast END; s.at[at].bound := Rationals.Count(d.answer.splits); s.at[at].second := FALSE;
+        List.Add(d.answer.tree, variable); List.Add(d.answer.tree, s.at[at].side); Rationals.Add(d.answer.splits, below); Bend(d, at)
+      END
+    END;
+    WHILE going & ~split & ~d.stop DO                  (* back to the last split with a side left *)
+      IF d.depth = 0 THEN going := FALSE
+      ELSE
+        s := ShelfOf(d, d.depth); at := d.depth MOD Page; Unbend(d, at);
+        IF d.stop THEN                                 (* nothing more *)
+        ELSIF s.at[at].second THEN DEC(d.depth)
+        ELSE s.at[at].second := TRUE; s.at[at].side := -s.at[at].side; split := TRUE; Bend(d, at)
+        END
+      END
+    END
+  END
+END Search;
+
+(* Make a direction whole. *)
+PROCEDURE Clear(VAR ray: Rationals.List);
+VAR i: INTEGER; x, factor: Rational.Number; one, common, under, g: B.Integer; new: Rationals.List;
+BEGIN
+  B.FromInteger(1, one); common := one;
+  FOR i := 0 TO Rationals.Count(ray) - 1 DO
+    Rationals.Get(ray, i, x); Rational.Denominator(x, under); B.GCD(common, under, g); ASSERT(B.Divide(under, g, under) = B.Ok); B.Multiply(common, under, common)
+  END;
+  ASSERT(Rational.FromFraction(common, one, factor) = Rational.Ok);
+  FOR i := 0 TO Rationals.Count(ray) - 1 DO Rationals.Get(ray, i, x); Rational.Multiply(x, factor, x); Rationals.Add(new, x) END; ray := new
+END Clear;
+
+(** The same as Solve, within limits. *)
+PROCEDURE SolveWithin*(p: Program.Program; limits: Limits; VAR answer: Certificate.Answer): INTEGER;
+VAR e: Engine; row: Row; none: Certificate.Answer; i, at, verdict, reason, steps: INTEGER; ray, empty: Rationals.List; nothing: List.List; gap: BOOLEAN; x: Rational.Number;
+BEGIN
+  NEW(e); reason := NoMemory; steps := 0; none.verdict := Undecided;
+  IF e # NIL THEN
+    e.p := p; e.columns := Program.Variables(p); e.constraints := Program.Constraints(p); e.steps := Arrays.Allowed(limits.steps); e.quick := Arrays.Allowed(limits.quick); Cell.FromInteger(1, e.divisor);
+    FOR i := 1 TO e.columns DO Hold(e^, i); IF ~e.full THEN SetFree(e^, i, -i) END END;
+    WriteRow(e^, 0); IF ~e.full THEN NewRow(e^, 0) END;
+    i := 1; WHILE ~e.full & (i <= e.constraints) DO WriteRow(e^, i); INC(i) END;
+    i := 1; WHILE ~e.full & (i <= e.columns) DO
+      NewRow(e^, -i); IF ~e.full THEN row := RowAt(e^, e.rows - 1); Cell.FromInteger(1, row.part[i DIV Block].cell[i MOD Block]) END; INC(i)
+    END;
+    IF ~e.full THEN
+      gap := FindGap(e^); IF gap THEN verdict := Infeasible ELSIF Settle(e^, at) THEN verdict := Mend(e^, TRUE, at) ELSE verdict := Infeasible END;
+      IF verdict = Unbounded THEN i := 1; IF Sign(e^, 0, at) < 0 THEN i := -1 END; Read(e^, at, i, ray); IF Program.HasIntegers(p) THEN Clear(ray) END END;
+      IF gap OR e.stop THEN                            (* nothing more *)
+      ELSIF verdict = Infeasible THEN Prove(e^, at, e.answer)
+      ELSE
+        Search(e^, (verdict = Optimal) & (Program.Goal(p) # Program.Find));        (* without a goal, or if there is no best, any point will do *)
+        IF ~e.found THEN verdict := Infeasible
+        ELSIF verdict = Unbounded THEN e.answer.ray := ray
+        ELSE Certificate.Evaluate(p, 0, e.answer.point, e.answer.value)
+        END;
+        IF e.found & ((verdict = Unbounded) OR (Program.Goal(p) = Program.Find)) THEN      (* the point is enough *)
+          e.answer.tree := nothing; e.answer.splits := empty; e.answer.used := nothing; e.answer.factors := empty; e.answer.divisors := empty
+        ELSIF List.Count(e.answer.tree) = 3 THEN e.answer.tree := nothing             (* a single leaf *)
+        END
+      END;
+      IF e.full THEN reason := NoMemory ELSIF e.deep THEN reason := DepthLimit ELSIF e.wrong THEN reason := Internal ELSIF e.stop THEN reason := StepLimit
+      ELSE
+        gap := FALSE; FOR i := 0 TO Rationals.Count(e.answer.divisors) - 1 DO Rationals.Get(e.answer.divisors, i, x); gap := gap OR (Rational.Sign(x) # 0) END; IF ~gap THEN e.answer.divisors := empty END;       (* nothing was rounded *)
+        reason := 0; e.answer.verdict := verdict; i := Certificate.Check(p, e.answer);
+        IF i = Certificate.NoMemory THEN reason := NoMemory ELSIF i # Certificate.Ok THEN reason := Internal END
+      END
+    END;
+    steps := Arrays.Allowed(limits.steps) - e.steps; IF reason = 0 THEN none := e.answer END; FreeAll(e^); FREE(e)
+  END;
+  none.steps := steps; none.reason := reason; answer := none
+RETURN answer.verdict
+END SolveWithin;
+
+(** Find the best point of a program. The verdict is Optimal, Infeasible,
+    Unbounded or Undecided, and the rest of the answer is the certificate. With
+    variables that must be whole and have no bounds the search may not end, but
+    for its limits.
+    The limits are those of Defaults. *)
+PROCEDURE Solve*(p: Program.Program; VAR answer: Certificate.Answer): INTEGER;
+VAR limits: Limits;
+BEGIN Defaults(limits)
+RETURN SolveWithin(p, limits, answer)
+END Solve;
+END Numbers.Optimum.

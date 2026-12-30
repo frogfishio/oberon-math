@@ -1,0 +1,153 @@
+MODULE Main;
+(* Systems whose rows and columns are scaled by powers of two, up to 2^900 and
+   down to 2^-900. Such a scaling changes no digit of the answer, so the plain
+   system says what must come out. *)
+IMPORT M := Numbers.Matrix, L := Numbers.Linear, S := Numbers.Sparse, Math, Text, IO, C := IO.Console;
+
+CONST
+  Ok = L.Ok; Singular = L.Singular;
+  Most = 10;
+  Unit = 1.1102230246251565E-16;
+
+TYPE Powers = ARRAY Most + 1 OF INTEGER;
+
+VAR errorAt: INTEGER; seed: INTEGER; units: ARRAY 3 OF REAL;      (* determinants, LU, sparse *)
+
+PROCEDURE Uniform(): REAL;                      (* from -1 to 1 *)
+BEGIN seed := (seed * 1103515245 + 12345) MOD 2147483648
+RETURN FLT(seed) / 1073741824.0 - 1.0
+END Uniform;
+
+PROCEDURE Note(k: INTEGER; x, limit: REAL);
+BEGIN IF ~(x <= units[k]) THEN units[k] := x END; ASSERT(x <= limit) END Note;
+
+(* x * 2^n. whole becomes FALSE if that is not exact. *)
+PROCEDURE Times(x: REAL; n: INTEGER; VAR whole: BOOLEAN): REAL;
+VAR y: REAL;
+BEGIN y := x; PACK(y, n); IF Math.IsFinite(y) THEN PACK(y, -n) END; whole := whole & (y = x); PACK(x, n)
+RETURN x
+END Times;
+
+PROCEDURE Draw(VAR p: Powers; range: INTEGER);
+VAR i: INTEGER;
+BEGIN FOR i := 0 TO Most DO p[i] := FLOOR(Uniform() * FLT(range)) END END Draw;
+
+(* a := the matrix m with row i times 2^r[i] and column j times 2^c[j]. *)
+PROCEDURE Stretch(m: M.Matrix; r, c: Powers; VAR a: M.Matrix): BOOLEAN;
+VAR i, j: INTEGER; whole: BOOLEAN;
+BEGIN
+  whole := TRUE; a := m;
+  FOR i := 0 TO M.Rows(m) - 1 DO FOR j := 0 TO M.Columns(m) - 1 DO M.Set(a, i, j, Times(M.Get(m, i, j), r[i] + c[j], whole)) END END
+RETURN whole
+END Stretch;
+
+PROCEDURE Make(m, n: INTEGER; VAR a: M.Matrix);
+VAR i, j: INTEGER;
+BEGIN M.Zero(m, n, a); FOR i := 0 TO m - 1 DO FOR j := 0 TO n - 1 DO M.Set(a, i, j, Uniform()) END END END Make;
+
+PROCEDURE CheckSparse(a, side, y: M.Matrix; status: INTEGER);
+VAR s: S.Matrix; answer: S.Answer; i: INTEGER; most, e: REAL;
+BEGIN
+  ASSERT(S.FromDense(a, s) = Ok); ASSERT(S.Solve(s, side, answer) = status);
+  IF status = Ok THEN
+    most := M.Largest(y); e := 0.0;
+    FOR i := 0 TO M.Rows(y) - 1 DO IF ABS(M.Item(answer.x, i) - M.Item(y, i)) > e THEN e := ABS(M.Item(answer.x, i) - M.Item(y, i)) END END;
+    IF e > 0.0 THEN e := e / most END; ASSERT(e <= answer.error); ASSERT(answer.backward <= 4.0 * Unit); Note(2, e / Unit, 4.0)
+  END
+END CheckSparse;
+
+(* One system in three has a last row that is 3/4 of the first. *)
+PROCEDURE Square(k, range: INTEGER);
+VAR m, a, b, side, x, y, one, t, u, l, p: M.Matrix; r, c, none: Powers; i, j, n, e, f, sum, status: INTEGER; v, w: REAL; whole, singular: BOOLEAN;
+BEGIN
+  n := 1 + k MOD Most; Make(n, n, m); Make(n, 1, b); singular := (k MOD 3 = 1) & (n > 1);
+  IF singular THEN FOR j := 0 TO n - 1 DO M.Set(m, n - 1, j, 0.75 * M.Get(m, 0, j)) END END;
+  Draw(r, range); Draw(c, 980 - range); FOR i := 0 TO Most DO none[i] := 0 END; sum := 0; FOR i := 0 TO n - 1 DO sum := sum + r[i] + c[i] END;
+  whole := Stretch(m, r, c, a); ASSERT(Stretch(b, r, none, side));
+  IF whole & M.IsFinite(a) THEN
+    status := L.Solve(a, side, y); v := L.DeterminantParts(m, e); w := L.DeterminantParts(a, f);
+    IF singular THEN
+      ASSERT(status = Singular); ASSERT(L.Inverse(a, x) = Singular); IF w # 0.0 THEN PACK(w, f - sum) END; ASSERT(ABS(w) < 1.0E-28);
+      CheckSparse(a, side, y, Singular)
+    ELSE
+      ASSERT(status = Ok); ASSERT(L.Solve(m, b, x) = Ok);
+      FOR i := 0 TO n - 1 DO ASSERT(M.Item(y, i) = Times(M.Item(x, i), -c[i], whole)) END;
+      ASSERT(f - e = sum); Note(0, ABS(w / v - 1.0) / Unit, 3.0); CheckSparse(a, side, y, Ok);
+      IF L.Inverse(a, y) = Ok THEN
+        M.Identity(n, one); ASSERT(L.Solve(m, one, x) = Ok);
+        FOR i := 0 TO n - 1 DO FOR j := 0 TO n - 1 DO ASSERT(M.Get(y, i, j) = Times(M.Get(x, i, j), -c[i] - r[j], whole)) END END
+      END
+    END;
+    (* With only the columns scaled LU chooses the same pivots as for m, and gives the same digits. *)
+    ASSERT(L.LU(m, l, u, p) = Ok);
+    IF Stretch(m, none, c, a) THEN
+      ASSERT(L.LU(a, x, y, t) = Ok); ASSERT(M.Equal(x, l) & M.Equal(t, p));
+      FOR i := 0 TO n - 1 DO FOR j := 0 TO n - 1 DO v := Times(M.Get(u, i, j), c[j], whole); ASSERT((M.Get(y, i, j) = v) OR (ABS(v) < 1.0E-290)) END END
+    END;
+    M.Multiply(l, u, x); M.Multiply(p, m, y); M.Subtract(x, y, x); Note(1, M.Largest(x) / M.Largest(u) / Unit / FLT(n), 2.0)
+  END
+END Square;
+
+(* Least squares: only the columns can be scaled. In one system of two b is at
+   right angles to all columns, and the answer is 0. *)
+PROCEDURE Tall(k: INTEGER);
+VAR m, a, b, x, y: M.Matrix; c, none: Powers; i, j, n: INTEGER; v: REAL; whole: BOOLEAN;
+BEGIN
+  n := 1 + k MOD 5; Make(2 * n + 1, n, m); Make(2 * n + 1, 2, b); Draw(c, 900); FOR i := 0 TO Most DO none[i] := 0 END;
+  IF ODD(k) THEN                                (* the lower half the same as the upper one, and b with other signs *)
+    FOR i := 0 TO n - 1 DO
+      FOR j := 0 TO n - 1 DO M.Set(m, n + i, j, M.Get(m, i, j)) END;
+      FOR j := 0 TO 1 DO M.Set(b, n + i, j, -M.Get(b, i, j)) END
+    END;
+    FOR j := 0 TO n - 1 DO M.Set(m, 2 * n, j, 0.0) END
+  END;
+  IF Stretch(m, none, c, a) THEN
+    ASSERT(L.LeastSquares(m, b, x) = Ok); ASSERT(L.LeastSquares(a, b, y) = Ok);
+    whole := TRUE; FOR i := 0 TO n - 1 DO FOR j := 0 TO 1 DO v := Times(M.Get(x, i, j), -c[i], whole); ASSERT((M.Get(y, i, j) = v) OR ~whole OR (ABS(M.Get(x, i, j)) < 1.0E-290)) END END;
+    IF ODD(k) THEN ASSERT(M.Largest(x) <= 1.0E-24 * L.Condition(m)) ELSE ASSERT(M.Largest(x) > 1.0E-6) END
+  END
+END Tall;
+
+(* What was reported, and the ends of the range. *)
+PROCEDURE Cases;
+VAR a, b, x, l, u, p: M.Matrix; s: S.Matrix; answer: S.Answer; big, y: REAL;
+
+  PROCEDURE Two(p, q, r, s: REAL);
+  BEGIN M.Zero(2, 2, a); M.Set(a, 0, 0, p); M.Set(a, 0, 1, q); M.Set(a, 1, 0, r); M.Set(a, 1, 1, s) END Two;
+
+BEGIN
+  ASSERT(M.Parse("1e300 3e-20; 1e300 1e-20", a, errorAt) = M.Ok); ASSERT(M.Parse("1; 2", b, errorAt) = M.Ok);
+  ASSERT(L.Solve(a, b, x) = Ok); ASSERT(M.Format(x) = "2.4999999999999996e-300; -4.999999999999999e19");
+  ASSERT(S.FromDense(a, s) = Ok); ASSERT(S.Solve(s, b, answer) = Ok); ASSERT(ABS(M.Item(answer.x, 1) / 5.0E+19 + 1.0) < 1.0E-15);
+  big := 1.0; PACK(big, 1000); y := 1234567.0; PACK(y, -90);
+  Two(big, y, 3.0 * big, 3.0 * y); ASSERT(L.Solve(a, b, x) = Singular); ASSERT(L.Determinant(a) = 0.0); ASSERT(L.Inverse(a, x) = Singular);
+  ASSERT(S.FromDense(a, s) = Ok); ASSERT(S.Solve(s, b, answer) = S.Singular);
+  Two(big, y, big, 3.0 * y); ASSERT(L.Determinant(a) = 2.0 * big * y);
+  ASSERT(L.Solve(a, b, x) = Ok); ASSERT(M.Item(x, 1) = 0.5 / y); ASSERT(M.Item(x, 0) = 0.5 / big);
+  y := 1.0; PACK(y, -100); Two(big, y, big, 2.0 * y);       (* the scaled column would look empty *)
+  ASSERT(S.FromDense(a, s) = Ok); ASSERT(S.Solve(s, b, answer) = S.Ok); ASSERT(M.Item(answer.x, 1) = 1.0 / y);
+  ASSERT(M.Parse("1 1e300; 0 1.234567890123456e-20", a, errorAt) = M.Ok); ASSERT(L.LU(a, l, u, p) = Ok); ASSERT(M.Equal(u, a));
+  ASSERT(M.Parse("1e300 0; 0 1.234567890123456e-20", a, errorAt) = M.Ok);
+  ASSERT(L.Inverse(a, x) = Ok); ASSERT(M.Get(x, 1, 1) = 1.0 / 1.234567890123456E-20);
+  ASSERT(M.Parse("1e300 1e-20; 1e-20 1e-10", a, errorAt) = M.Ok); ASSERT(L.Cholesky(a, l) = Ok); ASSERT(ABS(M.Get(l, 1, 0) / 1.0E-170 - 1.0) < 1.0E-15);
+  (* An element that no power of two keeps whole. It is far too small to move the
+     answer, but the backward error is about each element by itself. *)
+  M.Zero(3, 3, a); M.Set(a, 0, 0, 1.0); M.Set(a, 1, 1, 1.0); M.Set(a, 2, 2, 1.0); y := 1.2345678901234567; PACK(y, -1000); big := 1.0; PACK(big, 60);
+  M.Set(a, 0, 1, y); M.Set(a, 0, 0, big); M.Zero(3, 1, b); M.SetItem(b, 0, 1.0);
+  ASSERT(S.FromDense(a, s) = Ok); ASSERT(S.Solve(s, b, answer) = S.Ok); ASSERT((answer.backward > 1.0E-12) & (answer.backward < 1.0E-3) & (answer.error < 1.0E-12));
+  ASSERT(S.Iterate(s, b, answer) = S.NotSettled); ASSERT(L.Solve(a, b, x) = Ok);
+  (* Nothing but 0 fits these. *)
+  ASSERT((M.Parse("1; 1", a, errorAt) = M.Ok) & (M.Parse("1; -1", b, errorAt) = M.Ok)); ASSERT(L.LeastSquares(a, b, x) = Ok); ASSERT(M.Item(x, 0) = 0.0);
+  ASSERT((M.Parse("1 0; 1 1; 1 2; 1 3", a, errorAt) = M.Ok) & (M.Parse("1 1; -1 2; -1 0; 1 7", b, errorAt) = M.Ok)); ASSERT(L.LeastSquares(a, b, x) = Ok); ASSERT(M.Get(x, 1, 1) = 1.6)
+END Cases;
+
+PROCEDURE main(): INTEGER;
+VAR k: INTEGER; line: STRING;
+BEGIN
+  seed := 3; Cases;
+  FOR k := 0 TO 179 DO Square(k, 100); Square(k, 490); Square(k, 900) END;
+  FOR k := 0 TO 149 DO Tall(k) END;
+  line := "largest errors in units: determinant, LU, sparse:"; FOR k := 0 TO 2 DO line := line + (" " + Text.FromReal(units[k])) END; ASSERT(C.PrintLine(line) = IO.Ok)
+RETURN 0
+END main;
+END Main.

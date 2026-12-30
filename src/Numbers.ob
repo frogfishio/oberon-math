@@ -1,0 +1,425 @@
+(** Elementary functions that Math lacks, neighbours of a REAL, comparison with
+   a tolerance, and the statuses shared by every module of this package.
+
+   The functions compute with about 32 digits and round once, so each result is
+   within 0.51 units in the last place. They follow the rules of Math: no
+   call traps, an argument outside the domain gives a NaN, a pole gives a
+   signed infinity, and a NaN argument gives a NaN.
+
+   Numbers.Text describes a status in words.
+
+   Where `oberon doc` shows Pi = W.PiHi, W is a private module
+   of this package. Use the name on the left. *)
+MODULE Numbers;
+IMPORT Math, W := Numbers.Internal.Wide, SYSTEM;
+
+CONST
+  (** The result is there. It is the only status with which a result is changed, unless a call says otherwise. *)
+  Ok* = 0;
+  (** An argument is outside the range the call accepts. *)
+  InvalidRange* = 1;
+  (** An array of the caller is too short for the result. *)
+  NoSpace* = 2;
+  (** The result does not fit, or a limit would be passed. *)
+  TooLarge* = 3;
+  (** The sample is empty or too small for the question. *)
+  TooFew* = 4;
+  (** The data hold a NaN or an infinity. *)
+  NotFinite* = 5;
+  (** The value does not exist, as the correlation of a constant. *)
+  Undefined* = 6;
+  (** A limit was reached first that the caller set, or its default. *)
+  Unfinished* = 7;
+  (** There is no room on the heap. *)
+  NoMemory* = 8;
+  (** A result did not pass its own check: a mistake in this package, please report it. *)
+  Internal* = 9;
+  (** A text is not what the call reads. *)
+  Syntax* = 10;
+  (** A text or a record ends too early. *)
+  Truncated* = 11;
+  (** A text or a record contradicts itself. *)
+  Corrupt* = 12;
+  (** A divisor is 0. *)
+  DivideByZero* = 13;
+  (* Of matrices, functions and curves: 20 to 39 *)
+  (** A matrix is singular, or too close to it for a reliable answer. *)
+  Singular* = 21;
+  (** A matrix must be symmetric and is not. *)
+  NotSymmetric* = 22;
+  (** A matrix is not positive definite. *)
+  NotPositive* = 23;
+  (** An iteration did not converge. *)
+  NotSettled* = 24;
+  (** A function has the same sign at both ends. *)
+  SameSign* = 25;
+  (** The slopes given do not fit the values of the function. *)
+  Contradiction* = 26;
+  (** The data do not tell all parameters apart. *)
+  Undetermined* = 27;
+  (** Eigenvalues were found, but one of those asked for may be missing. *)
+  NotCounted* = 28;
+  (* Of recordings, Numbers.Signal *)
+  (** Two recordings, or a filter and a recording, have different rates. *)
+  RatesDiffer* = 66;
+  (** A filter would not do what was asked for. *)
+  Unsound* = 67;
+  (* The others from 40 to 69 belong to single modules, which declare and describe their own. *)
+
+  (** The circumference of a circle over its diameter, rounded to a REAL: 3.141592653589793. *)
+  Pi* = W.PiHi;
+  (** The base of the natural logarithm, rounded to a REAL. *)
+  E* = 2.718281828459045;
+  (** The largest REAL below Infinity. *)
+  MaxReal* = 1.7976931348623157E+308;  (* LIMITS.md#form-of-a-real *)
+  (** The least REAL above zero with full precision. Those below it have fewer digits. *)
+  MinNormal* = 2.2250738585072014E-308;  (* LIMITS.md#form-of-a-real *)
+  (** The least REAL above zero. *)
+  MinReal* = 4.9E-324;  (* LIMITS.md#form-of-a-real *)
+  (** The gap from 1.0 to the next REAL, 2^-52. *)
+  Epsilon* = 2.220446049250313E-16;
+  (** Larger than every other REAL. For minus infinity write -N.Infinity. *)
+  Infinity* = SYSTEM.VAL(REAL, SYSTEM.VAL(UINT64, 7FF0000000000000H));
+  (** Not a number. It is equal to nothing, itself included: ask IsNaN. *)
+  NaN* = SYSTEM.VAL(REAL, SYSTEM.VAL(UINT64, 7FF8000000000000H));
+
+  Lift = 4.149515568880993E+180;            (* 2^600 *)
+  Tiny = 1.0E-20;       (* below this the first term of a series is the value. LIMITS.md#parts-too-small-to-count *)
+
+(* ---- Kinds, neighbours and closeness ---- *)
+
+(** TRUE if x is not a number, as 0.0 / 0.0 is. x = N.NaN is never TRUE, not even for a NaN. *)
+PROCEDURE IsNaN*(x: REAL): BOOLEAN;
+BEGIN RETURN x # x END IsNaN;
+
+(** TRUE for Infinity and -Infinity. *)
+PROCEDURE IsInfinite*(x: REAL): BOOLEAN;
+BEGIN RETURN ABS(x) > MaxReal END IsInfinite;
+
+(** TRUE for -0.0, and for a NaN whose sign bit is set. *)
+PROCEDURE IsNegative*(x: REAL): BOOLEAN;
+BEGIN RETURN SYSTEM.VAL(INTEGER, SYSTEM.VAL(UINT64, x)) < 0 END IsNegative;
+
+(** The place of x among all REALs in order. Both zeros are 0, neighbours differ
+   by one. x is not a NaN. *)
+PROCEDURE Place*(x: REAL): INTEGER;
+VAR n: INTEGER;
+BEGIN
+  n := SYSTEM.VAL(INTEGER, SYSTEM.VAL(UINT64, ABS(x)));
+  IF x < 0.0 THEN n := -n END
+RETURN n
+END Place;
+
+(** The REAL with this place. *)
+PROCEDURE AtPlace*(n: INTEGER): REAL;
+VAR x: REAL;
+BEGIN
+  x := SYSTEM.VAL(REAL, SYSTEM.VAL(UINT64, ABS(n)));
+  IF n < 0 THEN x := -x END
+RETURN x
+END AtPlace;
+
+(** The least REAL above x. Infinity and a NaN give themselves. *)
+PROCEDURE NextUp*(x: REAL): REAL;
+VAR y: REAL;
+BEGIN
+  IF (x # x) OR (x = Infinity) THEN y := x ELSE y := AtPlace(Place(x) + 1) END
+RETURN y
+END NextUp;
+
+(** The greatest REAL below x. -Infinity and a NaN give themselves. *)
+PROCEDURE NextDown*(x: REAL): REAL;
+BEGIN RETURN -NextUp(-x) END NextDown;
+
+(** A REAL about halfway from a to b in the order of all REALs, for finite a <= b.
+   Repeated halving ends after at most 64 steps. *)
+PROCEDURE Between*(a, b: REAL): REAL;
+VAR m, n: INTEGER;
+BEGIN m := Place(a); n := Place(b)
+RETURN AtPlace(ASR(m, 1) + ASR(n, 1) + ORD(ODD(m) & ODD(n)))
+END Between;
+
+(** The gap from |x| to the next greater REAL: the unit in the last place.
+   Infinity for an infinite x, and for MaxReal the gap below it. *)
+PROCEDURE Ulp*(x: REAL): REAL;
+VAR y: REAL;
+BEGIN
+  x := ABS(x);
+  IF x = MaxReal THEN y := x - NextDown(x)
+  ELSIF x = Infinity THEN y := x
+  ELSE y := NextUp(x) - x
+  END
+RETURN y
+END Ulp;
+
+(** How many steps of NextUp or NextDown lead from a to b. Math.MaxInt when
+   either is a NaN. *)
+PROCEDURE UlpsApart*(a, b: REAL): INTEGER;
+VAR n: INTEGER;
+BEGIN
+  n := Math.MaxInt;
+  IF (a = a) & (b = b) THEN
+    IF Math.Subtract(Place(a), Place(b), n) THEN
+      IF n = Math.MinInt THEN n := Math.MaxInt ELSE n := ABS(n) END
+    END
+  END
+RETURN n
+END UlpsApart;
+
+(** Whether a and b differ by at most relative * max(|a|, |b|), or by at most
+   absolute. Equal infinities are near, a NaN is near nothing. Give an absolute
+   tolerance whenever a value may be zero: nothing is relatively near zero. *)
+PROCEDURE IsNear*(a, b, relative, absolute: REAL): BOOLEAN;
+VAR near: BOOLEAN; gap, size, scale: REAL;
+BEGIN
+  near := a = b;
+  IF ~near & Math.IsFinite(a) & Math.IsFinite(b) THEN
+    size := ABS(a); IF ABS(b) > size THEN size := ABS(b) END;
+    scale := 0.5; IF size < 1.0 THEN scale := Lift END;      (* so that neither the gap nor the bound leaves the range. LIMITS.md#staying-inside-the-reals *)
+    gap := ABS(scale * a - scale * b);
+    near := (gap <= relative * (scale * size)) OR (ABS(a - b) <= absolute)
+  END
+RETURN near
+END IsNear;
+
+(* ---- Exponential and logarithm ---- *)
+
+(** exp(x) - 1, with all its digits for a small x too. *)
+PROCEDURE Expm1*(x: REAL): REAL;
+VAR a: W.Real; y: REAL; n: INTEGER;
+BEGIN
+  IF (x # x) OR (x = Infinity) OR (ABS(x) < Tiny) THEN y := x
+  ELSIF x < -50.0 THEN y := -1.0
+  ELSIF x > 700.0 THEN W.Set(x, 0.0, a); W.Exp(a, a, n); y := W.Round(a, n)
+  ELSE W.Set(x, 0.0, a); W.Expm1(a, a); y := W.Round(a, 0)
+  END
+RETURN y
+END Expm1;
+
+(** ln(1 + x), with all its digits for a small x too. -Infinity at -1, NaN below. *)
+PROCEDURE Log1p*(x: REAL): REAL;
+VAR a: W.Real; y: REAL;
+BEGIN
+  IF (x # x) OR (x = Infinity) OR (ABS(x) < Tiny) THEN y := x
+  ELSIF x < -1.0 THEN y := NaN
+  ELSIF x = -1.0 THEN y := -Infinity
+  ELSE W.Set(x, 0.0, a); W.Log1p(a, a); y := W.Round(a, 0)
+  END
+RETURN y
+END Log1p;
+
+(* ln(x) divided by a constant. *)
+PROCEDURE LogBase(x, hi, lo: REAL): REAL;
+VAR a, b: W.Real; y: REAL;
+BEGIN
+  IF (x # x) OR (x = Infinity) THEN y := x
+  ELSIF x < 0.0 THEN y := NaN
+  ELSIF x = 0.0 THEN y := -Infinity
+  ELSIF x = 1.0 THEN y := 0.0
+  ELSE
+    W.Set(x, 0.0, a); W.Log(a, a); W.Set(hi, lo, b);
+    W.Divide(a, b, a); y := W.Round(a, 0)
+  END
+RETURN y
+END LogBase;
+
+(** The logarithm to base 2. Exact when x is a power of two. -Infinity at 0, NaN below. *)
+PROCEDURE Log2*(x: REAL): REAL;
+BEGIN RETURN LogBase(x, W.Ln2Hi, W.Ln2Lo) END Log2;
+
+(** The logarithm to base 10. Exact when x is a power of ten up to 1.0E+22. -Infinity at 0, NaN below. *)
+PROCEDURE Log10*(x: REAL): REAL;
+BEGIN RETURN LogBase(x, W.Ln10Hi, W.Ln10Lo) END Log10;
+
+(* ---- Roots ---- *)
+
+(** The cube root, with the sign of x. Exact for exact cubes. *)
+PROCEDURE Cbrt*(x: REAL): REAL;
+VAR m, y: REAL; n: INTEGER; t, u: W.Real;
+BEGIN
+  IF ~Math.IsFinite(x) OR (x = 0.0) THEN y := x
+  ELSE
+    m := ABS(x); UNPK(m, n);
+    WHILE n MOD 3 # 0 DO m := 2.0 * m; DEC(n) END;
+    y := Math.Exp(Math.Log(m) / 3.0);
+    (* One step of Newton's method: y - (y^3 - m) / 3y^2. *)
+    W.Product(y, y, t); W.MultiplyReal(t, y, u); W.AddReal(u, -m, u);
+    W.MultiplyReal(t, 3.0, t); W.Divide(u, t, u);
+    W.Negate(u, u); W.AddReal(u, y, u);
+    y := W.Round(u, n DIV 3);
+    IF x < 0.0 THEN y := -y END
+  END
+RETURN y
+END Cbrt;
+
+(** The square root of x^2 + y^2 without overflow on the way. An infinite side
+   gives Infinity, even beside a NaN. *)
+PROCEDURE Hypot*(x, y: REAL): REAL;
+VAR t: REAL; n, k: INTEGER; a, b: W.Real;
+BEGIN
+  x := ABS(x); y := ABS(y);
+  IF y > x THEN t := x; x := y; y := t END;
+  IF (x = Infinity) OR (y = Infinity) THEN t := Infinity
+  ELSIF (x # x) OR (y # y) THEN t := NaN
+  ELSIF y = 0.0 THEN t := x
+  ELSE
+    t := x; UNPK(t, n); k := -n;
+    PACK(y, k);
+    IF y < 1.0E-30 THEN t := x
+    ELSE
+      W.Product(t, t, a); W.Product(y, y, b); W.Add(a, b, a);
+      W.Sqrt(a, a); t := W.Round(a, n)
+    END
+  END
+RETURN t
+END Hypot;
+
+(* ---- Hyperbolic functions ---- *)
+
+(* (exp(x) + sign * exp(-x)) / 2 for x > 0.3. *)
+PROCEDURE HalfSum(x, sign: REAL): REAL;
+VAR a, b: W.Real; n: INTEGER;
+BEGIN
+  W.Set(x, 0.0, a); W.Exp(a, a, n);
+  IF n < 100 THEN  (* LIMITS.md#parts-too-small-to-count *)
+    W.Ratio(sign, 1.0, b); W.Divide(b, a, b); W.Scale(b, -2 * n);
+    W.Add(a, b, a)
+  END
+RETURN W.Round(a, n - 1)
+END HalfSum;
+
+(** The hyperbolic sine, (exp(x) - exp(-x)) / 2. *)
+PROCEDURE Sinh*(x: REAL): REAL;
+VAR y: REAL; a, b: W.Real;
+BEGIN
+  y := ABS(x);
+  IF ~(y >= Tiny) OR (y = Infinity) THEN y := x
+  ELSE
+    IF y > 0.3 THEN y := HalfSum(y, -1.0)
+    ELSE
+      (* With e = exp(x) - 1 the value is (e + e / (1 + e)) / 2. *)
+      W.Set(y, 0.0, a); W.Expm1(a, a); W.AddReal(a, 1.0, b);
+      W.Divide(a, b, b); W.Add(a, b, a); y := W.Round(a, -1)
+    END;
+    IF x < 0.0 THEN y := -y END
+  END
+RETURN y
+END Sinh;
+
+(** The hyperbolic cosine, (exp(x) + exp(-x)) / 2. *)
+PROCEDURE Cosh*(x: REAL): REAL;
+VAR y: REAL;
+BEGIN
+  y := ABS(x);
+  IF y < 1.0E-10 THEN y := 1.0  (* LIMITS.md#parts-too-small-to-count *)
+  ELSIF y <= MaxReal THEN y := HalfSum(y, 1.0)
+  END
+RETURN y
+END Cosh;
+
+(** The hyperbolic tangent, Sinh(x) / Cosh(x), from -1 to 1. *)
+PROCEDURE Tanh*(x: REAL): REAL;
+VAR y: REAL; a, b: W.Real;
+BEGIN
+  y := ABS(x);
+  IF ~(y >= 1.0E-10) THEN y := x
+  ELSE
+    IF y > 25.0 THEN y := 1.0
+    ELSE
+      W.Set(2.0 * y, 0.0, a); W.Expm1(a, a); W.AddReal(a, 2.0, b);
+      W.Divide(a, b, a); y := W.Round(a, 0)
+    END;
+    IF x < 0.0 THEN y := -y END
+  END
+RETURN y
+END Tanh;
+
+(** The inverse of Sinh, for any x. *)
+PROCEDURE Asinh*(x: REAL): REAL;
+VAR y: REAL; a, b, c: W.Real;
+BEGIN
+  y := ABS(x);
+  IF ~(y >= 1.0E-10) OR (y = Infinity) THEN y := x
+  ELSE
+    IF y > 1.0E+20 THEN W.Set(y, 0.0, a); W.LogScaled(a, 1, a)
+    ELSE
+      (* ln(1 + x + x^2 / (1 + sqrt(1 + x^2))) *)
+      W.Product(y, y, a); W.AddReal(a, 1.0, b); W.Sqrt(b, b);
+      W.AddReal(b, 1.0, b); W.Divide(a, b, c); W.AddReal(c, y, c); W.Log1p(c, a)
+    END;
+    y := W.Round(a, 0);
+    IF x < 0.0 THEN y := -y END
+  END
+RETURN y
+END Asinh;
+
+(** The inverse of Cosh, at least 0. NaN for x < 1. *)
+PROCEDURE Acosh*(x: REAL): REAL;
+VAR y: REAL; a, b: W.Real;
+BEGIN
+  IF ~(x >= 1.0) THEN y := NaN
+  ELSIF x = Infinity THEN y := x
+  ELSE
+    IF x > 1.0E+20 THEN W.Set(x, 0.0, a); W.LogScaled(a, 1, a)
+    ELSE
+      (* With t = x - 1 the value is ln(1 + t + sqrt(t * (t + 2))). *)
+      W.Sum(x, -1.0, a); W.AddReal(a, 2.0, b); W.Multiply(a, b, b); W.Sqrt(b, b);
+      W.Add(a, b, a); W.Log1p(a, a)
+    END;
+    y := W.Round(a, 0)
+  END
+RETURN y
+END Acosh;
+
+(** The inverse of Tanh. NaN for |x| > 1, a signed infinity at 1 and -1. *)
+PROCEDURE Atanh*(x: REAL): REAL;
+VAR y: REAL; a, b: W.Real;
+BEGIN
+  y := ABS(x);
+  IF y > 1.0 THEN y := NaN
+  ELSIF ~(y >= 1.0E-10) THEN y := x  (* LIMITS.md#parts-too-small-to-count *)
+  ELSE
+    IF y = 1.0 THEN y := Infinity
+    ELSE
+      W.Sum(1.0, -y, b); W.Set(2.0 * y, 0.0, a); W.Divide(a, b, a);
+      W.Log1p(a, a); y := W.Round(a, -1)
+    END;
+    IF x < 0.0 THEN y := -y END
+  END
+RETURN y
+END Atanh;
+
+(* ---- Inverse trigonometric functions ---- *)
+
+(** The angle in radians, from -pi / 2 to pi / 2, whose sine is x. NaN for |x| > 1. *)
+PROCEDURE Asin*(x: REAL): REAL;
+VAR y: REAL; a: W.Real;
+BEGIN
+  y := ABS(x);
+  IF y > 1.0 THEN y := NaN
+  ELSIF ~(y >= 1.0E-10) THEN y := x  (* LIMITS.md#parts-too-small-to-count *)
+  ELSE W.Asin(y, a); y := W.Round(a, 0); IF x < 0.0 THEN y := -y END
+  END
+RETURN y
+END Asin;
+
+(** The angle in radians, from 0 to pi, whose cosine is x. NaN for |x| > 1. *)
+PROCEDURE Acos*(x: REAL): REAL;
+VAR y: REAL; a: W.Real;
+BEGIN
+  IF ~(ABS(x) <= 1.0) THEN y := NaN ELSE W.Acos(x, a); y := W.Round(a, 0) END
+RETURN y
+END Acos;
+
+(** The angle in radians, from -pi / 2 to pi / 2, whose tangent is x. *)
+PROCEDURE Atan*(x: REAL): REAL;
+VAR y: REAL; a: W.Real;
+BEGIN
+  y := ABS(x);
+  IF ~(y >= 1.0E-10) THEN y := x
+  ELSE W.Atan(y, a); y := W.Round(a, 0); IF x < 0.0 THEN y := -y END
+  END
+RETURN y
+END Atan;
+
+END Numbers.

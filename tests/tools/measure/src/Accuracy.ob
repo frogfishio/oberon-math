@@ -1,0 +1,275 @@
+MODULE Accuracy;
+(* The largest error of the library's functions at random points, against
+   @oberon/math-reference. This is the table of docs/ACCURACY.md. *)
+IMPORT N := Numbers, S := Numbers.Special, B := Numbers.Bessel, D := Numbers.Distributions, U := Numbers.Statistics, V := Evaluate, F := Functions, Samples, Long, R := Draws, Math, Text, Time, SYSTEM, IO, C := IO.Console;
+
+CONST Laws = 100;      (* function Laws + 7 f + k is question k about distribution f *)
+
+VAR parameter: ARRAY 3 OF REAL; other: INTEGER;      (* other points for each seed *)
+
+PROCEDURE Word(x: REAL): INTEGER;
+BEGIN RETURN SYSTEM.VAL(INTEGER, SYSTEM.VAL(UINT64, x)) END Word;
+
+(* The name of function f in Evaluate. *)
+PROCEDURE Name(f: INTEGER): STRING;
+VAR s: STRING;
+BEGIN
+  CASE f OF
+    0: s := "N.Expm1" | 1: s := "N.Log1p" | 2: s := "N.Log2" | 3: s := "N.Log10" | 4: s := "N.Cbrt" | 5: s := "N.Sinh" | 6: s := "N.Cosh" | 7: s := "N.Tanh"
+  | 8: s := "N.Asinh" | 9: s := "N.Acosh" | 10: s := "N.Atanh" | 11: s := "N.Asin" | 12: s := "N.Acos" | 13: s := "N.Atan" | 14: s := "N.Hypot"
+  | 15: s := "S.Gamma" | 16: s := "S.LogGamma" | 17: s := "S.Digamma" | 18: s := "S.Trigamma" | 19: s := "S.Beta" | 20: s := "S.LogBeta" | 21: s := "S.Erf" | 22: s := "S.Erfc"
+  | 23, 25: s := "S.GammaP" | 24, 26: s := "S.GammaQ" | 27, 29, 31, 33: s := "S.BetaP" | 28, 30, 32, 34: s := "S.BetaQ" | 35: s := "S.InverseErf" | 36: s := "S.InverseErfc"
+  | 37, 39, 41: s := "S.InverseGammaP" | 38, 40, 42: s := "S.InverseGammaQ" | 43, 45, 47, 49: s := "S.InverseBetaP" | 44, 46, 48, 50: s := "S.InverseBetaQ"
+  | 51: s := "B.J" | 52: s := "B.Y" | 53: s := "B.I" | 54: s := "B.K"
+  END
+RETURN s
+END Name;
+
+PROCEDURE Library(f, n: INTEGER; a, b, c: REAL): REAL;
+VAR r: REAL;
+BEGIN
+  CASE f OF
+    0: r := N.Expm1(a) | 1: r := N.Log1p(a) | 2: r := N.Log2(a) | 3: r := N.Log10(a) | 4: r := N.Cbrt(a) | 5: r := N.Sinh(a) | 6: r := N.Cosh(a) | 7: r := N.Tanh(a)
+  | 8: r := N.Asinh(a) | 9: r := N.Acosh(a) | 10: r := N.Atanh(a) | 11: r := N.Asin(a) | 12: r := N.Acos(a) | 13: r := N.Atan(a) | 14: r := N.Hypot(a, b)
+  | 15: r := S.Gamma(a) | 16: r := S.LogGamma(a) | 17: r := S.Digamma(a) | 18: r := S.Trigamma(a) | 19: r := S.Beta(a, b) | 20: r := S.LogBeta(a, b) | 21: r := S.Erf(a) | 22: r := S.Erfc(a)
+  | 23, 25: r := S.GammaP(a, b) | 24, 26: r := S.GammaQ(a, b) | 27, 29, 31, 33: r := S.BetaP(a, b, c) | 28, 30, 32, 34: r := S.BetaQ(a, b, c) | 35: r := S.InverseErf(a) | 36: r := S.InverseErfc(a)
+  | 37, 39, 41: r := S.InverseGammaP(a, b) | 38, 40, 42: r := S.InverseGammaQ(a, b) | 43, 45, 47, 49: r := S.InverseBetaP(a, b, c) | 44, 46, 48, 50: r := S.InverseBetaQ(a, b, c)
+  | 51: r := B.J(n, b) | 52: r := B.Y(n, b) | 53: r := B.I(n, b) | 54: r := B.K(n, b)
+  END
+RETURN r
+END Library;
+
+PROCEDURE Near(place, least, most: REAL): REAL;
+BEGIN RETURN place + R.Sign() * R.Scaled(least, most) END Near;
+
+PROCEDURE Draw(f: INTEGER; VAR n: INTEGER; VAR a, b, c: REAL);
+VAR k: INTEGER;
+BEGIN
+  n := 0; b := 0.0; c := 0.0; k := R.Whole(0, 2);
+  CASE f OF
+    0: IF k = 0 THEN a := R.Even(-60.0, 709.7) ELSIF k = 1 THEN a := R.Even(-4.0, 4.0) ELSE a := Near(0.0, 1.0E-22, 1.0) END
+  | 1: IF k = 0 THEN a := R.Scaled(1.0E-22, 1.0E+300) ELSIF k = 1 THEN a := -R.Scaled(1.0E-22, 1.0) ELSE a := -1.0 + R.Scaled(1.0E-16, 0.5) END
+  | 2, 3: IF k = 0 THEN a := R.Scaled(1.0E-307, 1.0E+308) ELSE a := Near(1.0, 1.0E-15, 0.5) END
+  | 4, 13: a := Near(0.0, 1.0E-300, 1.0E+300); IF k = 0 THEN a := Near(0.0, 1.0E-4, 1.0E+4) END
+  | 5, 6: a := Near(0.0, 1.0E-22, 1.0); IF k = 0 THEN a := R.Even(-710.4, 710.4) END
+  | 7: a := Near(0.0, 1.0E-22, 1.0); IF k = 0 THEN a := R.Even(-26.0, 26.0) END
+  | 8: a := Near(0.0, 1.0E-22, 1.0E+300); IF k = 0 THEN a := Near(0.0, 0.01, 100.0) END
+  | 9: a := 1.0 + R.Scaled(1.0E-15, 1000.0); IF k = 0 THEN a := R.Scaled(1.0, 1.0E+308) END
+  | 10, 11, 12: a := Near(0.0, 1.0E-22, 1.0); IF k = 0 THEN a := R.Sign() * (1.0 - R.Scaled(1.0E-16, 0.5)) END
+  | 14: a := Near(0.0, 1.0E-300, 1.0E+308); b := a * R.Scaled(1.0E-17, 1.0)
+  | 15: IF k = 0 THEN a := R.Even(0.0, 172.0) ELSIF k = 1 THEN a := R.Even(-185.0, 0.0) ELSE a := R.Even(-6.0, 6.0) END; IF R.Whole(0, 3) = 0 THEN a := Near(0.0, 1.0E-22, 1.0) END
+  | 16:
+      CASE R.Whole(0, 5) OF
+        0: a := R.Scaled(1.0E-22, 10000.0) | 1: a := R.Even(0.0, 5.0) | 2: a := Near(1.0, 1.0E-15, 0.5) | 3: a := Near(2.0, 1.0E-15, 0.5) | 4: a := R.Even(-30.0, 0.0) | 5: a := R.Scaled(10000.0, 1.0E+305)
+      END
+  | 17, 18:
+      CASE R.Whole(0, 3) OF 0: a := R.Scaled(1.0E-22, 1.0E+6) | 1: a := R.Even(0.0, 30.0) | 2: a := R.Even(-30.0, 0.0) | 3: a := Near(1.4616321449683622, 1.0E-15, 0.3) END
+  | 19: a := R.Scaled(1.0E-6, 600.0); b := R.Scaled(1.0E-6, 600.0); IF k = 0 THEN b := R.Scaled(1.0E-6, 1.0E+8) END
+  | 20: a := R.Scaled(1.0E-6, 1.0E+8); b := R.Scaled(1.0E-6, 1.0E+8); IF k = 0 THEN b := R.Scaled(1.0E+8, 1.0E+100) END
+  | 21: a := R.Even(-6.2, 6.2); IF k = 0 THEN a := Near(0.0, 1.0E-22, 1.0) END
+  | 22: IF k = 0 THEN a := R.Even(-6.5, 6.5) ELSIF k = 1 THEN a := R.Even(0.0, 28.0) ELSE a := Near(0.0, 1.0E-22, 1.0) END
+  | 23, 24: a := R.Scaled(0.001, 100000.0); b := R.NearGamma(a)
+  | 25, 26: a := R.Scaled(100000.0, 1.0E+33); b := R.NearGamma(a)
+  | 27, 28: a := R.Scaled(0.001, 1000.0); b := R.Scaled(0.001, 1000.0); c := R.NearBeta(a, b, TRUE)
+  | 29, 30: a := R.Scaled(1000.0, 1.0E+7); b := R.Scaled(1000.0, 1.0E+7); c := R.NearBeta(a, b, FALSE)
+  | 31, 32: a := R.Scaled(1.0E+7, 1.0E+30); b := R.Scaled(1.0E+7, 1.0E+30); c := R.NearBeta(a, b, FALSE)
+  | 33, 34: a := R.Scaled(0.001, 1000.0); b := R.Scaled(1000.0, 1.0E+100); c := R.NearGamma(a) / b; IF c >= 1.0 THEN c := R.Even(0.0, 1.0) END
+  | 35: a := R.Sign() * R.Chance() | 36: a := R.Chance(); IF k = 0 THEN a := 2.0 * a END
+  | 37, 38: a := R.Scaled(0.001, 1000.0); b := R.Chance()
+  | 39, 40: a := R.Scaled(1000.0, 1.0E+12); b := R.Chance()
+  | 41, 42: a := R.Scaled(1.0E+12, 1.0E+100); b := R.Chance()
+  | 43, 44: a := R.Scaled(0.01, 1000.0); b := R.Scaled(0.01, 1000.0); c := R.Chance()
+  | 45, 46: a := R.Scaled(1000.0, 1.0E+12); b := R.Scaled(1000.0, 1.0E+12); c := R.Chance()
+  | 47, 48: a := R.Scaled(0.5, 1000.0); b := R.Scaled(1000.0, 1.0E+40); c := R.Chance()
+  | 49, 50: a := R.Scaled(0.5, 1000.0); b := R.Scaled(1.0E+40, 1.0E+100); c := R.Chance()
+  | 51, 52, 53, 54:
+      CASE R.Whole(0, 5) OF 0, 1: n := 0 | 2: n := 1 | 3: n := 2 | 4: n := R.Whole(0, 40) | 5: n := R.Whole(0, 300) END;
+      a := 200.0; IF f = 51 THEN a := 400.0 ELSIF f = 53 THEN a := 712.0 END;
+      CASE R.Whole(0, 3) OF 0: b := R.Scaled(1.0E-20, 1.0) | 1: b := R.Even(0.0, 60.0) | 2: b := R.Even(0.0, a) | 3: b := FLT(n) * R.Even(0.5, 1.5) + 0.001 END;
+      a := 0.0; IF R.Whole(0, 2) = 0 THEN n := -n END; IF (f = 53) & (k = 0) THEN b := -b END
+  END
+END Draw;
+
+(* The parameters of distribution f, and an x for question k. *)
+PROCEDURE DrawLaw(f, k: INTEGER; VAR x: REAL);
+VAR a, b, c, wide: REAL; n: INTEGER; d: D.Distribution;
+BEGIN
+  a := 0.0; b := 0.0; c := 0.0;
+  CASE f OF
+    0: a := R.Even(-9.0, 9.0); b := R.Scaled(0.001, 1000.0) | 1: a := R.Even(-5.0, 5.0); b := R.Scaled(0.001, 5.0) | 2: a := R.Even(-9.0, 0.0); b := R.Even(0.1, 9.0) | 3: a := R.Scaled(1.0E-5, 100000.0)
+  | 4: a := R.Scaled(0.1, 50.0); b := R.Scaled(1.0E-5, 100000.0) | 5: a := R.Scaled(0.05, 500.0); b := R.Scaled(1.0E-5, 100000.0) | 6: a := R.Scaled(0.1, 500.0); IF R.Whole(0, 1) = 0 THEN a := FLT(R.Whole(1, 200)) END
+  | 7: a := R.Scaled(0.05, 300.0); b := R.Scaled(0.05, 300.0) | 8: a := R.Scaled(0.2, 1000.0); IF R.Whole(0, 1) = 0 THEN a := FLT(R.Whole(1, 200)) END
+  | 9: a := R.Scaled(0.2, 300.0); b := R.Scaled(0.2, 300.0); IF R.Whole(0, 1) = 0 THEN a := FLT(R.Whole(1, 100)); b := FLT(R.Whole(1, 100)) END
+  | 10: a := FLT(R.Whole(1, 400)); b := R.Even(0.0, 1.0); IF R.Whole(0, 1) = 0 THEN b := R.Scaled(1.0E-6, 1.0) END | 11: a := R.Scaled(0.05, 60.0); b := R.Even(0.15, 1.0); IF R.Whole(0, 1) = 0 THEN a := FLT(R.Whole(1, 40)) END
+  | 12: a := R.Scaled(0.05, 1.0) | 13: a := R.Scaled(0.001, 300.0) | 14: n := R.Whole(2, 900); a := FLT(n); b := FLT(R.Whole(0, n)); c := FLT(R.Whole(0, n))
+  END;
+  parameter[0] := a; parameter[1] := b; parameter[2] := c;
+  IF k > 4 THEN x := 0.0 ELSIF k > 2 THEN x := R.Chance()
+  ELSE
+    wide := R.Normal(); IF R.Whole(0, 2) = 0 THEN wide := 5.0 * wide END;
+    CASE f OF
+      0: x := a + b * wide | 1: x := Math.Exp(a + b * wide) | 2: x := R.Even(a, b) | 3: x := -a * Math.Log(1.0 - R.Even(0.0, 1.0)) * (1.0 + ABS(wide))
+    | 4: x := b * Math.Exp(Math.Log(-Math.Log(1.0 - R.Even(0.0, 1.0)) + 1.0E-300) / a) | 5: x := b * R.NearGamma(a) | 6: x := 2.0 * R.NearGamma(0.5 * a) | 7: x := R.NearBeta(a, b, TRUE)
+    | 8: x := wide * 3.0 | 9: x := R.Scaled(0.001, 1000.0); IF R.Whole(0, 1) = 0 THEN x := Math.Exp(wide * Math.Sqrt(2.0 / a + 2.0 / b)) END
+    | 10: x := a * b + wide * Math.Sqrt(a * b * (1.0 - b)) | 11: x := a * (1.0 - b) / b + wide * Math.Sqrt(a * (1.0 - b)) / b | 12: x := ABS(wide) / a | 13: x := a + wide * Math.Sqrt(a)
+    | 14: x := b * c / a + wide * Math.Sqrt(b * c / a + 1.0)
+    END;
+    IF f >= 10 THEN
+      x := FLT(FLOOR(x + 0.5)); IF x < 0.0 THEN x := 0.0 END;
+      IF f = 10 THEN IF x > a THEN x := a END ELSIF f = 14 THEN IF x > b THEN x := b END; IF x > c THEN x := c END; IF x < b + c - a THEN x := b + c - a END END;
+      IF R.Whole(0, 19) = 0 THEN x := x + 0.5 END
+    END
+  END
+END DrawLaw;
+
+PROCEDURE Distribution(f, k: INTEGER; x: REAL): REAL;
+VAR d: D.Distribution; a, b, r: REAL; e: INTEGER;
+BEGIN
+  a := parameter[0]; b := parameter[1];
+  CASE f OF
+    0: e := D.Normal(a, b, d) | 1: e := D.LogNormal(a, b, d) | 2: e := D.Uniform(a, b, d) | 3: e := D.Exponential(a, d) | 4: e := D.Weibull(a, b, d) | 5: e := D.Gamma(a, b, d)
+  | 6: e := D.ChiSquared(a, d) | 7: e := D.Beta(a, b, d) | 8: e := D.Student(a, d) | 9: e := D.F(a, b, d) | 10: e := D.Binomial(FLOOR(a), b, d) | 11: e := D.NegativeBinomial(a, b, d)
+  | 12: e := D.Geometric(a, d) | 13: e := D.Poisson(a, d) | 14: e := D.Hypergeometric(FLOOR(a), FLOOR(b), FLOOR(parameter[2]), d)
+  END;
+  ASSERT(e = N.Ok);
+  CASE k OF 0: r := D.Density(d, x) | 1: r := D.Lower(d, x) | 2: r := D.Upper(d, x) | 3: r := D.InverseLower(d, x) | 4: r := D.InverseUpper(d, x) | 5: r := D.Mean(d) | 6: r := D.Variance(d) END
+RETURN r
+END Distribution;
+
+(* The distance of got from the value in units in the last place. *)
+PROCEDURE Error(got: REAL; v: F.Value): REAL;
+VAR high, low, e: REAL;
+BEGIN
+  IF v.plain THEN
+    e := N.Infinity; IF (got = v.real) OR F.IsNaN(got) & F.IsNaN(v.real) THEN e := 0.0 END
+  ELSE
+    Long.Split(v.long, high, low);
+    IF N.IsInfinite(got) # N.IsInfinite(high) THEN e := N.Infinity ELSIF N.IsInfinite(got) THEN e := 0.0
+    ELSIF high = 0.0 THEN e := ABS(got) / N.MinReal
+    ELSE e := ABS(((got - high) - low) / N.Ulp(high))
+    END
+  END
+RETURN e
+END Error;
+
+(* The largest error of function f at count points, and where. *)
+PROCEDURE Measure*(f, count: INTEGER; VAR worst: REAL; VAR place: STRING);
+VAR i, n: INTEGER; a, b, c, e: REAL; call: V.Call; v: F.Value; text: STRING;
+BEGIN
+  R.Seed(f + 1 + 1000 * other); worst := 0.0; place := "";
+  IF f < Laws THEN V.Read(Name(f) + "(", call) ELSE V.Read("Law(" + (Text.FromInt((f - Laws) DIV 7) + (", " + (Text.FromInt((f - Laws) MOD 7) + ", "))), call) END;
+  FOR i := 1 TO count DO
+    IF f < Laws THEN Draw(f, n, a, b, c); IF f < 51 THEN n := Word(a) END; ASSERT(V.Value(call, n, Word(b), Word(c), v)); e := Error(Library(f, n, a, b, c), v)
+    ELSE
+      DrawLaw((f - Laws) DIV 7, (f - Laws) MOD 7, b); a := parameter[0]; c := parameter[1]; n := 0; Samples.Put(1, 0, a); Samples.Put(1, 1, c); Samples.Put(1, 2, parameter[2]);
+      ASSERT(V.Value(call, 3, Word(b), 0, v)); e := Error(Distribution((f - Laws) DIV 7, (f - Laws) MOD 7, b), v)
+    END;
+    IF ~(e <= worst) THEN worst := e; text := Text.FromReal(a) + (" " + Text.FromReal(b)); place := Text.FromInt(n) + (" " + (text + (" " + Text.FromReal(c)))) END
+  END
+END Measure;
+
+(* The time of one call of the library, in microseconds: the median and the longest of 1000 points. *)
+PROCEDURE Speed*(f: INTEGER): BOOLEAN;
+VAR i, n: INTEGER; a, b, c, x: REAL; known: BOOLEAN; name: STRING; clock: Time.Clock; start: Time.Instant; took: Time.Duration; times: ARRAY 1000 OF REAL;
+BEGIN
+  known := (f >= 0) & (f < Laws + 15 * 7) & ((f < 55) OR (f >= Laws)); Time.System(clock); x := 0.0;
+  IF known THEN
+    R.Seed(f + 1);
+    FOR i := 0 TO LEN(times) - 1 DO
+      IF f < Laws THEN Draw(f, n, a, b, c); Time.Now(clock, start); x := Library(f, n, a, b, c)
+      ELSE DrawLaw((f - Laws) DIV 7, (f - Laws) MOD 7, b); Time.Now(clock, start); x := Distribution((f - Laws) DIV 7, (f - Laws) MOD 7, b)
+      END;
+      ASSERT(Time.Since(clock, start, took)); times[i] := FLT(Time.InNanoseconds(took)) / 1000.0
+    END;
+    ASSERT(U.Sort(times, LEN(times)) = N.Ok);
+    IF f < Laws THEN name := Name(f) ELSE name := "law " + (Text.FromInt((f - Laws) DIV 7) + (" question " + Text.FromInt((f - Laws) MOD 7))) END;
+    ASSERT(C.PrintLine(Text.FromInt(f) + (" " + (name + (" " + Text.FromReal(times[LEN(times) DIV 2]) + (" " + Text.FromReal(times[LEN(times) - 1])))))) = IO.Ok)
+  END
+RETURN known
+END Speed;
+
+PROCEDURE Take(f, count: INTEGER; VAR points: INTEGER; VAR worst: REAL; VAR at: STRING);
+VAR e: REAL; place: STRING;
+BEGIN Measure(f, count, e, place); points := points + count; IF ~(e <= worst) THEN worst := e; at := Text.FromInt(f) + (": " + place) END END Take;
+
+PROCEDURE Print(name, range: STRING; points: INTEGER; worst: REAL; at: STRING);
+VAR digits: STRING;
+BEGIN
+  IF worst < 1.0E+9 THEN digits := Text.FromReal(FLT(FLOOR(10000.0 * worst + 0.5)) / 10000.0); WHILE LEN(digits) < 6 DO digits := digits + "0" END ELSE digits := "above 1e9" END;
+  ASSERT(C.PrintLine("| " + (name + (" | " + (range + (" | " + (digits + (" | " + (Text.FromInt(points) + " |")))))))) = IO.Ok);
+  ASSERT(C.ErrorLine("  worst at " + at) = IO.Ok)
+END Print;
+
+(* One line of the table. The functions are first to last, with count points each. *)
+PROCEDURE Row(name, range: STRING; first, last, count: INTEGER);
+VAR f, points: INTEGER; worst: REAL; at: STRING;
+BEGIN
+  worst := 0.0; points := 0; FOR f := first TO last DO Take(f, count, points, worst, at) END;
+  Print(name, range, points, worst, at)
+END Row;
+
+(* The same for the questions first to last about each distribution. *)
+PROCEDURE AllLaws(name: STRING; first, last, count: INTEGER);
+VAR f, k, points: INTEGER; worst: REAL; at: STRING;
+BEGIN
+  worst := 0.0; points := 0; FOR f := 0 TO 14 DO FOR k := first TO last DO Take(Laws + 7 * f + k, count, points, worst, at) END END;
+  Print(name, "all fifteen distributions", points, worst, at)
+END AllLaws;
+
+(* Line row of the table. The elementary functions are fast and get ten times as many points. *)
+PROCEDURE Table*(row, count, seed: INTEGER): BOOLEAN;
+VAR known: BOOLEAN;
+BEGIN
+  known := TRUE; other := seed;
+  CASE row OF
+    25: AllLaws("Density, Lower, Upper", 0, 2, count) | 26: AllLaws("InverseLower, InverseUpper", 3, 4, count) | 27: AllLaws("Mean, Variance", 5, 6, count)
+  | 0: Row("Expm1 to Hypot, 15 elementary functions", "the whole domain", 0, 14, 10 * count)
+  | 1: Row("Gamma", "-185 to 172", 15, 15, count)
+  | 2: Row("LogGamma", "-30 to 1e305", 16, 16, count)
+  | 3: Row("Digamma, Trigamma", "-30 to 1e6", 17, 18, count)
+  | 4: Row("Beta", "1e-6 to 1e8", 19, 19, count)
+  | 5: Row("LogBeta", "1e-6 to 1e8, one to 1e100", 20, 20, count)
+  | 6: Row("Erf, Erfc", "the whole domain", 21, 22, count)
+  | 7: Row("GammaP, GammaQ", "a from 1e-3 to 1e5", 23, 24, count)
+  | 8: Row("GammaP, GammaQ", "a from 1e5 to 1e33", 25, 26, count)
+  | 9: Row("BetaP, BetaQ", "a and b from 1e-3 to 1000", 27, 28, count)
+  | 10: Row("BetaP, BetaQ", "a and b from 1000 to 1e7", 29, 30, count)
+  | 11: Row("BetaP, BetaQ", "a and b from 1e7 to 1e30", 31, 32, count)
+  | 12: Row("BetaP, BetaQ", "a from 1e-3 to 1000, b from 1000 to 1e100", 33, 34, count)
+  | 13: Row("InverseErf, InverseErfc", "the whole domain", 35, 36, count)
+  | 14: Row("InverseGammaP, InverseGammaQ", "a from 1e-3 to 1000", 37, 38, count)
+  | 15: Row("InverseGammaP, InverseGammaQ", "a from 1000 to 1e12", 39, 40, count)
+  | 16: Row("InverseGammaP, InverseGammaQ", "a from 1e12 to 1e100", 41, 42, count)
+  | 17: Row("InverseBetaP, InverseBetaQ", "a and b from 0.01 to 1000", 43, 44, count)
+  | 18: Row("InverseBetaP, InverseBetaQ", "a and b from 1000 to 1e12", 45, 46, count)
+  | 19: Row("InverseBetaP, InverseBetaQ", "a from 0.5 to 1000, b from 1000 to 1e40", 47, 48, count)
+  | 20: Row("InverseBetaP, InverseBetaQ", "a from 0.5 to 1000, b from 1e40 to 1e100", 49, 50, count)
+  | 21: Row("Bessel.J", "orders to 300, x to 400", 51, 51, count)
+  | 22: Row("Bessel.Y", "orders to 300, x to 200", 52, 52, count)
+  | 23: Row("Bessel.I", "orders to 300, x to 712", 53, 53, count)
+  | 24: Row("Bessel.K", "orders to 300, x to 200", 54, 54, count)
+  ELSE known := FALSE
+  END
+RETURN known
+END Table;
+
+(* The whole table as it stands in docs/ACCURACY.md, with a share of the points: 1 for all of them, 100 for a hundredth. *)
+PROCEDURE Document*(share: INTEGER): BOOLEAN;
+VAR row, count: INTEGER;
+BEGIN
+  IF share > 0 THEN
+    ASSERT(C.PrintLine("| Function | Arguments | Largest error, ulp | Points |") = IO.Ok); ASSERT(C.PrintLine("| --- | --- | --- | --- |") = IO.Ok);
+    FOR row := 0 TO 27 DO
+      count := 500; IF (row >= 13) & (row <= 20) THEN count := 240 ELSIF row = 26 THEN count := 400 END;      (* inverses take longer *)
+      ASSERT(Table(row, (count + share - 1) DIV share, 0))
+    END
+  END
+RETURN share > 0
+END Document;
+
+(* The times of all functions, a line for each. *)
+PROCEDURE Speeds*;
+VAR f: INTEGER;
+BEGIN FOR f := 0 TO Laws + 15 * 7 - 1 DO IF (f < 55) OR (f >= Laws) THEN ASSERT(Speed(f)) END END END Speeds;
+
+END Accuracy.

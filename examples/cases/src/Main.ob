@@ -1,0 +1,36 @@
+(* Do seven pigeons fit into six holes, one in each? A search in cases that can be stopped at any time: start the program again with the same
+   file, and it goes on. With a number as second argument there are so many holes. *)
+MODULE Main;
+IMPORT Search, Formula := Numbers.Formula, Cases := Numbers.Cases, SAT := Numbers.SAT, Proof := Numbers.Proof, List := Numbers.List,
+  Console := IO.Console, IO, Process, Text;
+
+(* One pigeon more than there are holes. Variable i * holes + j says that pigeon i sits in hole j. *)
+PROCEDURE Pigeons(holes: INTEGER; VAR f: Formula.Formula);
+VAR i, j: INTEGER; group: List.List;
+BEGIN
+  Formula.Declare(f, holes * (holes + 1));
+  FOR i := 0 TO holes DO List.Clear(group); FOR j := 1 TO holes DO List.Add(group, i * holes + j) END; Formula.Clause(f, group) END;
+  FOR j := 1 TO holes DO List.Clear(group); FOR i := 0 TO holes DO List.Add(group, i * holes + j) END; Formula.AtMostOne(f, group) END
+END Pigeons;
+
+PROCEDURE Say(line: STRING);
+BEGIN ASSERT(Console.PrintLine(line) = IO.Ok)
+END Say;
+
+PROCEDURE main(): INTEGER;
+VAR f: Formula.Formula; run: Cases.Run; variables: List.List; limits: SAT.Limits; path, word: STRING; holes, status, at: INTEGER;
+BEGIN
+  path := "pigeons.txt"; holes := 6;
+  IF Process.ArgumentCount() > 0 THEN ASSERT(Process.Argument(0, path) = Process.Ok) END;
+  IF Process.ArgumentCount() > 1 THEN ASSERT(Process.Argument(1, word) = Process.Ok); ASSERT((Text.ParseInt(word, holes, at) = 0) & (holes >= 1) & (holes <= 20)) END;
+  Pigeons(holes, f); Cases.Busiest(f, 4, variables);   (* 2^4 cases to begin with. Or choose the variables yourself *)
+  SAT.Defaults(limits); limits.conflicts := 100;       (* after so many a case is divided *)
+  status := Search.Solve(f, variables, path, limits, 1000000, run);
+  IF status = Search.FileFailed THEN Say("The file " + path + " cannot be read or written.")
+  ELSE
+    Say(Cases.Describe(status) + " Finished: " + Text.FromInt(Cases.Finished(run)) + ", open: " + Text.FromInt(Cases.Open(run)));
+    IF status = Cases.Unsatisfiable THEN ASSERT(Proof.Check(f, Cases.FullProof(run), at) = Proof.Ok); Say("One proof for all of it was checked.") END
+  END
+RETURN ORD(status # Cases.Unsatisfiable)
+END main;
+END Main.

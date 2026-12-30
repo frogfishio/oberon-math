@@ -1,0 +1,53 @@
+MODULE Main;
+(* The elementary procedures of Numbers.Internal.Wide over their whole range: every power of two from
+   2^-1074 to 2^1023, the REAL just below each, MaxReal and 0, with both signs, wherever the
+   comment of a procedure allows the argument.
+   This finds traps and gross errors: most results are compared to 1e-15 with the standard
+   library, an inverse or a limit, the squares of Sqrt to 1e-30. It does not show that all 32
+   digits are right. The clients with tables show the accuracy of the public functions. *)
+IMPORT Math, N := Numbers, W := Numbers.Internal.Wide, Text, IO, C := IO.Console;
+VAR f, sign, e, k, bad, n: INTEGER; x, y: REAL; a, r, s, c, t, u: W.Real;
+
+PROCEDURE Line(s: STRING); BEGIN ASSERT(C.PrintLine(s) = IO.Ok) END Line;
+PROCEDURE Finite(a: W.Real): BOOLEAN; BEGIN RETURN Math.IsFinite(a.hi) & Math.IsFinite(a.lo) END Finite;
+PROCEDURE Is(ok: BOOLEAN; what: STRING); BEGIN IF ~ok THEN INC(bad); IF bad <= 6 THEN Line("  WRONG " + what + " at x = " + Text.FromReal(x)) END END END Is;
+PROCEDURE Close(a, b: W.Real; bound: REAL): BOOLEAN; VAR d: W.Real; BEGIN W.Subtract(a, b, d) RETURN Finite(d) & (ABS(d.hi) <= bound * ABS(b.hi)) END Close;
+PROCEDURE Try;
+BEGIN
+  W.Set(x, 0.0, a);
+  CASE f OF
+    0: IF ABS(x) <= 1.0E+15 THEN W.Exp(a, r, n); Is(Finite(r) & (r.hi > 0.7) & (r.hi < 1.5), "Exp"); W.LogScaled(r, n, s); Is(ABS(s.hi - x) <= 1.0E-28 + 1.0E-15 * ABS(x), "Log of Exp") ELSE W.Exp(a, r, n); Is(Finite(r), "Exp saturated") END
+  | 1: IF x <= 700.0 THEN W.Expm1(a, r); Is(Finite(r), "Expm1"); IF ABS(x) < 1.0E-20 THEN Is(r.hi = x, "Expm1 small") ELSIF x < 600.0 THEN IF x > -30.0 THEN W.Log1p(r, s); Is(ABS(s.hi - x) <= 1.0E-15 * ABS(x), "Log1p of Expm1") ELSE Is(ABS(r.hi + 1.0) < 1.0E-12, "Expm1 low") END END END
+  | 2: IF x > 0.0 THEN W.Log(a, r); Is(Finite(r) & (ABS(r.hi - Math.Log(x)) <= 1.0E-13 * ABS(r.hi) + 1.0E-15), "Log") END
+  | 3: IF x > 0.0 THEN FOR k := -2 TO 2 DO W.LogScaled(a, k * 1000, r); Is(Finite(r), "LogScaled") END END
+  | 4: IF x > -1.0 THEN W.Log1p(a, r); Is(Finite(r), "Log1p"); IF ABS(x) < 1.0E-20 THEN Is(r.hi = x, "Log1p small") ELSIF x < 1.0E+300 THEN Is(ABS(r.hi - N.Log1p(x)) <= 1.0E-15 * ABS(r.hi), "Log1p value") END END
+  | 5: IF x > -1.0 THEN W.Log1pMinus(a, r); Is(Finite(r), "Log1pMinus"); IF (ABS(x) < 1.0E-20) & (ABS(x) > 1.0E-150) THEN Is(ABS(r.hi + 0.5 * x * x) <= 1.0E-15 * x * x, "Log1pMinus small") END END
+  | 6: IF ABS(x) <= 0.8 THEN W.SmallSinCos(a, s, c); Is(Finite(s) & Finite(c), "SmallSinCos"); IF ABS(x) < 1.0E-20 THEN Is((s.hi = x) & (c.hi = 1.0), "sin small") END END
+  | 7: W.SinCosPi(a, s, c); Is(Finite(s) & Finite(c), "SinCosPi"); IF ABS(x) < 1.0E-20 THEN Is(ABS(s.hi - N.Pi * x) <= 1.0E-15 * ABS(x) + N.MinReal, "SinCosPi small") ELSIF ABS(x) >= 9007199254740992.0 THEN Is((s.hi = 0.0) & (c.hi = 1.0), "SinCosPi whole") END
+  | 8: IF x > 0.0 THEN W.SinCos(x, s, c); Is(Finite(s) & Finite(c), "SinCos"); IF x < 1.0E-20 THEN Is((s.hi = x) & (c.hi = 1.0), "SinCos small") END; Is((ABS(s.hi - Math.Sin(x)) < 1.0E-14) & (ABS(c.hi - Math.Cos(x)) < 1.0E-14) OR (x > 1.0E+5), "SinCos value"); W.Multiply(s, s, t); W.Multiply(c, c, u); W.Add(t, u, t); W.AddReal(t, -1.0, t); Is(ABS(t.hi) < 1.0E-29, "s^2 + c^2") END
+  | 9: IF ABS(x) <= 1.0 THEN W.Acos(x, r); Is(Finite(r) & (r.hi >= 0.0) & (r.hi <= N.Pi), "Acos"); y := r.hi; IF y = 0.0 THEN y := N.MinReal END; W.SinCos(y, s, c); Is(ABS(c.hi - x) < 1.0E-15, "cos of Acos") END
+  | 10: IF (x >= 0.0) & (x <= 1.0) THEN W.Asin(x, r); Is(Finite(r), "Asin"); IF x < 1.0E-20 THEN Is(r.hi = x, "Asin small") END END
+  | 11: IF x > 0.0 THEN W.Atan(x, r); Is(Finite(r), "Atan"); IF x < 1.0E-20 THEN Is(r.hi = x, "Atan small") ELSIF x > 1.0E+20 THEN Is(ABS(r.hi - 0.5 * N.Pi) < 1.0E-15, "Atan large") END END
+  | 12: IF x >= 0.0 THEN W.Sqrt(a, r); IF (x > 0.0) & (x < 1.0E+300) THEN t := r; u := a; k := 0; y := r.hi; UNPK(y, k); W.Scale(t, -k); W.Scale(u, -k); W.Scale(u, -k); W.Multiply(t, t, t); Is(Close(t, u, 1.0E-30), "Sqrt squared") END; Is(Finite(r) & (ABS(r.hi - Math.Sqrt(x)) <= 1.0E-15 * r.hi), "Sqrt") END
+  | 13: FOR k := -6 TO 6 DO y := W.Round(a, k * 1000); Is(y = y, "Round"); IF k = 0 THEN Is(y = x, "Round by 0") END END
+  END
+END Try;
+
+PROCEDURE main(): INTEGER;
+BEGIN
+  FOR f := 0 TO 13 DO
+    FOR sign := 0 TO 1 DO
+      FOR e := 0 TO 2099 DO
+        IF e = 2099 THEN x := 0.0 ELSIF e = 2098 THEN x := N.MaxReal
+        ELSIF e < 100 THEN x := N.MinReal; FOR k := 1 TO e DO x := 2.0 * x END      (* PACK takes no subnormal result *)
+        ELSE x := 1.0; PACK(x, e - 1074)
+        END;
+        IF sign = 1 THEN x := -x END;
+        Try; IF x # 0.0 THEN x := N.NextDown(x); Try END
+      END
+    END
+  END;
+  Line(Text.FromInt(bad) + " wrong"); ASSERT(bad = 0)
+RETURN 0
+END main;
+END Main.

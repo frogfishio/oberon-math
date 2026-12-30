@@ -1,0 +1,941 @@
+(** Recordings: filters, another rate, the delay between two of them, and their spectrum.
+
+     x.rate := 1000.0; x.samples := vector;                    (* 1000 samples a second *)
+     status := G.LowPass(4, 40.0, 1000.0, f);                  (* order 4, edge at 40 Hz *)
+     IF status = G.Ok THEN status := G.ApplyBothWays(f, x, y) END
+
+   Rates and frequencies have one unit, such as Hz, and times the unit 1 / rate. A
+   recording holds a column for each channel. A design takes the rate once and keeps it,
+   and a filter refuses a recording of another rate with RatesDiffer: Resample that first.
+
+   A sample that is a NaN or an infinity gives NotFinite, since it would spoil all that
+   follow. Fill gaps before. Samples beyond about 1e290 can give TooLarge. A failing call
+   leaves its result alone. Recordings of the wrong shape are mistakes in the program and
+   stop it, as in Matrix. *)
+MODULE Numbers.Signal;
+IMPORT Math, N := Numbers, W := Numbers.Internal.Wide, M := Numbers.Matrix, Z := Numbers.Complex, FFT := Numbers.FFT, Grid := Numbers.Internal.Grid, Transform := Numbers.Internal.Transform, NumbersText := Numbers.Text, Store := Numbers.Internal.Store, Mistake := Numbers.Internal.Mistake;
+
+CONST
+  (** The result is there. With any other status it was left as it was. *)
+  Ok* = N.Ok;
+  (** An argument or a field of a Design is outside the range that the call accepts. *)
+  InvalidRange* = N.InvalidRange;
+  (** The result would exceed the REALs, or the filter would need too many taps. *)
+  TooLarge* = N.TooLarge;
+  (** The recording is too short for the question. *)
+  TooFew* = N.TooFew;
+  (** A sample is a NaN or an infinity. Fill gaps before. *)
+  NotFinite* = N.NotFinite;
+  (** The value does not exist, as the delay of a constant. *)
+  Undefined* = N.Undefined;
+  (** The rates of the filter and the recording, or of two recordings, are not the same: Resample one. *)
+  RatesDiffer* = N.RatesDiffer;
+  (** The filter would not do what was asked for. *)
+  Unsound* = N.Unsound;
+
+  (* Windows for PowerInParts. Below 0, so that none can stand for a length. *)
+  (** The window that Power uses, a good first choice: strong frequencies hide weak ones only nearby. *)
+  Hann* = -1;
+  (** No window. It tells close frequencies apart best, and a strong one hides weak ones far around it. *)
+  Rectangle* = -2;
+  (** Like Hann, with less leakage close to a strong frequency and more far from it. *)
+  Hamming* = -3;
+  (** The least leakage of the four, and the widest peaks. *)
+  Blackman* = -4;
+
+  Low = 0; High = 1; Band = 2; Stop = 3;
+  Sound = 1.0E-15;      (* a finished design may miss the formula by this, with 1 as the full gain: a REAL holds no more. LIMITS.md#accuracy-of-a-filter *)
+  Rejection = 122.0;    (* dB in Resample, for the rule of Kaiser. Measured over all frequencies this gives 0.9 millionths,
+                           below the last bit of a sample of 20 bits; 120 gave 1.3 *)
+  MaxTaps = 1048576;    (* of the first guess in FirLow, see LIMITS.md#taps-of-a-filter *)
+  Reach = 84;           (* samples of the lower rate on each side, which that takes with an edge from 0.9 to 1. LIMITS.md#reach-of-a-resampler *)
+  Waves = 80;           (* of the sine within Reach, which puts the edge at 80 / 84 = 0.952. A whole number: then the weight is 0
+                           where the window ends, and rounding cannot decide whether a sample just there counts *)
+
+TYPE
+  (** A recording. rate is the number of samples in a unit of time, above 0. samples has a row for each
+     moment and a column for each channel. *)
+  Recording* = RECORD
+    rate*: REAL;
+    samples*: M.Matrix
+  END;
+
+  (** Any filter, made by one of the calls here. A filter is a value and may be assigned. rate is the one
+     that it was designed for: it takes only recordings of this rate. *)
+  Filter* = RECORD
+    rate*: REAL;
+    sections: M.Matrix;       (* b0, b1, b2, a1, a2 with a0 = 1, each as a pair of REALs with 32 digits:
+                                 with 16, an edge at a millionth of the rate would keep 4 *)
+    taps: M.Matrix            (* or these *)
+  END;
+
+  (** A filter at work on a recording that arrives in pieces: Start it, then Feed it each piece. *)
+  Stream* = RECORD
+    filter: Filter;
+    channels: INTEGER;        (* 0 before the first piece *)
+    state: M.Matrix           (* a row for each channel *)
+  END;
+
+  (** What ChebyshevLow and FirLow are asked for. A new one is all 0. A field that the design
+     needs and that is still 0 gives InvalidRange, and so does one that it does not know.
+     Both need rate, the samples in a unit of time, and edge, a frequency in the unit of rate.
+     ChebyshevLow needs order, and ripple: how far the gain falls below 1 up to the edge, in dB.
+     FirLow needs width, from the last frequency that passes to the first that does not, and
+     attenuation, in dB: 60 leaves a thousandth of the amplitude. *)
+  Design* = RECORD
+    order*: INTEGER;
+    rate*: REAL;
+    edge*: REAL;
+    ripple*: REAL;
+    width*: REAL;
+    attenuation*: REAL
+  END;
+
+  (** How the power of a recording is spread over the frequencies. Row k of density belongs to the
+     frequency k * step and holds the squares of the samples for each unit of frequency, in a column
+     for each channel. *)
+  Spectrum* = RECORD
+    step*: REAL;
+    density*: M.Matrix
+  END;
+
+  Section = RECORD b0, b1, b2, a1, a2: W.Real END;
+  Shape = RECORD
+    kind, order: INTEGER;
+    from, to: W.Real;         (* the edges as tan(pi * edge / rate). Low and High have only the first *)
+    sinh, ripple: W.Real      (* of Chebyshev, 1 and 0 for Butterworth. ripple is epsilon^2 *)
+  END;
+
+(** A sentence for a status, as Numbers.Text.Describe gives it. *)
+PROCEDURE Describe*(status: INTEGER): STRING;
+BEGIN RETURN NumbersText.Describe(status) END Describe;
+
+(* ---- Sections ---- *)
+
+PROCEDURE One(VAR r: W.Real);
+BEGIN W.Set(1.0, 0.0, r) END One;
+
+PROCEDURE Pair(a: M.Matrix; row, place: INTEGER; VAR r: W.Real);
+BEGIN W.Set(M.Get(a, row, 2 * place), M.Get(a, row, 2 * place + 1), r) END Pair;
+
+PROCEDURE SetPair(VAR a: M.Matrix; row, place: INTEGER; r: W.Real);
+BEGIN M.Set(a, row, 2 * place, r.hi); M.Set(a, row, 2 * place + 1, r.lo) END SetPair;
+
+PROCEDURE Take(f: Filter; k: INTEGER; VAR s: Section);
+BEGIN Pair(f.sections, k, 0, s.b0); Pair(f.sections, k, 1, s.b1); Pair(f.sections, k, 2, s.b2); Pair(f.sections, k, 3, s.a1); Pair(f.sections, k, 4, s.a2) END Take;
+
+PROCEDURE Give(VAR f: Filter; k: INTEGER; s: Section);
+BEGIN SetPair(f.sections, k, 0, s.b0); SetPair(f.sections, k, 1, s.b1); SetPair(f.sections, k, 2, s.b2); SetPair(f.sections, k, 3, s.a1); SetPair(f.sections, k, 4, s.a2) END Give;
+
+(* The section with the denominator s^2 + q s + c, for s = (1 - 1/z) / (1 + 1/z). The numerator
+   is gain for Low, gain s^2 for High, gain s for Band and s^2 + gain for Stop. *)
+PROCEDURE Bend(kind: INTEGER; q, c, gain: W.Real; VAR s: Section);
+VAR d, t: W.Real;
+BEGIN
+  W.AddReal(c, 1.0, t); W.Add(t, q, d); W.Subtract(t, q, s.a2); W.Divide(s.a2, d, s.a2);
+  W.AddReal(c, -1.0, t); W.Scale(t, 1); W.Divide(t, d, s.a1);
+  IF kind = Stop THEN
+    W.AddReal(gain, 1.0, t); W.Divide(t, d, s.b0); s.b2 := s.b0; W.AddReal(gain, -1.0, t); W.Scale(t, 1); W.Divide(t, d, s.b1)
+  ELSE
+    W.Divide(gain, d, s.b0); s.b2 := s.b0; s.b1 := s.b0; W.Scale(s.b1, 1);
+    IF kind = High THEN W.Negate(s.b1, s.b1) ELSIF kind = Band THEN W.Set(0.0, 0.0, s.b1); W.Negate(s.b2, s.b2) END
+  END
+END Bend;
+
+(* The same for the denominator s + c, with the numerator c for Low and 1 for High. *)
+PROCEDURE BendOne(kind: INTEGER; c: W.Real; VAR s: Section);
+VAR d, t: W.Real;
+BEGIN
+  W.AddReal(c, 1.0, d); W.AddReal(c, -1.0, t); W.Divide(t, d, s.a1); W.Set(0.0, 0.0, s.a2); s.b2 := s.a2;
+  IF kind = Low THEN W.Divide(c, d, s.b0); s.b1 := s.b0 ELSE One(t); W.Divide(t, d, s.b0); W.Negate(s.b0, s.b1) END
+END BendOne;
+
+(* The two solutions u of u^2 - p b u + c = 0, for a complex p = (re, im). *)
+PROCEDURE Solve(pr, pi, b, c: W.Real; VAR u1, v1, u2, v2: W.Real);
+VAR re, im, x, y, t, size, r, i: W.Real;
+BEGIN
+  W.Multiply(pr, b, re); W.Multiply(pi, b, im); W.Multiply(re, re, x); W.Multiply(im, im, t); W.Subtract(x, t, x); t := c; W.Scale(t, 2); W.Subtract(x, t, x);
+  W.Multiply(re, im, y); W.Scale(y, 1);                                   (* the root of x + i y *)
+  W.Multiply(x, x, size); W.Multiply(y, y, t); W.Add(size, t, size); W.Sqrt(size, size);
+  IF size.hi = 0.0 THEN r := size; i := size
+  ELSIF x.hi >= 0.0 THEN W.Add(size, x, t); W.Scale(t, -1); W.Sqrt(t, r); W.Divide(y, r, i); W.Scale(i, -1)
+  ELSE W.Subtract(size, x, t); W.Scale(t, -1); W.Sqrt(t, i); W.Divide(y, i, r); W.Scale(r, -1)
+  END;
+  IF r.hi * re.hi + i.hi * im.hi < 0.0 THEN W.Negate(r, r); W.Negate(i, i) END;
+  W.Add(re, r, u1); W.Add(im, i, v1); W.Scale(u1, -1); W.Scale(v1, -1);
+  W.Multiply(u1, u1, size); W.Multiply(v1, v1, t); W.Add(size, t, size); W.Divide(c, size, t); W.Multiply(t, u1, u2); W.Multiply(t, v1, v2); W.Negate(v2, v2)
+END Solve;
+
+(* All sections. The poles lie on a circle, or for Chebyshev on an ellipse. *)
+PROCEDURE Build(shape: Shape; VAR f: Filter);
+VAR s: Section; i, k, half, at: INTEGER; x, re, im, cosh, b, c, q, t, u1, v1, u2, v2, gain: W.Real;
+
+  PROCEDURE Quadratic(u, v: W.Real);      (* the section with the poles u + i v and u - i v *)
+  VAR q, c, t: W.Real;
+  BEGIN
+    q := u; W.Scale(q, 1); W.Negate(q, q); W.Multiply(u, u, c); W.Multiply(v, v, t); W.Add(c, t, c); Bend(shape.kind, q, c, gain, s); Give(f, at, s); INC(at)
+  END Quadratic;
+
+BEGIN
+  half := shape.order DIV 2; at := 0; i := (shape.order + 1) DIV 2; IF shape.kind >= Band THEN i := shape.order END; M.Zero(i, 10, f.sections);
+  W.Multiply(shape.sinh, shape.sinh, cosh); W.AddReal(cosh, 1.0, cosh); W.Sqrt(cosh, cosh);
+  IF shape.ripple.hi = 0.0 THEN One(cosh) END;
+  W.Subtract(shape.to, shape.from, b); W.Multiply(shape.from, shape.to, c);
+  IF shape.kind = Band THEN gain := b ELSIF shape.kind = Stop THEN gain := c END;
+  FOR i := 0 TO half - 1 DO
+    k := i DIV 2; IF ODD(i) THEN k := half - 1 - k END;                   (* flat and peaked ones in turn: no gain on the way grows large *)
+    W.Ratio(FLT(2 * k + 1), FLT(2 * shape.order), x); W.SinCosPi(x, re, im); W.Multiply(re, shape.sinh, re); W.Negate(re, re); W.Multiply(im, cosh, im);
+    IF shape.kind >= Band THEN Solve(re, im, b, c, u1, v1, u2, v2); Quadratic(u1, v1); Quadratic(u2, v2)
+    ELSE
+      q := re; W.Scale(q, 1); W.Negate(q, q); W.Multiply(q, shape.from, q);
+      W.Multiply(re, re, t); W.Multiply(im, im, x); W.Add(t, x, t); IF shape.ripple.hi = 0.0 THEN One(t) END;
+      W.Multiply(t, shape.from, t); W.Multiply(t, shape.from, t); gain := t; IF shape.kind = High THEN One(gain) END;
+      Bend(shape.kind, q, t, gain, s); Give(f, at, s); INC(at)
+    END
+  END;
+  IF ODD(shape.order) THEN
+    IF shape.kind >= Band THEN Bend(shape.kind, b, c, gain, s) ELSE W.Multiply(shape.sinh, shape.from, t); BendOne(shape.kind, t, s) END;
+    Give(f, at, s)
+  ELSIF shape.ripple.hi # 0.0 THEN                                        (* the ripple of an even order begins at its low end *)
+    Take(f, 0, s); W.AddReal(shape.ripple, 1.0, t); W.Sqrt(t, t); W.Divide(s.b0, t, s.b0); W.Divide(s.b1, t, s.b1); W.Divide(s.b2, t, s.b2); Give(f, 0, s)
+  END
+END Build;
+
+(* ---- Response ---- *)
+
+(* (re, im) * 2^e := itself * (a, b), or itself / (a, b) *)
+PROCEDURE Turn(VAR re, im: W.Real; VAR e: INTEGER; p, q: W.Real; over: BOOLEAN);
+VAR a, b, t, u, size: W.Real; x: REAL; n: INTEGER;
+BEGIN
+  a := p; b := q;
+  IF over THEN W.Multiply(a, a, size); W.Multiply(b, b, t); W.Add(size, t, size); W.Divide(a, size, a); W.Divide(b, size, b); W.Negate(b, b) END;
+  W.Multiply(re, a, t); W.Multiply(im, b, u); W.Subtract(t, u, t); W.Multiply(re, b, u); W.Multiply(im, a, size); W.Add(u, size, im); re := t;
+  x := ABS(re.hi) + ABS(im.hi); IF (x > 0.0) & Math.IsFinite(x) THEN UNPK(x, n); W.Scale(re, -n); W.Scale(im, -n); INC(e, n) END
+END Turn;
+
+(* The response of the sections at 1/z = c1 - i s1, whose square is c2 - i s2. *)
+PROCEDURE Gain(f: Filter; c1, s1, c2, s2: W.Real; VAR re, im: W.Real; VAR e: INTEGER);
+VAR s: Section; k: INTEGER; a, b, unit: W.Real;
+
+  PROCEDURE Poly(x0, x1, x2: W.Real);
+  VAR t: W.Real;
+  BEGIN
+    W.Multiply(x1, c1, a); W.Add(x0, a, a); W.Multiply(x2, c2, t); W.Add(a, t, a); W.Multiply(x1, s1, b); W.Multiply(x2, s2, t); W.Add(b, t, b); W.Negate(b, b)
+  END Poly;
+
+BEGIN
+  One(re); One(unit); W.Set(0.0, 0.0, im); e := 0;
+  FOR k := 0 TO M.Rows(f.sections) - 1 DO
+    Take(f, k, s); Poly(s.b0, s.b1, s.b2); Turn(re, im, e, a, b, FALSE); Poly(unit, s.a1, s.a2); Turn(re, im, e, a, b, TRUE)
+  END
+END Gain;
+
+(* The gain that the formula gives at frequency x of the prototype, whose edge is at 1. *)
+PROCEDURE Formula(shape: Shape; x: W.Real): REAL;
+VAR t, last, next, r, u: W.Real; k: INTEGER; g: REAL;
+BEGIN
+  One(last); t := x; k := 1;
+  WHILE (k < shape.order) & (ABS(t.hi) < 1.0E+100) DO  (* LIMITS.md#parts-too-small-to-count *)
+    IF shape.ripple.hi = 0.0 THEN W.Multiply(t, x, t) ELSE W.Multiply(t, x, next); W.Scale(next, 1); W.Subtract(next, last, next); last := t; t := next END;
+    INC(k)
+  END;
+  IF ABS(t.hi) >= 1.0E+100 THEN g := 0.0
+  ELSE W.Multiply(t, t, t); IF shape.ripple.hi # 0.0 THEN W.Multiply(t, shape.ripple, t) END; W.AddReal(t, 1.0, t); W.Sqrt(t, r); One(u); W.Divide(u, r, r); g := W.Round(r, 0)
+  END
+RETURN g
+END Formula;
+
+(* Whether the finished sections have the gain of the formula: at 0, and at 130 points on both
+   sides of each edge, half of them so close that the gain of a Butterworth filter falls by 1.5 dB between
+   two of them, and that of Chebyshev by more, 10 dB for order 20. Between two places a filter can be off by some more:
+   LIMITS.md#places-where-a-filter-is-checked. *)
+PROCEDURE IsSound(shape: Shape; f: Filter): BOOLEAN;
+VAR good: BOOLEAN; j, side: INTEGER; x: REAL;
+
+  PROCEDURE At(x: REAL);
+  VAR p, v, t, d, c1, s1, c2, s2, re, im: W.Real; e: INTEGER; got: REAL;
+  BEGIN
+    W.Set(x, 0.0, p); t := p; IF (shape.kind = High) OR (shape.kind = Stop) THEN One(d); W.Divide(d, p, t) END;
+    IF shape.kind < Band THEN W.Multiply(t, shape.from, v)
+    ELSE                                                                  (* v^2 - b t v - c = 0 *)
+      W.Subtract(shape.to, shape.from, d); W.Multiply(d, t, d); W.Scale(d, -1); W.Multiply(shape.from, shape.to, c1); W.Multiply(d, d, v); W.Add(v, c1, v); W.Sqrt(v, v);
+      IF side = 0 THEN W.Add(v, d, v) ELSE W.Add(v, d, v); W.Divide(c1, v, v) END
+    END;
+    W.Multiply(v, v, t); W.AddReal(t, 1.0, d); W.Negate(t, t); W.AddReal(t, 1.0, t); W.Divide(t, d, c1); s1 := v; W.Scale(s1, 1); W.Divide(s1, d, s1);
+    W.Multiply(s1, s1, c2); W.Scale(c2, 1); W.Negate(c2, c2); W.AddReal(c2, 1.0, c2); W.Multiply(s1, c1, s2); W.Scale(s2, 1);
+    Gain(f, c1, s1, c2, s2, re, im, e); W.Multiply(re, re, re); W.Multiply(im, im, im); W.Add(re, im, re); W.Sqrt(re, re); got := W.Round(re, e);
+    IF ~(ABS(got - Formula(shape, p)) <= Sound) THEN good := FALSE END
+  END At;
+
+BEGIN
+  good := TRUE;
+  FOR side := 0 TO ORD(shape.kind >= Band) DO
+    FOR j := -32 TO 32 DO  (* LIMITS.md#places-where-a-filter-is-checked *)
+      x := Math.Exp(0.17328679513998632 * FLT(j)); At(x);                 (* 2^(j / 4) *)
+      At(Math.Exp(0.17328679513998632 * FLT(j) / FLT(shape.order)))
+    END;
+    IF (shape.kind = Low) OR (shape.kind = Band) THEN At(1.0E-30) ELSE At(1.0E+30) END
+  END
+RETURN good
+END IsSound;
+
+(* tan(pi * edge / rate) *)
+PROCEDURE Tangent(edge, rate: REAL; VAR r: W.Real);
+VAR s, c: W.Real;
+BEGIN W.Ratio(edge, rate, r); W.SinCosPi(r, s, c); W.Divide(s, c, r) END Tangent;
+
+PROCEDURE IsRate(x: REAL): BOOLEAN;
+RETURN (x > 0.0) & Math.IsFinite(x)
+END IsRate;
+
+PROCEDURE Finish(shape: Shape; rate: REAL; VAR filter: Filter): INTEGER;
+VAR f: Filter; status: INTEGER;
+BEGIN f.rate := rate; Build(shape, f); IF IsSound(shape, f) THEN filter := f; status := Ok ELSE status := Unsound END
+RETURN status
+END Finish;
+
+PROCEDURE Butterworth(kind, order: INTEGER; low, high, rate: REAL; VAR filter: Filter): INTEGER;
+VAR shape: Shape; status: INTEGER;
+BEGIN
+  IF ~IsRate(rate) OR (order < 1) OR ~(low > 0.0) OR ~(high < 0.5 * rate) OR (kind >= Band) & ~(low < high) THEN status := InvalidRange  (* LIMITS.md#where-a-result-exists *)
+  ELSIF order > M.MaxElements DIV 10 THEN status := TooLarge  (* LIMITS.md#numbers-of-a-section *)
+  ELSE
+    shape.kind := kind; shape.order := order; Tangent(low, rate, shape.from); shape.to := shape.from; IF kind >= Band THEN Tangent(high, rate, shape.to) END;
+    One(shape.sinh); W.Set(0.0, 0.0, shape.ripple); status := Finish(shape, rate, filter)
+  END
+RETURN status
+END Butterworth;
+
+(* ---- Designs ---- *)
+
+(** A Butterworth filter that passes what lies below edge. The gain is 1 at 0, falls steadily,
+   and is 0.7071 (-3 dB) at edge. Far above, each doubling of the frequency takes 6 dB for each order.
+   0 < edge < rate / 2, or InvalidRange. The work grows with the order. Unsound if the
+   finished filter misses the formula by more than 1e-15 of the full gain at one of 131 frequencies around the edge, such as with an
+   edge below 1e-9 of the rate. *)
+PROCEDURE LowPass*(order: INTEGER; edge, rate: REAL; VAR filter: Filter): INTEGER;
+RETURN Butterworth(Low, order, edge, edge, rate, filter)
+END LowPass;
+
+(** The filter of LowPass turned about: it passes what lies above edge. The gain is 1 at rate / 2 and
+   0.7071 at edge, and falls towards 0. *)
+PROCEDURE HighPass*(order: INTEGER; edge, rate: REAL; VAR filter: Filter): INTEGER;
+RETURN Butterworth(High, order, edge, edge, rate, filter)
+END HighPass;
+
+(** A Butterworth filter that passes what lies between low and high. Each side falls with this order, as in MATLAB and
+   SciPy, so the filter has twice as many poles. 0 < low < high < rate / 2, or InvalidRange. *)
+PROCEDURE BandPass*(order: INTEGER; low, high, rate: REAL; VAR filter: Filter): INTEGER;
+RETURN Butterworth(Band, order, low, high, rate, filter)
+END BandPass;
+
+(** A Butterworth filter that takes out what lies between low and high, such as the hum of the mains, and
+   passes the rest. The edges and their gain are those of BandPass. *)
+PROCEDURE BandStop*(order: INTEGER; low, high, rate: REAL; VAR filter: Filter): INTEGER;
+RETURN Butterworth(Stop, order, low, high, rate, filter)
+END BandStop;
+
+(** A Chebyshev filter of the first kind: it falls faster beyond the edge than Butterworth of the
+   same order, and pays with waves in what it passes. Up to edge the gain stays between 1 and
+   10^(-ripple / 20), which it also has at the edge. It takes order, rate, edge and ripple:
+
+     d.order := 5; d.rate := 1000.0; d.edge := 40.0; d.ripple := 0.5; status := G.ChebyshevLow(d, f)  *)
+PROCEDURE ChebyshevLow*(design: Design; VAR filter: Filter): INTEGER;
+VAR shape: Shape; status, k, n: INTEGER; t, u, r: W.Real;
+BEGIN
+  IF ~IsRate(design.rate) OR (design.order < 1) OR ~(design.edge > 0.0) OR ~(design.edge < 0.5 * design.rate) OR ~(design.ripple > 0.0) OR  (* LIMITS.md#where-a-result-exists *)
+     ~(design.ripple < 3000.0) OR (design.width # 0.0) OR (design.attenuation # 0.0) THEN status := InvalidRange      (* LIMITS.md#ripple-of-a-filter *)
+  ELSIF design.order > M.MaxElements DIV 10 THEN status := TooLarge  (* LIMITS.md#numbers-of-a-section *)
+  ELSE
+    shape.kind := Low; shape.order := design.order; Tangent(design.edge, design.rate, shape.from); shape.to := shape.from;
+    W.Set(10.0, 0.0, t); W.Log(t, t); W.MultiplyReal(t, design.ripple, t); W.DivideReal(t, 10.0, t);
+    IF t.hi < 0.3 THEN                                                    (* 10^(ripple / 10) - 1 *)
+      One(r); FOR k := 25 TO 2 BY -1 DO W.Multiply(r, t, r); W.DivideReal(r, FLT(k), r); W.AddReal(r, 1.0, r) END; W.Multiply(r, t, r)  (* LIMITS.md#terms-of-a-method *)
+    ELSE W.Exp(t, r, n); W.Scale(r, n); W.AddReal(r, -1.0, r)
+    END;
+    shape.ripple := r;
+    W.Sqrt(r, r); One(u); W.Divide(u, r, u); W.Multiply(u, u, t); W.AddReal(t, 1.0, t); W.Sqrt(t, t); W.Add(t, u, t); W.Log(t, t); W.DivideReal(t, FLT(design.order), t);
+    W.Exp(t, r, n); W.Scale(r, n); One(u); W.Divide(u, r, u); W.Subtract(r, u, r); W.Scale(r, -1); shape.sinh := r;
+    status := Finish(shape, design.rate, filter)
+  END
+RETURN status
+END ChebyshevLow;
+
+(* The window of Kaiser: I0(beta sqrt(1 - x^2)) without its factor, for x from -1 to 1. *)
+PROCEDURE Kaiser(beta, x: REAL): REAL;
+VAR q, t, s, k: REAL;
+BEGIN
+  q := 0.25 * beta * beta * (1.0 - x) * (1.0 + x); t := 1.0; s := 1.0; k := 1.0;
+  IF q > 0.0 THEN REPEAT t := t * q / (k * k); s := s + t; k := k + 1.0 UNTIL t < 1.0E-17 * s END
+RETURN s
+END Kaiser;
+
+(* Kaiser's rule for the beta that gives this attenuation in dB. It is a fit to measurements and only
+   a first guess here: FirLow measures what comes out, and the tests what Resample does. *)
+PROCEDURE Beta(attenuation: REAL): REAL;
+VAR b: REAL;
+BEGIN
+  IF attenuation > 50.0 THEN b := 0.1102 * (attenuation - 8.7)
+  ELSIF attenuation > 21.0 THEN b := 0.5842 * Math.Exp(0.4 * Math.Log(attenuation - 21.0)) + 0.07886 * (attenuation - 21.0)
+  ELSE b := 0.0
+  END
+RETURN b
+END Beta;
+
+(* What these taps make of a wave that turns by x half circles in each sample: the exact sum of
+   tap k times exp(-pi i k x), in about 32 digits. *)
+PROCEDURE Answer(taps: Grid.Grid; x: W.Real; VAR re, im: W.Real);
+VAR k: INTEGER; t, s, c: W.Real; tap: REAL;
+BEGIN
+  W.Set(0.0, 0.0, re); im := re;
+  FOR k := 0 TO taps.size - 1 DO
+    W.MultiplyReal(x, FLT(k), t); W.SinCosPi(t, s, c); tap := Grid.Get(taps, 0, k);
+    W.MultiplyReal(c, tap, t); W.Add(re, t, re); W.MultiplyReal(s, tap, t); W.Subtract(im, t, im)
+  END
+END Answer;
+
+PROCEDURE GainAt(taps: Grid.Grid; frequency, rate: REAL): REAL;
+VAR x, re, im: W.Real;
+BEGIN W.Ratio(frequency, rate, x); W.Scale(x, 1); Answer(taps, x, re, im) RETURN N.Hypot(re.hi, im.hi) END GainAt;
+
+(* Is the gain within limit of 1 up to the frequency from, and of 0 from to on? The two edges are
+   looked at themselves, because the gain is steepest there: between a multiple of a step and an edge
+   it can change by a quarter of limit. Then come, as parts of the rate, the frequencies k / (8 n), where
+   n is the least power of two that is not below the number of taps. Those with k MOD 8 = r come from one transform of n places, after tap j is turned by
+   j r / (8 n). The taps are real, so k and 8 n - k have the same gain, and r = 0 .. 4 are enough. *)
+PROCEDURE Holds(taps: Grid.Grid; from, to, rate, limit: REAL): BOOLEAN;
+VAR g: Grid.Grid; r, j, k, n: INTEGER; t: W.Real; z: Transform.Pair; x, gain: REAL; good: BOOLEAN;
+BEGIN
+  n := Transform.PowerOfTwo(taps.size); r := 0;
+  good := (ABS(GainAt(taps, from, rate) - 1.0) <= limit) & (GainAt(taps, to, rate) <= limit);
+  WHILE good & (r <= 4) DO  (* LIMITS.md#places-where-a-filter-is-checked *)
+    Grid.Open(g, 4, n);
+    FOR j := 0 TO taps.size - 1 DO
+      x := Grid.Get(taps, 0, j); W.Set(2.0 * FLT(j * r) / FLT(8 * n), 0.0, t); W.SinCosPi(t, z.im, z.re);      (* t is exact *)
+      W.MultiplyReal(z.re, x, z.re); W.MultiplyReal(z.im, -x, z.im); Transform.Give(g, j, z)
+    END;
+    Transform.Forward(g);
+    FOR j := 0 TO n - 1 DO
+      k := 8 * j + r; x := FLT(Math.Min(k, 8 * n - k)) / FLT(8 * n) * rate; gain := N.Hypot(Grid.Get(g, 0, j), Grid.Get(g, 2, j));
+      IF (x <= from) & ~(ABS(gain - 1.0) <= limit) OR (x >= to) & ~(gain <= limit) THEN good := FALSE END
+    END;
+    Grid.Close(g); INC(r)
+  END
+RETURN good
+END Holds;
+
+(** A filter without feedback, by the window of Kaiser. It delays all frequencies alike, by half its
+   length, so it keeps the shape of a pulse. Up to edge - width / 2 the gain is 1, from edge + width / 2
+   on it is 0, both within 10^(-attenuation / 20). This is measured on the finished filter, at both of
+   these edges and at eight frequencies or more for each tap. It takes rate, edge, width and attenuation:
+
+     d.rate := 1000.0; d.edge := 40.0; d.width := 10.0; d.attenuation := 60.0; status := G.FirLow(d, f)
+
+   A narrow width takes many taps, about rate / width * (attenuation - 8) / 14, and much time to design
+   and to use. TooLarge, at once, says that this would be more than 1048576. README tells what such a
+   design costs. Unsound where REAL taps cannot reach the attenuation, from about 300 dB on. *)
+PROCEDURE FirLow*(design: Design; VAR filter: Filter): INTEGER;  (* LIMITS.md#where-a-result-exists *)
+VAR status, half, most, k: INTEGER; from, to, beta, limit, x: REAL; cut, t, u, sum, pi: W.Real; g: Grid.Grid; good: BOOLEAN; f: Filter;
+BEGIN
+  from := design.edge - 0.5 * design.width; to := design.edge + 0.5 * design.width;
+  IF ~IsRate(design.rate) OR ~(design.width > 0.0) OR ~(from > 0.0) OR ~(to < 0.5 * design.rate) OR ~(design.attenuation > 0.0) OR (design.order # 0) OR (design.ripple # 0.0) THEN
+    status := InvalidRange
+  ELSIF design.attenuation > 400.0 THEN status := Unsound      (* LIMITS.md#attenuation-of-a-filter *)
+  ELSE
+    beta := Beta(design.attenuation); x := design.rate / design.width * FLT(Math.Max(1, FLOOR(design.attenuation) - 7)) / 28.0;
+    IF x > 0.5 * FLT(MaxTaps) - 1.0 THEN status := TooLarge  (* LIMITS.md#taps-of-a-filter *)
+    ELSE
+      half := FLOOR(x) + 1; most := 2 * half + 64; limit := Math.Exp(-0.11512925464970229 * design.attenuation) * 0.97; status := Ok; good := FALSE;
+      (* Between two of the frequencies measured the error of the gain can rise by 2 %, 1 / cos(pi / 16), since
+         it is a sum of waves with at most half turns: 1.9 % was seen in 382 random designs. 0.97 makes room for that. *)
+      W.Ratio(design.edge, design.rate, cut); W.Scale(cut, 1); W.Set(W.PiHi, W.PiLo, pi);
+      WHILE (status = Ok) & ~good DO
+        IF half > most THEN status := Unsound
+        ELSE
+          Grid.Open(g, 1, 2 * half + 1); W.Set(0.0, 0.0, sum);
+          FOR k := 0 TO half DO
+            IF k = 0 THEN t := cut ELSE W.MultiplyReal(cut, FLT(k), t); W.SinCosPi(t, t, u); W.DivideReal(t, FLT(k), t); W.Divide(t, pi, t) END;
+            W.MultiplyReal(t, Kaiser(beta, FLT(k) / FLT(half + 1)), t); x := t.hi; Grid.Put(g, 0, half + k, x); Grid.Put(g, 0, half - k, x);
+            W.AddReal(sum, x, sum); IF k > 0 THEN W.AddReal(sum, x, sum) END
+          END;
+          FOR k := 0 TO 2 * half DO W.Ratio(Grid.Get(g, 0, k), 1.0, t); W.Divide(t, sum, t); Grid.Put(g, 0, k, W.Round(t, 0)) END;  (* LIMITS.md#counts-of-the-method *)
+          good := Holds(g, from, to, design.rate, limit); IF good THEN Store.Save(g, TRUE, f.taps) END;
+          Grid.Close(g); INC(half, half DIV 64 + 1); beta := 1.01 * beta + 0.05
+        END
+      END
+    END
+  END;
+  IF status = Ok THEN f.rate := design.rate; filter := f END
+RETURN status
+END FirLow;
+
+(** A filter of sections made elsewhere: a row b0 b1 b2 a0 a1 a2 for each, as SciPy writes them, for
+   a0 y[n] = b0 x[n] + b1 x[n-1] + b2 x[n-2] - a1 y[n-1] - a2 y[n-2]. Unsound if the answer to a single
+   sample does not die away: a pole lies on or outside the unit circle, or a0 is 0. *)
+PROCEDURE FromSections*(sections: M.Matrix; rate: REAL; VAR filter: Filter): INTEGER;
+VAR status, k: INTEGER; s: Section; f: Filter; a: REAL; t: W.Real;
+BEGIN
+  IF (M.Columns(sections) # 6) OR (M.Rows(sections) = 0) THEN Mistake.Stop("Signal.FromSections", "a list of sections has 6 columns, not the size " + M.Shape(sections)) END;
+  status := Ok; IF ~IsRate(rate) THEN status := InvalidRange ELSIF ~M.IsFinite(sections) THEN status := NotFinite ELSIF M.Rows(sections) > M.MaxElements DIV 10 THEN status := TooLarge END;  (* LIMITS.md#numbers-of-a-section *)
+  IF status = Ok THEN
+    M.Zero(M.Rows(sections), 10, f.sections); f.rate := rate; k := 0;
+    WHILE (status = Ok) & (k < M.Rows(sections)) DO
+      a := M.Get(sections, k, 3);  (* LIMITS.md#counts-of-the-method *)
+      IF a = 0.0 THEN status := Unsound
+      ELSE
+        W.Ratio(M.Get(sections, k, 0), a, s.b0); W.Ratio(M.Get(sections, k, 1), a, s.b1); W.Ratio(M.Get(sections, k, 2), a, s.b2);  (* LIMITS.md#counts-of-the-method *)
+        W.Ratio(M.Get(sections, k, 4), a, s.a1); W.Ratio(M.Get(sections, k, 5), a, s.a2);  (* LIMITS.md#counts-of-the-method *)
+        IF ~Math.IsFinite(s.b0.hi) OR ~Math.IsFinite(s.b1.hi) OR ~Math.IsFinite(s.b2.hi) THEN status := TooLarge
+        ELSE
+          t := s.a1; IF t.hi < 0.0 THEN W.Negate(t, t) END; W.Subtract(s.a2, t, t); W.AddReal(t, 1.0, t);      (* 1 + a2 - |a1| *)
+          IF ~(t.hi > 0.0) OR ~(s.a2.hi < 1.0) & ~((s.a2.hi = 1.0) & (s.a2.lo < 0.0)) THEN status := Unsound ELSE Give(f, k, s) END
+        END
+      END;
+      INC(k)
+    END
+  END;
+  IF status = Ok THEN filter := f END
+RETURN status
+END FromSections;
+
+(** The filter y[n] = taps[0] x[n] + taps[1] x[n-1] + ..., for a vector of taps. *)
+PROCEDURE FromTaps*(taps: M.Matrix; rate: REAL; VAR filter: Filter): INTEGER;
+VAR status: INTEGER; f: Filter;
+BEGIN
+  IF (M.Columns(taps) # 1) OR (M.Rows(taps) = 0) THEN Mistake.Stop("Signal.FromTaps", "taps are a vector, not the size " + M.Shape(taps)) END;
+  status := Ok; IF ~IsRate(rate) THEN status := InvalidRange ELSIF ~M.IsFinite(taps) THEN status := NotFinite ELSE f.rate := rate; f.taps := taps; filter := f END
+RETURN status
+END FromTaps;
+
+PROCEDURE IsEmpty(f: Filter): BOOLEAN;
+RETURN (M.Rows(f.taps) = 0) & (M.Rows(f.sections) = 0)
+END IsEmpty;
+
+PROCEDURE NeedFilter(call: STRING; f: Filter);
+BEGIN IF IsEmpty(f) THEN Mistake.Stop(call, "the filter has not been designed") END END NeedFilter;
+
+(** What the filter makes of a wave of this frequency, from 0 to rate / 2: the length of response is the
+   gain, and its angle the shift of the phase, below 0 if the wave comes out later. *)
+PROCEDURE Response*(filter: Filter; frequency: REAL; VAR response: Z.Complex): INTEGER;
+VAR status, e: INTEGER; x, s1, c1, s2, c2, re, im: W.Real; g: Grid.Grid;
+BEGIN
+  NeedFilter("Signal.Response", filter); status := Ok;
+  IF ~(frequency >= 0.0) OR ~(frequency <= 0.5 * filter.rate) THEN status := InvalidRange  (* LIMITS.md#where-a-result-exists *)
+  ELSE
+    W.Ratio(frequency, filter.rate, x); W.Scale(x, 1); e := 0;
+    IF M.Rows(filter.taps) > 0 THEN
+      Store.Load(filter.taps, TRUE, g); DEFER Grid.Close(g); Answer(g, x, re, im)
+    ELSE W.SinCosPi(x, s1, c1); W.Scale(x, 1); W.SinCosPi(x, s2, c2); Gain(filter, c1, s1, c2, s2, re, im, e)
+    END;
+    Z.Set(W.Round(re, e), W.Round(im, e), response)
+  END
+RETURN status
+END Response;
+
+(* ---- Filtering ---- *)
+
+(* A channel is a grid of two lines, high and low parts. The memory of a filter is a line: s1 and s2 of
+   each section, or the last samples before, the oldest first. All are pairs of high and low parts. *)
+PROCEDURE Memory(f: Filter): INTEGER;
+VAR n: INTEGER;
+BEGIN IF M.Rows(f.taps) > 0 THEN n := 2 * (M.Rows(f.taps) - 1) ELSE n := 4 * M.Rows(f.sections) END
+RETURN n
+END Memory;
+
+PROCEDURE RunSections(f: Filter; VAR g: Grid.Grid; VAR memory: Grid.Grid; line: INTEGER);
+VAR s: Section; k, i: INTEGER; x, y, s1, s2, t: W.Real;
+BEGIN
+  FOR k := 0 TO M.Rows(f.sections) - 1 DO
+    Take(f, k, s); W.Set(Grid.Get(memory, line, 4 * k), Grid.Get(memory, line, 4 * k + 1), s1); W.Set(Grid.Get(memory, line, 4 * k + 2), Grid.Get(memory, line, 4 * k + 3), s2);
+    FOR i := 0 TO g.size - 1 DO
+      W.Set(Grid.Get(g, 0, i), Grid.Get(g, 1, i), x); W.Multiply(s.b0, x, y); W.Add(y, s1, y);
+      W.Multiply(s.b1, x, s1); W.Multiply(s.a1, y, t); W.Subtract(s1, t, s1); W.Add(s1, s2, s1);
+      W.Multiply(s.b2, x, s2); W.Multiply(s.a2, y, t); W.Subtract(s2, t, s2);
+      Grid.Put(g, 0, i, y.hi); Grid.Put(g, 1, i, y.lo)
+    END;
+    Grid.Put(memory, line, 4 * k, s1.hi); Grid.Put(memory, line, 4 * k + 1, s1.lo); Grid.Put(memory, line, 4 * k + 2, s2.hi); Grid.Put(memory, line, 4 * k + 3, s2.lo)
+  END
+END RunSections;
+
+(* pairs: the second line of g, and the memory, may hold more than zeros. *)
+PROCEDURE RunTaps(f: Filter; pairs: BOOLEAN; VAR g: Grid.Grid; VAR memory: Grid.Grid; line: INTEGER);
+VAR w, taps: Grid.Grid; before, at, n, i, k: INTEGER; tap: REAL; hi, lo, x: Grid.Cell;
+BEGIN
+  Store.Load(f.taps, TRUE, taps); DEFER Grid.Close(taps); before := taps.size - 1; Grid.Open(w, 2, before + g.size); DEFER Grid.Close(w);
+  FOR k := 0 TO 1 DO
+    FOR i := 0 TO before - 1 DO Grid.Put(w, k, i, Grid.Get(memory, line, 2 * i + k)) END; FOR i := 0 TO g.size - 1 DO Grid.Put(w, k, before + i, Grid.Get(g, k, i)) END
+  END;
+  at := 0;
+  WHILE at < g.size DO          (* so many results at once, each from the first tap to the last *)
+    n := Math.Min(Grid.Cells, g.size - at); FOR i := 0 TO n - 1 DO hi[i] := 0.0; lo[i] := 0.0 END;
+    FOR k := 0 TO before DO
+      tap := Grid.Get(taps, 0, k); Grid.Read(w, 0, before + at - k, n, x, 0); Grid.WideAddTo(tap, x, n, hi, lo);
+      IF pairs THEN Grid.Read(w, 1, before + at - k, n, x, 0); Grid.WideAddTo(tap, x, n, hi, lo) END
+    END;
+    Grid.Write(g, 0, at, n, hi, 0); Grid.Write(g, 1, at, n, lo, 0); INC(at, n)
+  END;
+  FOR k := 0 TO 1 DO FOR i := 0 TO before - 1 DO Grid.Put(memory, line, 2 * i + k, Grid.Get(w, k, g.size + i)) END END
+END RunTaps;
+
+PROCEDURE Run(f: Filter; pairs: BOOLEAN; VAR g: Grid.Grid; VAR memory: Grid.Grid; line: INTEGER);
+BEGIN IF M.Rows(f.taps) > 0 THEN RunTaps(f, pairs, g, memory, line) ELSE RunSections(f, g, memory, line) END END Run;
+
+PROCEDURE Check(f: Filter; x: Recording): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := Ok; IF ~IsRate(x.rate) THEN status := InvalidRange ELSIF x.rate # f.rate THEN status := RatesDiffer ELSIF ~M.IsFinite(x.samples) THEN status := NotFinite END
+RETURN status
+END Check;
+
+(** Begin anew, as if all samples before the first piece were 0. *)
+PROCEDURE Start*(filter: Filter; VAR stream: Stream);
+VAR s: Stream;
+BEGIN NeedFilter("Signal.Start", filter); s.filter := filter; stream := s END Start;
+
+(** Filter the next piece of a recording, of any length. The pieces together give exactly the values
+   of Apply for the whole. All pieces have the same channels. After a status other than Ok the
+   stream is as it was before the call. *)
+PROCEDURE Feed*(VAR stream: Stream; piece: Recording; VAR result: Recording): INTEGER;
+VAR status, c, i, n, columns, size: INTEGER; x, g, memory: Grid.Grid; v: REAL; state: M.Matrix;
+BEGIN
+  NeedFilter("Signal.Feed", stream.filter); columns := M.Columns(piece.samples); n := M.Rows(piece.samples); size := Memory(stream.filter);
+  IF (stream.channels # 0) & (columns # stream.channels) THEN Mistake.Stop("Signal.Feed", "a piece of the size " + M.Shape(piece.samples) + " does not have the channels of the first one") END;
+  status := Check(stream.filter, piece);
+  IF (status = Ok) & ((2 * n + size > M.MaxElements) OR (size > M.MaxElements DIV Math.Max(1, columns))) THEN status := TooLarge END;
+  IF (status = Ok) & (columns > 0) THEN
+    state := stream.state; IF stream.channels = 0 THEN M.Zero(columns, size, state) END;
+    Store.Load(state, FALSE, memory); DEFER Grid.Close(memory); Store.Load(piece.samples, TRUE, x); DEFER Grid.Close(x);
+    FOR c := 0 TO columns - 1 DO
+      Grid.Open(g, 2, n); Grid.Copy(g, 0, x, c, 0); Run(stream.filter, FALSE, g, memory, c);
+      FOR i := 0 TO n - 1 DO v := Grid.Get(g, 0, i) + Grid.Get(g, 1, i); IF ~Math.IsFinite(v) THEN status := TooLarge END; Grid.Put(x, c, i, v) END;
+      Grid.Close(g); FOR i := 0 TO size - 1 DO IF ~Math.IsFinite(Grid.Get(memory, c, i)) THEN status := TooLarge END END
+    END;
+    IF status = Ok THEN Store.Save(memory, FALSE, stream.state); stream.channels := columns; result.rate := piece.rate; Store.Save(x, TRUE, result.samples) END
+  ELSIF status = Ok THEN result := piece
+  END
+RETURN status
+END Feed;
+
+(** Filter a whole recording, each channel by itself. The result has as many samples. All before the first
+   one count as 0, so the filter needs a while to settle, and it delays: to see a value, a filter waits for
+   those that follow. ApplyBothWays does not delay. Each value is rounded once from about 32 digits. *)
+PROCEDURE Apply*(filter: Filter; recording: Recording; VAR result: Recording): INTEGER;
+VAR s: Stream;
+BEGIN NeedFilter("Signal.Apply", filter); Start(filter, s)
+RETURN Feed(s, recording, result)
+END Apply;
+
+(* ---- Both ways ---- *)
+
+(* Sample i of a line of n samples, which goes on beyond its ends turned about the end points:
+   the k-th before the first is 2 x[0] - x[k]. *)
+PROCEDURE Beyond(g: Grid.Grid; line, i: INTEGER): REAL;
+VAR last, turns, r: INTEGER; x: REAL;
+BEGIN
+  last := g.size - 1;
+  IF last = 0 THEN x := Grid.Get(g, line, 0)
+  ELSIF (i >= 0) & (i <= last) THEN x := Grid.Get(g, line, i)
+  ELSE
+    turns := i DIV (2 * last); r := i MOD (2 * last);
+    IF r <= last THEN x := Grid.Get(g, line, r) ELSE x := 2.0 * Grid.Get(g, line, last) - Grid.Get(g, line, 2 * last - r) END;
+    x := x + 2.0 * FLT(turns) * (Grid.Get(g, line, last) - Grid.Get(g, line, 0))
+  END
+RETURN x
+END Beyond;
+
+(* After how many samples the answer to a single one is below 2^-70 of its size, about: too little to change a REAL. *)
+PROCEDURE Settling(f: Filter): REAL;
+VAR n, d, near: REAL; k: INTEGER; s: Section; t, u, half: W.Real;
+BEGIN
+  n := FLT(Math.Max(0, M.Rows(f.taps) - 1));
+  FOR k := 0 TO M.Rows(f.sections) - 1 DO
+    Take(f, k, s); half := s.a1; W.Scale(half, -1); W.Multiply(half, half, t); W.Subtract(t, s.a2, t);      (* poles -half +- sqrt(t) *)
+    IF t.hi >= 0.0 THEN W.Sqrt(t, u); IF half.hi < 0.0 THEN W.Negate(half, half) END; W.Add(half, u, u) ELSE W.Sqrt(s.a2, u) END;
+    W.Negate(u, u); W.AddReal(u, 1.0, u); d := u.hi; IF d < 1.0E-30 THEN d := 1.0E-30 END;                    (* 1 less the size of the outer pole. LIMITS.md#parts-too-small-to-count *)
+    IF d < 1.0 THEN near := -N.Log1p(-d); n := n + 48.5203026392 / near + 2.0 ELSE n := n + 2.0 END
+  END
+RETURN n
+END Settling;
+
+(* The memory that the filter has after the same value x for ever. *)
+PROCEDURE Settle(f: Filter; value: W.Real; VAR memory: Grid.Grid);
+VAR k: INTEGER; s: Section; x, y, t, u: W.Real;
+BEGIN
+  x := value;
+  IF M.Rows(f.taps) > 0 THEN FOR k := 0 TO memory.size DIV 2 - 1 DO Grid.Put(memory, 0, 2 * k, x.hi); Grid.Put(memory, 0, 2 * k + 1, x.lo) END  (* LIMITS.md#counts-of-the-method *)
+  ELSE
+    FOR k := 0 TO M.Rows(f.sections) - 1 DO
+      Take(f, k, s); W.Add(s.b0, s.b1, y); W.Add(y, s.b2, y); W.AddReal(s.a1, 1.0, t); W.Add(t, s.a2, t); W.Divide(y, t, y); W.Multiply(y, x, y);
+      W.Multiply(s.b2, x, t); W.Multiply(s.a2, y, u); W.Subtract(t, u, t); Grid.Put(memory, 0, 4 * k + 2, t.hi); Grid.Put(memory, 0, 4 * k + 3, t.lo);
+      W.Multiply(s.b1, x, u); W.Add(t, u, t); W.Multiply(s.a1, y, u); W.Subtract(t, u, t); Grid.Put(memory, 0, 4 * k, t.hi); Grid.Put(memory, 0, 4 * k + 1, t.lo);
+      x := y
+    END
+  END
+END Settle;
+
+PROCEDURE Reverse(VAR g: Grid.Grid);  (* LIMITS.md#counts-of-the-method *)
+VAR i, k: INTEGER; t: REAL;
+BEGIN
+  FOR k := 0 TO 1 DO FOR i := 0 TO g.size DIV 2 - 1 DO t := Grid.Get(g, k, i); Grid.Put(g, k, i, Grid.Get(g, k, g.size - 1 - i)); Grid.Put(g, k, g.size - 1 - i, t) END END
+END Reverse;
+
+(** Filter forwards and then backwards. Nothing is delayed and pulses stay where they are, but the
+   recording has to be there as a whole. The gain counts twice: 0.5 (-6 dB) at the edge of LowPass.
+
+   The ends: the recording is first continued beyond each end, turned about the end point, so that
+   the k-th sample before the first is 2 x[0] - x[k]. That goes on until the filter has forgotten where
+   it began, but not beyond one length of the recording. The filter starts as if the first of those
+   had been there for ever. So a constant stays constant, and near the ends the result leans on what was
+   made up: within the time that the filter takes to settle it is less certain. *)
+PROCEDURE ApplyBothWays*(filter: Filter; recording: Recording; VAR result: Recording): INTEGER;
+VAR status, c, i, n, more, way: INTEGER; x, g, memory: Grid.Grid; v, length: REAL; t: W.Real;
+BEGIN
+  NeedFilter("Signal.ApplyBothWays", filter); status := Check(filter, recording); n := M.Rows(recording.samples);
+  IF (status = Ok) & (n > 0) & (M.Columns(recording.samples) > 0) THEN
+    length := Settling(filter); more := n - 1; IF length < FLT(more) THEN more := FLOOR(length) END;
+    IF 2 * (n + 2 * more) + Memory(filter) > M.MaxElements THEN status := TooLarge
+    ELSE
+      Store.Load(recording.samples, TRUE, x); DEFER Grid.Close(x); Grid.Open(memory, 1, Memory(filter)); DEFER Grid.Close(memory);
+      FOR c := 0 TO x.lines - 1 DO
+        Grid.Open(g, 2, n + 2 * more); FOR i := 0 TO g.size - 1 DO Grid.Put(g, 0, i, Beyond(x, c, i - more)) END;
+        FOR way := 0 TO 1 DO W.Set(Grid.Get(g, 0, 0), Grid.Get(g, 1, 0), t); Settle(filter, t, memory); Run(filter, TRUE, g, memory, 0); Reverse(g) END;
+        FOR i := 0 TO n - 1 DO v := Grid.Get(g, 0, more + i) + Grid.Get(g, 1, more + i); IF ~Math.IsFinite(v) THEN status := TooLarge END; Grid.Put(x, c, i, v) END;
+        Grid.Close(g)
+      END;
+      IF status = Ok THEN result.rate := recording.rate; Store.Save(x, TRUE, result.samples) END
+    END
+  ELSIF status = Ok THEN result := recording
+  END
+RETURN status
+END ApplyBothWays;
+
+(* ---- Another rate ---- *)
+
+PROCEDURE Common(a, b: INTEGER): INTEGER;
+VAR t: INTEGER;
+BEGIN WHILE b # 0 DO t := a MOD b; a := b; b := t END
+RETURN a
+END Common;
+
+(** The same recording with another rate, up or down, whole or not.
+
+   Against aliasing: what lies above half the lower of the two rates is taken out, to a millionth of
+   its amplitude (120 dB). Up to 0.9 of that half everything passes, to a millionth. In between it is weakened. The
+   result begins at the same moment and covers the same time: for n samples it has n * rate / old
+   rate, rounded up. Each is a weighted mean of 84 samples of the lower rate on both sides. Beyond the
+   ends the recording goes on as in ApplyBothWays, so the first and last 84 are less certain. A
+   constant stays exact to rounding, and the same rate gives the same samples.
+
+   TooFew if the recording is shorter than one step of the new rate. *)
+PROCEDURE Resample*(recording: Recording; rate: REAL; VAR result: Recording): INTEGER;
+VAR status, n, out, c, k, p, i, half, whole, phases, step, common, line: INTEGER; ratio, low, beta, part, hi, lo: REAL; a, b, t: W.Real; x, y, w: Grid.Grid; tabled: BOOLEAN;
+
+  PROCEDURE Fits(count: INTEGER): BOOLEAN;      (* count / rate >= n / old rate *)
+  BEGIN W.Product(FLT(count), recording.rate, a); W.Product(FLT(n), rate, b)
+  RETURN (a.hi > b.hi) OR (a.hi = b.hi) & (a.lo >= b.lo)
+  END Fits;
+
+  (* The weights for the place part behind a sample: that of sample j - half stands in cell j, and
+     their sum in the last two. *)
+  PROCEDURE Weigh(line: INTEGER; part: REAL);
+  VAR j: INTEGER; d, z: REAL; sum: W.Real;
+  BEGIN
+    W.Set(0.0, 0.0, sum);
+    FOR j := 0 TO w.size - 3 DO  (* LIMITS.md#counts-of-the-method *)
+      d := (FLT(j - half) - part) * low; z := 0.0;
+      IF ABS(d) < FLT(Reach) THEN z := Kaiser(beta, d / FLT(Reach)); d := N.Pi * (FLT(Waves) * (d / FLT(Reach))); IF d # 0.0 THEN z := z * Math.Sin(d) / d END END;
+      Grid.Put(w, line, j, z); W.AddReal(sum, z, sum)
+    END;
+    Grid.Put(w, line, w.size - 2, sum.hi); Grid.Put(w, line, w.size - 1, sum.lo)
+  END Weigh;
+
+BEGIN
+  status := Ok; n := M.Rows(recording.samples);
+  IF ~IsRate(rate) OR ~IsRate(recording.rate) THEN status := InvalidRange ELSIF ~M.IsFinite(recording.samples) THEN status := NotFinite
+  ELSIF rate = recording.rate THEN result := recording
+  ELSE
+    ratio := rate / recording.rate;
+    IF ~(ratio * FLT(n) >= 1.0) THEN status := TooFew
+    ELSIF (ratio * FLT(n) + 1.0) * FLT(M.Columns(recording.samples)) > FLT(M.MaxElements) THEN status := TooLarge
+    ELSE
+      out := FLOOR(ratio * FLT(n)); WHILE (out > 1) & Fits(out - 1) DO DEC(out) END; WHILE ~Fits(out) DO INC(out) END;
+      low := ratio; IF low > 1.0 THEN low := 1.0 END; half := FLOOR(FLT(Reach) / low) + 1;
+      IF 2 * half + 4 > M.MaxElements THEN status := TooLarge
+      ELSE
+        beta := Beta(Rejection); tabled := FALSE; phases := 1; step := 0;
+        (* For whole rates few different places between samples occur: 160 from 44100 to 48000. *)
+        IF (rate <= 1.0E+9) & (recording.rate <= 1.0E+9) & (rate = FLT(FLOOR(rate))) & (recording.rate = FLT(FLOOR(recording.rate))) THEN  (* LIMITS.md#two-ways-to-the-same-result *)
+          common := Common(FLOOR(rate), FLOOR(recording.rate)); phases := FLOOR(rate) DIV common; step := FLOOR(recording.rate) DIV common;
+          tabled := (phases <= out) & (phases <= M.MaxElements DIV 8 DIV (2 * half + 4))  (* LIMITS.md#two-ways-to-the-same-result *)
+        END;
+        IF ~tabled THEN phases := 1 END;
+        Grid.Open(w, phases, 2 * half + 4); DEFER Grid.Close(w); IF tabled THEN FOR p := 0 TO phases - 1 DO Weigh(p, FLT(p) / FLT(phases)) END END;
+        Store.Load(recording.samples, TRUE, x); DEFER Grid.Close(x); Grid.Open(y, x.lines, out); DEFER Grid.Close(y);
+        FOR k := 0 TO out - 1 DO
+          IF tabled THEN whole := k * step DIV phases; line := k * step MOD phases
+          ELSE
+            W.Product(FLT(k), recording.rate, t); W.DivideReal(t, rate, t); whole := FLOOR(t.hi); part := (t.hi - FLT(whole)) + t.lo;
+            IF part < 0.0 THEN DEC(whole); part := part + 1.0 END; line := 0; Weigh(0, part)
+          END;
+          FOR c := 0 TO x.lines - 1 DO
+            hi := 0.0; lo := 0.0;
+            IF (whole >= half) & (whole - half + w.size - 2 <= n) THEN Grid.WidePart(w, line, 0, x, c, whole - half, w.size - 2, hi, lo)
+            ELSE FOR i := 0 TO w.size - 3 DO Grid.AddProduct(Grid.Get(w, line, i), Beyond(x, c, whole - half + i), hi, lo) END  (* LIMITS.md#counts-of-the-method *)
+            END;
+            W.Set(hi, lo, a); W.Set(Grid.Get(w, line, w.size - 2), Grid.Get(w, line, w.size - 1), b); W.Divide(a, b, a); hi := W.Round(a, 0);
+            IF ~Math.IsFinite(hi) THEN status := TooLarge END; Grid.Put(y, c, k, hi)
+          END
+        END;
+        IF status = Ok THEN result.rate := rate; Store.Save(y, TRUE, result.samples) END
+      END
+    END
+  END
+RETURN status
+END Resample;
+
+(* ---- Two recordings ---- *)
+
+PROCEDURE NeedVector(call: STRING; x: Recording);
+BEGIN IF M.Columns(x.samples) # 1 THEN Mistake.Stop(call, "the samples are not one channel, but " + M.Shape(x.samples)) END END NeedVector;
+
+PROCEDURE CheckBoth(x, y: Recording): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := Ok; IF ~IsRate(x.rate) OR ~IsRate(y.rate) THEN status := InvalidRange ELSIF x.rate # y.rate THEN status := RatesDiffer
+  ELSIF (M.Rows(x.samples) = 0) OR (M.Rows(y.samples) = 0) THEN status := TooFew ELSIF ~M.IsFinite(x.samples) OR ~M.IsFinite(y.samples) THEN status := NotFinite END
+RETURN status
+END CheckBoth;
+
+PROCEDURE Turned(a: M.Matrix; less: REAL; back: BOOLEAN; VAR r: M.Matrix);      (* a - less, from the end if back *)
+VAR g, h: Grid.Grid; i, k: INTEGER;
+BEGIN
+  Store.Load(a, TRUE, g); DEFER Grid.Close(g); Grid.Open(h, 1, g.size); DEFER Grid.Close(h);
+  FOR i := 0 TO g.size - 1 DO k := i; IF back THEN k := g.size - 1 - i END; Grid.Put(h, 0, i, Grid.Get(g, 0, k) - less) END; Store.Save(h, TRUE, r)
+END Turned;
+
+(** How alike x and y are for each shift of y. For m samples of x and n of y the result is a vector of
+   m + n - 1 sums. Element k belongs to the lag k - (m - 1): from -(m - 1), over 0 at element m - 1, to n - 1.
+   The one for a lag is the sum of x[i] * y[i + lag] over all i that both have. So a peak at a lag
+   above 0 means that y is later:
+
+     x = 1 0 0 0   y = 0 0 1 0   the peak is element 5, the lag 5 - 3 = 2: y is 2 samples later  *)
+PROCEDURE Correlate*(x, y: Recording; VAR result: M.Matrix): INTEGER;
+VAR status: INTEGER; back: M.Matrix;
+BEGIN
+  NeedVector("Signal.Correlate", x); NeedVector("Signal.Correlate", y); status := CheckBoth(x, y);
+  IF status = Ok THEN Turned(x.samples, 0.0, TRUE, back); status := FFT.Convolve(back, y.samples, result) END
+RETURN status
+END Correlate;
+
+PROCEDURE Mean(a: M.Matrix): REAL;
+VAR g: Grid.Grid; i: INTEGER; t: W.Real; x: REAL;
+BEGIN
+  Store.Load(a, TRUE, g); DEFER Grid.Close(g); W.Set(0.0, 0.0, t); x := 0.0;
+  FOR i := 0 TO g.size - 1 DO W.AddReal(t, Grid.Get(g, 0, i) / FLT(g.size), t) END; x := t.hi
+RETURN x
+END Mean;
+
+(** How much later y is than x, in the unit 1 / rate: above 0 if y is later.
+
+     x = 1 0 0 0   y = 0 0 1 0   at 10 samples a second: delay = 0.2036
+
+   It is where Correlate has its largest sum, after the mean of each recording is taken away, and
+   between two samples the top of the parabola through that sum and its neighbours. That is an
+   estimate, good to a part of a sample: 0.2 would be exact here. Of equal sums the smallest shift counts. Undefined if one of the recordings is constant. *)
+PROCEDURE Delay*(x, y: Recording; VAR delay: REAL): INTEGER;
+VAR status, k, best, zero: INTEGER; a, b: Recording; r: M.Matrix; g: Grid.Grid; v, top, left, right, d: REAL;
+BEGIN
+  NeedVector("Signal.Delay", x); NeedVector("Signal.Delay", y); status := CheckBoth(x, y);
+  IF status = Ok THEN
+    a.rate := x.rate; b.rate := x.rate; Turned(x.samples, Mean(x.samples), FALSE, a.samples); Turned(y.samples, Mean(y.samples), FALSE, b.samples);
+    IF ~M.IsFinite(a.samples) OR ~M.IsFinite(b.samples) THEN status := TooLarge ELSE status := Correlate(a, b, r) END
+  END;
+  IF status = Ok THEN
+    Store.Load(r, TRUE, g); DEFER Grid.Close(g); zero := M.Rows(x.samples) - 1; best := zero; top := Grid.Get(g, 0, zero);
+    FOR k := 0 TO g.size - 1 DO v := Grid.Get(g, 0, k); IF (v > top) OR (v = top) & (ABS(k - zero) < ABS(best - zero)) THEN top := v; best := k END END;
+    IF ~(top > 0.0) THEN status := Undefined
+    ELSE
+      d := 0.0;
+      IF (best > 0) & (best < g.size - 1) THEN
+        left := Grid.Get(g, 0, best - 1) / top; right := Grid.Get(g, 0, best + 1) / top; IF 2.0 - left - right > 0.0 THEN d := 0.5 * (right - left) / (2.0 - left - right) END
+      END;
+      delay := (FLT(best - zero) + d) / x.rate
+    END
+  END
+RETURN status
+END Delay;
+
+(* ---- Spectrum ---- *)
+
+PROCEDURE Weight(window, i, length: INTEGER): REAL;
+VAR a, v: REAL;
+BEGIN
+  a := 2.0 * N.Pi * FLT(i) / FLT(length);
+  CASE window OF
+    Hann: v := Math.Sin(0.5 * a); v := v * v
+  | Rectangle: v := 1.0
+  | Hamming: v := 0.54 - 0.46 * Math.Cos(a)
+  | Blackman: v := 0.42 - 0.5 * Math.Cos(a) + 0.08 * Math.Cos(2.0 * a)
+  END
+RETURN v
+END Weight;
+
+(** Power with a window and a length of the parts of your choice. A longer part tells closer frequencies
+   apart, which are step = rate / length away from each other, and leaves fewer parts for the mean. A length that
+   is a power of two is much less work than one next to it. *)
+PROCEDURE PowerInParts*(recording: Recording; window, length: INTEGER; VAR result: Spectrum): INTEGER;  (* LIMITS.md#counts-of-the-method *)
+VAR status, n, hop, parts, p, c, i: INTEGER; x, g, h, sum, w: Grid.Grid; part, half: M.Matrix; t: W.Real; mean, all, v, factor: REAL;
+BEGIN
+  n := M.Rows(recording.samples); status := Ok;
+  IF ~IsRate(recording.rate) OR (window > Hann) OR (window < Blackman) OR (length < 2) THEN status := InvalidRange  (* LIMITS.md#fewest-values *)
+  ELSIF n < length THEN status := TooFew ELSIF length > FFT.MaxLength THEN status := TooLarge ELSIF ~M.IsFinite(recording.samples) THEN status := NotFinite
+  ELSE
+    hop := length - length DIV 2; parts := (n - length) DIV hop + 1; Store.Load(recording.samples, TRUE, x); DEFER Grid.Close(x);
+    Grid.Open(sum, x.lines, length DIV 2 + 1); DEFER Grid.Close(sum); Grid.Open(w, 1, length); DEFER Grid.Close(w); all := 0.0;
+    FOR i := 0 TO length - 1 DO v := Weight(window, i, length); Grid.Put(w, 0, i, v); all := all + v * v END;
+    c := 0;
+    WHILE (status = Ok) & (c < x.lines) DO
+      p := 0;
+      WHILE (status = Ok) & (p < parts) DO
+        Grid.Open(g, 1, length); W.Set(0.0, 0.0, t); FOR i := 0 TO length - 1 DO W.AddReal(t, Grid.Get(x, c, p * hop + i) / FLT(length), t) END; mean := t.hi;
+        FOR i := 0 TO length - 1 DO Grid.Put(g, 0, i, (Grid.Get(x, c, p * hop + i) - mean) * Grid.Get(w, 0, i)) END; Store.Save(g, TRUE, part); Grid.Close(g);
+        IF ~M.IsFinite(part) THEN status := TooLarge ELSE status := FFT.ForwardReal(part, half) END;
+        IF status = Ok THEN
+          Store.Load(half, TRUE, h);
+          FOR i := 0 TO length DIV 2 DO v := Grid.Get(h, 0, i) * Grid.Get(h, 0, i) + Grid.Get(h, 1, i) * Grid.Get(h, 1, i); Grid.Put(sum, c, i, Grid.Get(sum, c, i) + v / FLT(parts)) END;
+          Grid.Close(h)
+        END;
+        INC(p)
+      END;
+      INC(c)
+    END;
+    IF status = Ok THEN
+      FOR c := 0 TO x.lines - 1 DO
+        FOR i := 0 TO length DIV 2 DO  (* LIMITS.md#counts-of-the-method *)
+          factor := 2.0; IF (i = 0) OR (2 * i = length) THEN factor := 1.0 END;
+          v := Grid.Get(sum, c, i) * factor / all / recording.rate; IF ~Math.IsFinite(v) THEN status := TooLarge END; Grid.Put(sum, c, i, v)
+        END
+      END
+    END;
+    IF status = Ok THEN result.step := recording.rate / FLT(length); Store.Save(sum, TRUE, result.density) END
+  END
+RETURN status
+END PowerInParts;
+
+(** Which frequencies a recording holds, after Welch: the mean over 8 to 16 parts that overlap by half,
+   each without its mean and under the window of Hann. The sum of all rows times step is about the
+   mean square of the samples about their mean.
+
+   The length of a part is the largest power of two that is at most 2 / 9 of the n samples, and step is
+   rate / length: 200 samples have parts of 32, and 9 to 17 samples parts of 2. This is a compromise. The
+   values of noise scatter by about a third with 8 parts and a quarter with 16, and the step is 4.5 to 9 times
+   as wide as with one part. PowerInParts takes another length. TooFew below 9 samples. *)
+PROCEDURE Power*(recording: Recording; VAR result: Spectrum): INTEGER;
+VAR status, length: INTEGER;
+BEGIN
+  length := 1; WHILE 2 * length <= 2 * M.Rows(recording.samples) DIV 9 DO length := 2 * length END;  (* LIMITS.md#parts-of-a-recording *)
+  IF length < 2 THEN status := TooFew ELSE status := PowerInParts(recording, Hann, length, result) END  (* LIMITS.md#fewest-values *)
+RETURN status
+END Power;
+
+END Numbers.Signal.

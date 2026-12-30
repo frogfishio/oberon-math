@@ -1,0 +1,617 @@
+MODULE Numbers.Internal.Single;
+(* Internal to @oberon/math: irreducible factors of a polynomial in one
+   variable. Clients use Numbers.Factors.
+
+   The factors by a small prime come first (Cantor, Zassenhaus), and for several
+   primes only their degrees, which say what degrees a factor can have at all. They are
+   raised in a tree to a power of the prime above twice the largest coefficient
+   that a factor can have (Hensel, Mignotte), and put together until they divide
+   (Zassenhaus). Coefficients are in plain arrays, so this is far quicker than
+   with Numbers.Internal.Terms. *)
+IMPORT B := BigNum, Managed := Bytes.Managed, Cell := Numbers.Internal.Cell, Numbers.Internal.Dense, Numbers.Internal.Modular, Numbers.Internal.Terms;
+
+CONST
+  MaxPieces = Dense.Size;           (* factors by a prime: never more than the degree *)
+  Page = 4096; Pages = 64;  (* LIMITS.md#factors-of-a-polynomial *)
+  MaxParts* = Page * Pages;         (* LIMITS.md#factors-of-a-polynomial *)
+  LastPrime = Dense.MaxPrime; Primes = 6;  (* LIMITS.md#tries-that-only-cost-time *)
+  Bits = 26; Base = 67108864;       (* of a limb: 2000 products of two of them can be added up. LIMITS.md#limbs-of-a-long-number *)
+  (* STOPGAP: memory of three fixed sizes, and numbers of 13,000 bits. What does not fit goes the slow way of Numbers.Internal.Splitting. Memory of the size that is needed (an open array on the heap, which the language does not have, or blocks) replaces all of them. *)
+  MaxLimbs = 512; Store = 1048576; LargeStore = 8388608; NearStore = 65536;  (* LIMITS.md#room-for-lifting *)
+  Whole = 1099511627776;            (* 2^40 stands for the modulus. LIMITS.md#limbs-of-a-long-number *)
+
+TYPE
+  Term = Terms.Term;
+  Part = RECORD term: Term; power: INTEGER END;
+  Pile = POINTER TO RECORD at: ARRAY Page OF Part END;
+  (* Factors and their powers: the first few in the record, for most have no more. Clear gives everything back. *)
+  Parts* = RECORD count*: INTEGER; near: ARRAY 16 OF Part; pile: ARRAY Pages OF Pile END;  (* LIMITS.md#pages-of-a-table *)
+
+  (* f by a product of primes: a long number is divided once for all of them. *)
+  Residues = RECORD product: INTEGER; c: ARRAY Dense.Size OF INTEGER END;
+
+  Memory = POINTER TO RECORD at: ARRAY Store OF INT32 END;
+  Large = POINTER TO RECORD at: ARRAY LargeStore OF INT32 END;
+
+  (* Numbers by m, a power of the prime, of limbs limbs, the lowest first; step limbs apart. A polynomial
+     is a place in memory. *)
+  Lift = RECORD
+    used, step, limbs, inverse: INTEGER;               (* inverse: of -m by Base *)
+    m, square: ARRAY MaxLimbs OF INTEGER;                              (* square: Base^(2 limbs) by m *)
+    sum: ARRAY 2 * MaxLimbs + 2 OF INTEGER; pending: INTEGER; limb: ARRAY MaxLimbs OF INTEGER;           (* limb: of a number on its way. LIMITS.md#limbs-of-a-long-number *)
+    modulus: Cell.Number
+  END;
+
+  (* The product of the factors from low to high - 1 is g h, and s g + t h = 1. *)
+  Node = RECORD low, high, left, right, dg, dh, g, h, s, t: INTEGER END;
+  Tree = RECORD count: INTEGER; node: ARRAY MaxPieces OF Node END;
+
+PROCEDURE Get*(parts: Parts; i: INTEGER): Term;
+VAR t: Term;
+BEGIN ASSERT(i < parts.count); IF i < LEN(parts.near) THEN t := parts.near[i].term ELSE t := parts.pile[i DIV Page].at[i MOD Page].term END
+RETURN t
+END Get;
+
+PROCEDURE PowerAt*(parts: Parts; i: INTEGER): INTEGER;
+VAR power: INTEGER;
+BEGIN ASSERT(i < parts.count); IF i < LEN(parts.near) THEN power := parts.near[i].power ELSE power := parts.pile[i DIV Page].at[i MOD Page].power END
+RETURN power
+END PowerAt;
+
+PROCEDURE Set*(VAR parts: Parts; i: INTEGER; t: Term; power: INTEGER);
+BEGIN IF i < LEN(parts.near) THEN parts.near[i].term := t; parts.near[i].power := power ELSE parts.pile[i DIV Page].at[i MOD Page].term := t; parts.pile[i DIV Page].at[i MOD Page].power := power END
+END Set;
+
+PROCEDURE Add*(VAR r: Terms.Run; VAR parts: Parts; t: Term; power: INTEGER);          (* the list belongs to parts now *)
+VAR i: INTEGER;
+BEGIN
+  i := parts.count;
+  IF i = MaxParts THEN r.stop := Modular.OutOfTerms
+  ELSIF (i >= LEN(parts.near)) & (parts.pile[i DIV Page] = NIL) & (r.stop = 0) THEN NEW(parts.pile[i DIV Page]); IF parts.pile[i DIV Page] = NIL THEN r.stop := Modular.OutOfMemory END
+  END;
+  IF r.stop # 0 THEN Terms.Free(r, t) ELSE INC(parts.count); Set(parts, i, t, power) END
+END Add;
+
+(* The factor, which parts has no longer. Its power stays. *)
+PROCEDURE Take*(VAR parts: Parts; i: INTEGER): Term;
+VAR t: Term;
+BEGIN t := Get(parts, i); Set(parts, i, NIL, PowerAt(parts, i))
+RETURN t
+END Take;
+
+PROCEDURE Clear*(VAR r: Terms.Run; VAR parts: Parts);
+VAR i: INTEGER; t: Term;
+BEGIN
+  FOR i := 0 TO parts.count - 1 DO t := Take(parts, i); Terms.Free(r, t) END; parts.count := 0;
+  i := 0; WHILE (i < Pages) & (parts.pile[ORD(i < Pages) * i] # NIL) DO FREE(parts.pile[i]); parts.pile[i] := NIL; INC(i) END
+END Clear;
+
+(* ---- By a prime ---- *)
+
+(* f by the prime, or FALSE if its degree is lower there or it has a square. *)
+PROCEDURE Image(VAR r: Terms.Run; f: Term; VAR known: Residues; VAR a: Dense.Poly): BOOLEAN;  (* LIMITS.md#whole-numbers-in-64-bits *)
+VAR i, next: INTEGER; t: Term; d, g: Dense.Poly; m, q, x: Cell.Number;
+BEGIN
+  IF known.product MOD r.p # 0 THEN                    (* by this prime and as many after it as fit *)
+    known.product := 1; next := r.p; WHILE known.product < 1152921504606846976 DIV next DO known.product := known.product * next; next := Modular.NextPrime(next) END; Cell.FromInteger(known.product, m);
+    t := f; WHILE t # NIL DO x := t.c; Cell.DivMod(x, m, q, x); ASSERT(Cell.ToInteger(x, known.c[t.power[0]])); Modular.Spend(r, Cell.Weight(t.c)); t := t.next END
+  END;
+  a.degree := f.power[0]; FOR i := 0 TO a.degree DO a.c[i] := known.c[i] MOD r.p END; g.degree := 1;
+  IF a.c[a.degree] # 0 THEN Dense.MakeMonic(a, r.p); FOR i := 1 TO a.degree DO d.c[i - 1] := i * a.c[i] MOD r.p END; Dense.Trim(d, a.degree - 1); Dense.GCD(r, a, d, g) END
+RETURN g.degree = 0
+END Image;
+
+(* TRUE is certain: f, which has only the first variable, has no square as a
+   factor. For FALSE nothing is known. *)
+PROCEDURE HasNoSquare*(VAR r: Terms.Run; f: Term): BOOLEAN;
+VAR a: Dense.Poly; known: Residues; tries: INTEGER; good: BOOLEAN;
+BEGIN
+  good := FALSE; tries := 0; r.p := 60000000; known.product := 1;
+  IF f.power[0] < Dense.Size THEN WHILE ~good & (tries < 3) & (r.stop = 0) DO r.p := Modular.NextPrime(r.p); good := Image(r, f, known, a); INC(tries) END END  (* LIMITS.md#tries-that-only-cost-time *)
+RETURN good & (r.stop = 0)
+END HasNoSquare;
+
+(* ---- Numbers by a power of the prime ---- *)
+
+PROCEDURE ToLimbs(x: Cell.Number; VAR limbs: ARRAY OF INTEGER; count: INTEGER);          (* x >= 0 *)
+VAR i, k, low, bits, held: INTEGER; big: B.Integer; raw: BYTES;
+BEGIN
+  FOR i := 0 TO count - 1 DO limbs[i] := 0 END;
+  IF Cell.ToInteger(x, low) THEN i := 0; WHILE low > 0 DO limbs[i] := low MOD Base; low := low DIV Base; INC(i) END
+  ELSE
+    Cell.ToBig(x, big); ASSERT(B.ToBytes(big, raw) = B.Ok); k := 0; held := 0; bits := 0;
+    FOR i := LEN(raw) - 1 TO 0 BY -1 DO held := held + LSL(raw[i], bits); INC(bits, 8); IF bits >= Bits THEN limbs[k] := held MOD Base; held := held DIV Base; DEC(bits, Bits); INC(k) END END;
+    IF held > 0 THEN limbs[k] := held END
+  END
+END ToLimbs;
+
+PROCEDURE FromLimbs(limbs: ARRAY OF INTEGER; count: INTEGER; VAR x: Cell.Number);
+VAR i, k, held, bits, size: INTEGER; block: ARRAY MaxLimbs * 4 OF BYTE; raw: BYTES; big: B.Integer;  (* LIMITS.md#limbs-of-a-long-number *)
+BEGIN
+  WHILE (count > 0) & (limbs[ORD(count > 0) * (count - 1)] = 0) DO DEC(count) END;
+  IF count = 0 THEN Cell.FromInteger(0, x) ELSIF count = 1 THEN Cell.FromInteger(limbs[0], x) ELSIF count = 2 THEN Cell.FromInteger(limbs[1] * Base + limbs[0], x)
+  ELSE
+    size := (count * Bits + 7) DIV 8; k := size; held := 0; bits := 0; i := 0;            (* the lowest byte is the last *)
+    WHILE k > 0 DO
+      IF (bits < 8) & (i < count) THEN held := held + LSL(limbs[i], bits); INC(bits, Bits); INC(i) END;  (* LIMITS.md#limbs-of-a-long-number *)
+      DEC(k); block[k] := held MOD 256; held := held DIV 256; DEC(bits, 8)
+    END;
+    ASSERT(Managed.Freeze(block, size, raw) = 0); B.FromBytes(raw, big); Cell.FromBig(big, x)
+  END
+END FromLimbs;
+
+(* Count by m from now on. *)
+PROCEDURE SetModulus(VAR w: Lift; m: Cell.Number);
+VAR x, q, two: Cell.Number; i: INTEGER;
+BEGIN
+  w.modulus := m; w.limbs := (Cell.Bits(m) + 11) DIV Bits + 1; ASSERT(w.limbs <= w.step); ToLimbs(m, w.m, w.limbs);      (* 2^11 m < Base^limbs *)
+  w.inverse := 1; FOR i := 1 TO 5 DO w.inverse := w.inverse * ((2 - w.m[0] * w.inverse) MOD Base) MOD Base END; w.inverse := -w.inverse MOD Base;  (* LIMITS.md#limbs-of-a-long-number *)
+  Cell.FromInteger(2, two); Cell.Power(two, 2 * Bits * w.limbs, x); Cell.DivMod(x, m, q, x); ToLimbs(x, w.square, w.limbs)
+END SetModulus;
+
+PROCEDURE Carry(VAR w: Lift);  (* LIMITS.md#counts-of-the-method *)
+VAR i, carry, x: INTEGER;
+BEGIN carry := 0; FOR i := 0 TO 2 * w.limbs DO x := w.sum[i] + carry; w.sum[i] := x MOD Base; carry := x DIV Base END; ASSERT(carry = 0); w.pending := 0
+END Carry;
+
+(* sum := sum + the numbers at a, a + step ... times those at b, b - step ... *)
+PROCEDURE AddProducts(VAR w: Lift; mem: ARRAY OF INT32; a, b, count: INTEGER);
+VAR i, j, k, x, n: INTEGER;
+BEGIN
+  n := w.limbs;
+  FOR k := 1 TO count DO
+    IF w.pending + n > 1900 THEN Carry(w) END; INC(w.pending, n);  (* LIMITS.md#limbs-of-a-long-number *)
+    IF n = 1 THEN w.sum[0] := w.sum[0] + mem[a] * mem[b]
+    ELSE
+      FOR j := 0 TO n - 1 DO w.limb[j] := mem[b + j] END;                  (* on the heap every use follows the pointer again *)
+      FOR i := 0 TO n - 1 DO x := mem[a + i]; IF x # 0 THEN FOR j := 0 TO n - 1 DO w.sum[i + j] := w.sum[i + j] + x * w.limb[j] END END END
+    END;
+    INC(a, w.step); DEC(b, w.step)
+  END
+END AddProducts;
+
+(* The number at to := sum / Base^limbs by m (Montgomery). The sum becomes 0. *)
+PROCEDURE Settle(VAR w: Lift; VAR mem: ARRAY OF INT32; to: INTEGER);
+VAR i, j, n, q, x, carry: INTEGER; above: BOOLEAN;
+BEGIN
+  n := w.limbs; Carry(w);
+  FOR i := 0 TO n - 1 DO
+    q := w.sum[i] MOD Base * w.inverse MOD Base; FOR j := 0 TO n - 1 DO w.sum[i + j] := w.sum[i + j] + q * w.m[j] END;
+    w.sum[i + 1] := w.sum[i + 1] + w.sum[i] DIV Base; w.sum[i] := 0
+  END;
+  carry := 0; FOR i := n TO 2 * n DO x := w.sum[i] + carry; w.sum[i] := x MOD Base; carry := x DIV Base END;
+  j := n - 1; above := w.sum[2 * n] # 0; IF ~above THEN WHILE (j >= 0) & (w.sum[n + ABS(j)] = w.m[ABS(j)]) DO DEC(j) END; above := j < 0; IF ~above THEN above := w.sum[n + j] > w.m[j] END END;
+  carry := 0; FOR i := 0 TO n - 1 DO x := w.sum[n + i]; IF above THEN x := x - w.m[i] + carry; carry := x DIV Base; x := x MOD Base END; mem[to + i] := x; w.sum[n + i] := 0 END; w.sum[2 * n] := 0
+END Settle;
+
+(* to := a - b, or a + b, by m. *)
+PROCEDURE Sum(VAR w: Lift; VAR mem: ARRAY OF INT32; a, b: INTEGER; minus: BOOLEAN; to: INTEGER);
+VAR i, x, carry: INTEGER; fix: BOOLEAN;
+BEGIN
+  carry := 0;
+  FOR i := 0 TO w.limbs - 1 DO x := mem[a + i] + carry; IF minus THEN x := x - mem[b + i] ELSE x := x + mem[b + i] - w.m[i] END; w.limb[i] := x MOD Base; carry := x DIV Base END;
+  fix := carry < 0; carry := 0;                        (* below 0: add m *)
+  FOR i := 0 TO w.limbs - 1 DO x := w.limb[i]; IF fix THEN x := x + w.m[i] + carry; carry := x DIV Base; x := x MOD Base END; mem[to + i] := x END
+END Sum;
+
+(* ---- Polynomials by a power of the prime ---- *)
+
+PROCEDURE Room(VAR r: Terms.Run; VAR w: Lift; VAR mem: ARRAY OF INT32; count: INTEGER): INTEGER;          (* room for this number of coefficients *)
+VAR at: INTEGER;
+BEGIN at := 0; IF count * w.step > LEN(mem) - w.used THEN IF r.stop = 0 THEN r.stop := Modular.OutOfTerms END ELSE at := w.used; INC(w.used, count * w.step) END
+RETURN at
+END Room;
+
+PROCEDURE Work(VAR r: Terms.Run; w: Lift; products: INTEGER);
+BEGIN Modular.Spend(r, products * (w.limbs * w.limbs + 6) DIV 48 + 1)
+END Work;
+
+(* The numbers at a times Base^limbs, for one side of a product. *)
+PROCEDURE Prepare(VAR r: Terms.Run; VAR w: Lift; VAR mem: ARRAY OF INT32; a, count, to: INTEGER);
+VAR i, j, k, x: INTEGER;
+BEGIN
+  Work(r, w, 2 * count);
+  FOR k := 0 TO count - 1 DO
+    FOR i := 0 TO w.limbs - 1 DO x := mem[a + k * w.step + i]; IF x # 0 THEN FOR j := 0 TO w.limbs - 1 DO w.sum[i + j] := w.sum[i + j] + x * w.square[j] END END END; Settle(w, mem, to + k * w.step)
+  END
+END Prepare;
+
+(* The first count coefficients of a b, for as many coefficients of a and b. *)
+PROCEDURE Multiply(VAR r: Terms.Run; VAR w: Lift; VAR mem: ARRAY OF INT32; a, na, b, nb, count, to: INTEGER);
+VAR k, i, first, last, side, saved: INTEGER;
+BEGIN
+  saved := w.used; side := Room(r, w, mem, nb);
+  IF r.stop = 0 THEN
+    Prepare(r, w, mem, b, nb, side); Work(r, w, na * nb + count);
+    FOR k := 0 TO count - 1 DO
+      first := k - nb + 1; IF first < 0 THEN first := 0 END; last := k; IF last > na - 1 THEN last := na - 1 END;
+      AddProducts(w, mem, a + first * w.step, side + (k - first) * w.step, last - first + 1); Settle(w, mem, to + k * w.step)
+    END
+  END;
+  w.used := saved
+END Multiply;
+
+(* The quotient and the remainder of a, with na coefficients, by g, which has
+   the first coefficient 1 at degree d. *)
+PROCEDURE Divide(VAR r: Terms.Run; VAR w: Lift; VAR mem: ARRAY OF INT32; a, na, g, d, quotient, rest: INTEGER);
+VAR k, j, last, top, side, saved: INTEGER;
+BEGIN
+  saved := w.used; side := Room(r, w, mem, d + 1); top := na - 1 - d;
+  IF r.stop = 0 THEN
+    Prepare(r, w, mem, g, d + 1, side); IF top >= 0 THEN Work(r, w, (top + 1) * d + na) END;
+    FOR k := top TO 0 BY -1 DO
+      last := k + d; IF last > top THEN last := top END; AddProducts(w, mem, quotient + (k + 1) * w.step, side + (d - 1) * w.step, last - k);
+      Settle(w, mem, quotient + k * w.step); Sum(w, mem, a + (k + d) * w.step, quotient + k * w.step, TRUE, quotient + k * w.step)
+    END;
+    FOR k := 0 TO d - 1 DO
+      last := k; IF last > top THEN last := top END; AddProducts(w, mem, quotient, side + k * w.step, last + 1); Settle(w, mem, rest + k * w.step);
+      IF k < na THEN Sum(w, mem, a + k * w.step, rest + k * w.step, TRUE, rest + k * w.step) ELSE ASSERT(top < 0) END
+    END
+  END;
+  w.used := saved
+END Divide;
+
+PROCEDURE SumAll(VAR w: Lift; VAR mem: ARRAY OF INT32; a, b, count: INTEGER; minus: BOOLEAN; to: INTEGER);
+VAR k: INTEGER;
+BEGIN FOR k := 0 TO count - 1 DO Sum(w, mem, a + k * w.step, b + k * w.step, minus, to + k * w.step) END
+END SumAll;
+
+(* Put a number from 0 to m - 1 into memory. *)
+PROCEDURE Put(VAR w: Lift; VAR mem: ARRAY OF INT32; x: Cell.Number; to: INTEGER);
+VAR i: INTEGER;
+BEGIN ToLimbs(x, w.limb, w.limbs); FOR i := 0 TO w.limbs - 1 DO mem[to + i] := w.limb[i] END
+END Put;
+
+(* The numbers at a by w.m, which low.m divides, divided by it: by low.m, from the lowest limb on. *)
+PROCEDURE Lower(VAR r: Terms.Run; w, low: Lift; VAR mem: ARRAY OF INT32; a, count: INTEGER);
+VAR k, i, j, at, digit, carry, x: INTEGER; rest: ARRAY MaxLimbs OF INTEGER;
+BEGIN
+  Work(r, low, count);
+  FOR k := 0 TO count - 1 DO
+    at := a + k * w.step; FOR i := 0 TO low.limbs - 1 DO rest[i] := mem[at + i] END; carry := 0;
+    FOR i := 0 TO low.limbs - 1 DO                     (* rest + digit m ends with a 0 more: these are the digits of minus the quotient *)
+      digit := rest[i] MOD Base * low.inverse MOD Base; FOR j := i TO low.limbs - 1 DO rest[j] := rest[j] + digit * low.m[j - i] END;
+      IF i + 1 < low.limbs THEN rest[i + 1] := rest[i + 1] + rest[i] DIV Base END; x := carry - digit; mem[at + i] := x MOD Base; carry := x DIV Base
+    END;
+    FOR i := low.limbs TO w.step - 1 DO mem[at + i] := 0 END
+  END
+END Lower;
+
+(* a := a + by b, or a - by b, for the numbers at b by low.m and by = low.m, prepared. *)
+PROCEDURE Extend(VAR r: Terms.Run; VAR w: Lift; low: Lift; VAR mem: ARRAY OF INT32; a, b, count, by: INTEGER; minus: BOOLEAN);
+VAR k, i: INTEGER;
+BEGIN
+  Work(r, w, count);
+  FOR k := 0 TO count - 1 DO
+    FOR i := low.limbs TO w.step - 1 DO mem[b + k * w.step + i] := 0 END; AddProducts(w, mem, b + k * w.step, by, 1); Settle(w, mem, b + k * w.step); Sum(w, mem, a + k * w.step, b + k * w.step, minus, a + k * w.step)
+  END
+END Extend;
+
+(* From low.m to w.m, which divides its square: f is g h, both with first
+   coefficient 1. An error is a multiple of low.m, so what is done with it needs only
+   half of the limbs. The last time, s and t are not needed any more. *)
+PROCEDURE Raise(VAR r: Terms.Run; VAR w, low: Lift; VAR mem: ARRAY OF INT32; n: Node; f: INTEGER; last: BOOLEAN);
+VAR saved, d, e, by, x, y, g, h, z: INTEGER;
+
+  PROCEDURE Copy(from, to, count: INTEGER);
+  VAR i: INTEGER;
+  BEGIN FOR i := 0 TO count * w.step - 1 DO mem[to + i] := mem[from + i] END
+  END Copy;
+
+  (* x := e s MOD h and y := e t + (e s DIV h) g, by low.m: then x g + y h = e *)
+  PROCEDURE Solve;
+  VAR product, q: INTEGER;
+  BEGIN
+    low.used := w.used; product := Room(r, low, mem, d + n.dh); q := Room(r, low, mem, d);
+    Multiply(r, low, mem, e, d, n.s, n.dh, d + n.dh - 1, product); Divide(r, low, mem, product, d + n.dh - 1, h, n.dh, q, x);
+    Multiply(r, low, mem, e, d, n.t, n.dg, n.dg, y); Multiply(r, low, mem, q, d - 1, g, n.dg + 1, n.dg, product); IF r.stop = 0 THEN SumAll(low, mem, y, product, n.dg, FALSE, y) END
+  END Solve;
+
+BEGIN
+  saved := w.used; d := n.dg + n.dh; e := Room(r, w, mem, d + 1); z := Room(r, w, mem, d + 1); x := Room(r, w, mem, n.dh); y := Room(r, w, mem, n.dg); g := Room(r, w, mem, n.dg + 1); h := Room(r, w, mem, n.dh + 1); by := Room(r, w, mem, 2);
+  IF r.stop = 0 THEN
+    Copy(n.g, g, n.dg + 1); Copy(n.h, h, n.dh + 1); Put(w, mem, low.modulus, by); Prepare(r, w, mem, by, 1, by);
+    Multiply(r, w, mem, n.g, n.dg + 1, n.h, n.dh + 1, d, e); SumAll(w, mem, f, e, d, TRUE, e); Lower(r, w, low, mem, e, d); Solve;                 (* e = (f - g h) / low.m *)
+    IF r.stop = 0 THEN Extend(r, w, low, mem, n.h, x, n.dh, by, FALSE); Extend(r, w, low, mem, n.g, y, n.dg, by, FALSE) END;
+    IF ~last THEN                                      (* e = (s g + t h - 1) / low.m *)
+      Multiply(r, w, mem, n.g, n.dg + 1, n.s, n.dh, d, e); Multiply(r, w, mem, n.h, n.dh + 1, n.t, n.dg, d, z); 
+      IF r.stop = 0 THEN SumAll(w, mem, e, z, d, FALSE, e); Copy(n.g + n.dg * w.step, z, 1); Sum(w, mem, e, z, TRUE, e); Lower(r, w, low, mem, e, d) END;
+      Solve; IF r.stop = 0 THEN Extend(r, w, low, mem, n.s, x, n.dh, by, TRUE); Extend(r, w, low, mem, n.t, y, n.dg, by, TRUE) END
+    END
+  END;
+  w.used := saved
+END Raise;
+
+(* ---- The tree ---- *)
+
+(* The node for the factors from low to high - 1, at least two of them. *)
+PROCEDURE Grow(VAR r: Terms.Run; VAR w: Lift; VAR mem: ARRAY OF INT32; pieces: Dense.Pieces; start: ARRAY OF INTEGER; VAR tree: Tree; low, high: INTEGER): INTEGER;
+VAR at, middle: INTEGER;
+
+  PROCEDURE All(low, high: INTEGER; VAR a: Dense.Poly);      (* the product of these factors *)
+  VAR i, k: INTEGER; b, c: Dense.Poly;
+  BEGIN a.degree := 0; a.c[0] := 1; FOR i := low TO high - 1 DO b.degree := pieces.degree[i]; FOR k := 0 TO b.degree - 1 DO b.c[k] := pieces.c[start[i] + k] END; b.c[b.degree] := 1; Dense.Product(r, a, b, c); Dense.Copy(c, a) END
+  END All;
+
+  PROCEDURE Put(a: Dense.Poly; count: INTEGER): INTEGER;
+  VAR to, i: INTEGER;
+  BEGIN to := Room(r, w, mem, count); IF r.stop = 0 THEN FOR i := 0 TO count * w.step - 1 DO mem[to + i] := 0 END; FOR i := 0 TO a.degree DO mem[to + i * w.step] := a.c[i] END END
+  RETURN to
+  END Put;
+
+  PROCEDURE Fill(VAR n: Node);
+  VAR g, h, s, t: Dense.Poly;
+  BEGIN
+    All(low, middle, g); All(middle, high, h); Dense.Bezout(r, g, h, s, t); n.low := low; n.high := high; n.left := -1; n.right := -1; n.dg := g.degree; n.dh := h.degree;
+    n.g := Put(g, g.degree + 1); n.h := Put(h, h.degree + 1); n.s := Put(s, h.degree); n.t := Put(t, g.degree)
+  END Fill;
+
+BEGIN
+  at := tree.count; INC(tree.count); middle := (low + high) DIV 2; Fill(tree.node[at]);
+  IF (middle - low > 1) & (r.stop = 0) THEN tree.node[at].left := Grow(r, w, mem, pieces, start, tree, low, middle) END;
+  IF (high - middle > 1) & (r.stop = 0) THEN tree.node[at].right := Grow(r, w, mem, pieces, start, tree, middle, high) END
+RETURN at
+END Grow;
+
+(* f by m, with first coefficient 1. *)
+PROCEDURE Target(VAR r: Terms.Run; VAR w: Lift; VAR mem: ARRAY OF INT32; f: Term; to: INTEGER);
+VAR t: Term; x, q, inverse, part, two: Cell.Number; i: INTEGER;
+BEGIN
+  Cell.FromInteger(Modular.Inverse(Cell.Residue(f.c, r.p), r.p), inverse); Cell.FromInteger(2, two); part := inverse;           (* Newton: right by p, p^2, p^4 ... *)
+  REPEAT inverse := part; Cell.Multiply(f.c, inverse, x); Cell.Subtract(two, x, x); Cell.Multiply(inverse, x, x); Cell.DivMod(x, w.modulus, q, part) UNTIL Cell.Order(part, inverse) = 0;
+  FOR i := 0 TO (f.power[0] + 1) * w.step - 1 DO mem[to + i] := 0 END; t := f;
+  WHILE t # NIL DO x := t.c; IF ~Cell.IsOne(inverse) THEN Cell.Multiply(x, inverse, x) END; IF Cell.Sign(x) < 0 THEN Cell.Add(x, w.modulus, x) END;
+    IF (Cell.Sign(x) < 0) OR (Cell.Order(x, w.modulus) >= 0) THEN Cell.DivMod(x, w.modulus, q, x) END; Put(w, mem, x, to + t.power[0] * w.step); t := t.next END
+END Target;
+
+PROCEDURE RaiseAll(VAR r: Terms.Run; VAR w, low: Lift; VAR mem: ARRAY OF INT32; tree: Tree; at, f: INTEGER; last: BOOLEAN);
+BEGIN
+  IF (at >= 0) & (r.stop = 0) THEN Raise(r, w, low, mem, tree.node[at], f, last); RaiseAll(r, w, low, mem, tree, tree.node[at].left, tree.node[at].g, last); RaiseAll(r, w, low, mem, tree, tree.node[at].right, tree.node[at].h, last) END
+END RaiseAll;
+
+(* ---- Putting factors together ---- *)
+
+(* The number at this place, or m minus it if that is less and negative then, in
+   w.limb; how many limbs count. *)
+PROCEDURE Centred(VAR w: Lift; mem: ARRAY OF INT32; at: INTEGER; VAR negative: BOOLEAN): INTEGER;
+VAR i, x, carry, count: INTEGER;
+BEGIN
+  carry := 0; negative := FALSE; count := 0; i := w.limbs;
+  WHILE i > 0 DO                                       (* compare 2 x with m, from the top *)
+    DEC(i); carry := carry * Base + w.m[i] - 2 * mem[at + i]; IF ABS(carry) > 2 THEN negative := carry < 0; i := 0 END  (* LIMITS.md#counts-of-the-method *)
+  END;
+  carry := 0;
+  FOR i := 0 TO w.limbs - 1 DO x := mem[at + i]; IF negative THEN x := w.m[i] - x + carry; carry := x DIV Base; x := x MOD Base END; w.limb[i] := x; IF x # 0 THEN count := i + 1 END END
+RETURN count
+END Centred;
+
+(* Find the products of factors that divide f, the smallest number of them
+   first. Factor i starts at place[i], f by m with first coefficient 1 at whole,
+   and can says which degrees a divisor can have. *)
+PROCEDURE Combine(VAR r: Terms.Run; VAR w: Lift; VAR mem: ARRAY OF INT32; VAR f: Term; whole, count: INTEGER; place, degree: ARRAY OF INTEGER; can: ARRAY OF BOOLEAN; VAR parts: Parts);  (* LIMITS.md#counts-of-the-method *)
+VAR size, i, k, limit, total, x: INTEGER; found: BOOLEAN; pick, left, part, sum, height: ARRAY MaxPieces + 1 OF INTEGER;
+  n: INTEGER; lead, sizes: Cell.Number;                (* of what is left of f: the degree, the first coefficient, the sum of the sizes of all; f is NIL when anything is gone *)
+  test: ARRAY 3 OF RECORD                              (* at 0, 1 and -1 *)
+    value: Cell.Number;                                (* of f, times lead *)
+    of, product, ready: INTEGER                        (* the places of the values of the factors, times Base^limbs, and of lead times those of the first 0, 1 ... picked; ready of these are right *)
+  END;
+
+  (* The number at this place as a part of Whole for m, rounded: four limbs are more than a REAL holds. *)
+  PROCEDURE Part(at: INTEGER): INTEGER;
+  VAR top, i: INTEGER; x, y: REAL;
+  BEGIN
+    top := w.limbs - 1; WHILE w.m[top] = 0 DO DEC(top) END; x := 0.0; y := 0.0; i := top - 3; IF i < 0 THEN i := 0 END;
+    WHILE i <= top DO x := x / FLT(Base) + FLT(mem[at + i]); y := y / FLT(Base) + FLT(w.m[i]); INC(i) END
+  RETURN FLOOR(x / y * FLT(Whole))
+  END Part;
+
+  (* Lead is new. For the factors: lead times the sum of the roots. *)
+  PROCEDURE SetLead;
+  VAR i, by: INTEGER; c, q: Cell.Number;
+  BEGIN
+    Cell.DivMod(lead, w.modulus, q, c); FOR i := 0 TO 2 DO Put(w, mem, c, test[i].product) END; by := Room(r, w, mem, 2);
+    IF r.stop = 0 THEN
+      Prepare(r, w, mem, test[0].product, 1, by); Work(r, w, count);
+      FOR i := 0 TO count - 1 DO AddProducts(w, mem, place[left[i]] + (degree[left[i]] - 1) * w.step, by, 1); Settle(w, mem, by + w.step); part[left[i]] := Part(by + w.step) END
+    END;
+    DEC(w.used, 2 * w.step)
+  END SetLead;
+
+  PROCEDURE Start;
+  VAR i, k, at: INTEGER;
+  BEGIN
+    FOR k := 0 TO 2 DO test[k].of := Room(r, w, mem, count); test[k].product := Room(r, w, mem, count + 1) END;
+    IF r.stop = 0 THEN
+      FOR i := 0 TO count - 1 DO
+        left[i] := i; FOR k := 0 TO 2 DO FOR at := 0 TO w.step - 1 DO mem[test[k].of + i * w.step + at] := 0 END END; Sum(w, mem, test[0].of + i * w.step, place[i], FALSE, test[0].of + i * w.step);
+        FOR k := degree[i] TO 0 BY -1 DO at := test[1].of + i * w.step; Sum(w, mem, at, place[i] + k * w.step, FALSE, at); at := test[2].of + i * w.step; Sum(w, mem, place[i] + k * w.step, at, TRUE, at) END
+      END;
+      FOR k := 0 TO 2 DO Prepare(r, w, mem, test[k].of, count, test[k].of) END
+    END
+  END Start;
+
+  (* What the tests need of what is left of f. No root is above twice sizes by lead (Cauchy). *)
+  PROCEDURE Measure;
+  VAR i, k, at, by, close: INTEGER; q, x: Cell.Number; negative: BOOLEAN;
+  BEGIN
+    SetLead; at := Room(r, w, mem, 4); by := at + 3 * w.step;
+    IF r.stop = 0 THEN
+      FOR i := 0 TO 3 * w.step - 1 DO mem[at + i] := 0 END; Prepare(r, w, mem, test[0].product, 1, by); Sum(w, mem, at, whole, FALSE, at); Work(r, w, n);
+      FOR k := n TO 0 BY -1 DO Sum(w, mem, at + w.step, whole + k * w.step, FALSE, at + w.step); Sum(w, mem, whole + k * w.step, at + 2 * w.step, TRUE, at + 2 * w.step) END;
+      FOR i := 0 TO 2 DO
+        AddProducts(w, mem, at + i * w.step, by, 1); Settle(w, mem, at + i * w.step); k := Centred(w, mem, at + i * w.step, negative); FromLimbs(w.limb, k, x); IF negative THEN Cell.Negate(x) END;
+        Cell.Multiply(x, lead, test[i].value); test[i].ready := 0
+      END
+    END;
+    DEC(w.used, 4 * w.step); Cell.FromInteger(2 * n, x); Cell.Multiply(sizes, x, x); Cell.FromInteger(Whole, q); Cell.Multiply(x, q, x); Cell.DivMod(x, w.modulus, q, x);
+    limit := Whole; IF Cell.ToInteger(q, close) THEN IF close < Whole - 1000 THEN limit := close + 1000 END END
+  END Measure;
+
+  (* Lead times the value of a divisor must divide lead times that of f. No sum
+     of coefficients of a divisor is above m / 2, so the values by m are enough. *)
+  PROCEDURE Fits(k: INTEGER): BOOLEAN;
+  VAR i, at, limbs: INTEGER; x, q: Cell.Number; good, negative: BOOLEAN;
+  BEGIN
+    good := Cell.Sign(test[k].value) = 0;
+    IF ~good THEN
+      FOR i := test[k].ready TO size - 1 DO at := test[k].product + i * w.step; AddProducts(w, mem, at, test[k].of + left[pick[i]] * w.step, 1); Settle(w, mem, at + w.step) END;
+      Work(r, w, size - test[k].ready); test[k].ready := size; limbs := Centred(w, mem, test[k].product + size * w.step, negative);
+      IF (limbs > 0) & ((limbs - 1) * Bits <= Cell.Bits(test[k].value)) THEN FromLimbs(w.limb, limbs, x); Cell.DivMod(test[k].value, x, q, x); good := Cell.Sign(x) = 0 END
+    END
+  RETURN good
+  END Fits;
+
+  (* The sum of the sizes of the coefficients of factor times the polynomial at a. *)
+  PROCEDURE Size(a, degree: INTEGER; factor: Cell.Number; VAR sum: Cell.Number);
+  VAR i, k, by, limbs, carry: INTEGER; x, q: Cell.Number; negative: BOOLEAN; all: ARRAY MaxLimbs + 1 OF INTEGER;
+  BEGIN
+    by := Room(r, w, mem, 2); Cell.FromInteger(0, sum);
+    IF r.stop = 0 THEN
+      Cell.DivMod(factor, w.modulus, q, x); Put(w, mem, x, by); Prepare(r, w, mem, by, 1, by); Work(r, w, degree);
+      FOR k := 0 TO degree DO
+        AddProducts(w, mem, a + k * w.step, by, 1); Settle(w, mem, by + w.step); limbs := Centred(w, mem, by + w.step, negative); FOR i := 0 TO limbs - 1 DO all[i] := all[i] + w.limb[i] END
+      END;
+      carry := 0; FOR i := 0 TO w.limbs DO carry := carry + all[i]; all[i] := carry MOD Base; carry := carry DIV Base END; FromLimbs(all, w.limbs + 1, sum)
+    END;
+    DEC(w.used, 2 * w.step)
+  END Size;
+
+  (* Factor times the polynomial at a, with coefficients between -m/2 and m/2. *)
+  PROCEDURE ToTerms(a, degree: INTEGER; factor: Cell.Number): Term;
+  VAR k, by, limbs: INTEGER; t, first: Term; x, q: Cell.Number; negative: BOOLEAN;
+  BEGIN
+    first := NIL; by := Room(r, w, mem, 2); IF r.stop = 0 THEN Cell.DivMod(factor, w.modulus, q, x); Put(w, mem, x, by); Prepare(r, w, mem, by, 1, by); Work(r, w, degree) END;
+    FOR k := 0 TO degree DO
+      IF r.stop = 0 THEN
+        AddProducts(w, mem, a + k * w.step, by, 1); Settle(w, mem, by + w.step); limbs := Centred(w, mem, by + w.step, negative);
+        IF limbs > 0 THEN FromLimbs(w.limb, limbs, x); IF negative THEN Cell.Negate(x) END; t := Terms.FromCell(r, x); IF t # NIL THEN t.power[0] := k; t.next := first; first := t END END
+      END
+    END;
+    DEC(w.used, 2 * w.step)
+  RETURN first
+  END ToTerms;
+
+  PROCEDURE SizeOf(t: Term; VAR sum: Cell.Number);
+  VAR x: Cell.Number;
+  BEGIN Cell.FromInteger(0, sum); WHILE t # NIL DO x := t.c; IF Cell.Sign(x) < 0 THEN Cell.Negate(x) END; Cell.Add(sum, x, sum); t := t.next END
+  END SizeOf;
+
+  (* If the choice divides what is left of f, the quotient is left. Both are found by m. Their
+     product is right by m, and if the sums of the sizes of their coefficients, multiplied, are below m / 2,
+     as they are for a divisor, then it is right. *)
+  PROCEDURE Try(): BOOLEAN;
+  VAR saved, a, b, c, d, i, h, high: INTEGER; first: Term; rest, two, own, other: Cell.Number; good: BOOLEAN;
+  BEGIN
+    saved := w.used; good := FALSE; first := NIL; a := Room(r, w, mem, total + 1); b := Room(r, w, mem, total + 1); h := Room(r, w, mem, n - total + 1);
+    IF r.stop = 0 THEN
+      high := degree[left[pick[0]]]; FOR i := 0 TO (high + 1) * w.step - 1 DO mem[a + i] := mem[place[left[pick[0]]] + i] END;
+      FOR i := 1 TO size - 1 DO d := degree[left[pick[i]]]; Multiply(r, w, mem, a, high + 1, place[left[pick[i]]], d + 1, high + d + 1, b); INC(high, d); c := a; a := b; b := c END;
+      first := ToTerms(a, total, lead); Terms.MakePrimitive(r, first);
+      IF r.stop = 0 THEN
+        Cell.Divide(lead, first.c, rest); SizeOf(first, own); Divide(r, w, mem, whole, n + 1, a, total, h, b); Size(h, n - total, rest, other);
+        Cell.FromInteger(2, two); Cell.Multiply(own, two, own); Cell.Multiply(own, other, own); good := (r.stop = 0) & (Cell.Order(own, w.modulus) < 0)
+      END;
+      IF good THEN Add(r, parts, first, 1); first := NIL; Terms.Free(r, f); lead := rest; n := n - total; sizes := other; FOR i := 0 TO (n + 1) * w.step - 1 DO mem[whole + i] := mem[h + i] END END
+    END;
+    Terms.Free(r, first); w.used := saved
+  RETURN good
+  END Try;
+
+BEGIN
+  n := f.power[0]; lead := f.c; SizeOf(f, sizes); Start; size := 1; IF r.stop = 0 THEN Measure END;
+  WHILE (r.stop = 0) & (2 * size <= count) DO
+    FOR i := 0 TO size - 1 DO pick[i] := i END; found := FALSE; k := 0; FOR i := 0 TO 2 DO test[i].ready := 0 END;
+    WHILE (r.stop = 0) & ~found & (k >= 0) DO
+      WHILE k < size DO sum[k + 1] := (sum[k] + part[left[pick[k]]]) MOD Whole; height[k + 1] := height[k] + degree[left[pick[k]]]; INC(k) END;
+      x := sum[size]; total := height[size]; Modular.Spend(r, 1);
+      IF can[total] & ((x <= limit) OR (x >= Whole - limit)) THEN IF Fits(0) & Fits(1) & Fits(2) THEN found := Try() END END;
+      IF found THEN
+        k := 0; FOR i := 0 TO count - 1 DO IF (k < size) & (pick[ORD(k < size) * k] = i) THEN INC(k) ELSE left[i - k] := left[i] END END; DEC(count, size); IF 2 * size <= count THEN Measure END
+      ELSE                                             (* the next choice: only what follows k changes *)
+        k := size - 1; WHILE (k >= 0) & (pick[ABS(k)] = count - size + k) DO DEC(k) END;
+        IF k >= 0 THEN INC(pick[k]); FOR i := k + 1 TO size - 1 DO pick[i] := pick[i - 1] + 1 END; FOR i := 0 TO 2 DO IF test[i].ready > k THEN test[i].ready := k END END END
+      END
+    END;
+    IF ~found THEN INC(size) END
+  END;
+  IF (f = NIL) & (r.stop = 0) THEN f := ToTerms(whole, n, lead) END; Add(r, parts, f, 1); f := NIL
+END Combine;
+
+(* ---- Everything ---- *)
+
+(* The irreducible factors of f, which has only the first variable, no square
+   as a factor, and coefficients without a common divisor. F is used up. FALSE
+   says that f is too large for this module, and nothing has changed. *)
+PROCEDURE Factor*(VAR r: Terms.Run; VAR f: Term; bits: INTEGER; VAR parts: Parts): BOOLEAN;
+VAR n, i, k, p, best, count, tries, exponent, step: INTEGER; a: Dense.Poly; known: Residues; rows, good: Dense.Rows; pieces, fewest: Dense.Pieces; can: ARRAY Dense.Size OF BOOLEAN; more, fits: BOOLEAN;
+  tree: Tree; memory: Memory; large: Large; start, place: ARRAY MaxPieces OF INTEGER; m, prime: Cell.Number; plan: ARRAY 64 OF INTEGER;  (* LIMITS.md#whole-numbers-in-64-bits *)
+
+  (* Leave only the degrees that sums of these can have. TRUE if any is left between 0 and n. *)
+  PROCEDURE Cut(): BOOLEAN;
+  VAR reach: ARRAY Dense.Size OF BOOLEAN; i, k, d, c: INTEGER; more: BOOLEAN;
+  BEGIN
+    reach[0] := TRUE; more := FALSE;
+    FOR i := 0 TO pieces.count - 1 DO d := pieces.each[i]; c := pieces.degree[i] DIV d; WHILE c > 0 DO FOR k := n TO d BY -1 DO reach[k] := reach[k] OR reach[k - d] END; DEC(c) END END;
+    FOR k := 0 TO n DO can[k] := can[k] & reach[k]; more := more OR can[k] & (k > 0) & (k < n) END
+  RETURN more
+  END Cut;
+
+  PROCEDURE Places(at: INTEGER);                       (* of the raised factors *)
+  VAR middle: INTEGER;
+  BEGIN
+    middle := (tree.node[at].low + tree.node[at].high) DIV 2;
+    IF tree.node[at].left >= 0 THEN Places(tree.node[at].left) ELSE place[tree.node[at].low] := tree.node[at].g END;
+    IF tree.node[at].right >= 0 THEN Places(tree.node[at].right) ELSE place[middle] := tree.node[at].h END
+  END Places;
+
+  PROCEDURE LiftAndCombine(VAR mem: ARRAY OF INT32);
+  VAR i, k, root, to, steps: INTEGER; w, low: Lift; m: Cell.Number;
+  BEGIN
+    w.step := step; k := 0; FOR i := 0 TO fewest.count - 1 DO start[i] := k; INC(k, fewest.degree[i]) END;
+    root := Grow(r, w, mem, fewest, start, tree, 0, fewest.count); to := Room(r, w, mem, n + 1);
+    steps := 0; k := exponent; WHILE k > 1 DO plan[steps] := k; INC(steps); k := (k + 1) DIV 2 END;
+    SetModulus(w, prime);
+    WHILE (steps > 0) & (r.stop = 0) DO DEC(steps); low := w; Cell.Power(prime, plan[steps], m); SetModulus(w, m); Target(r, w, mem, f, to); RaiseAll(r, w, low, mem, tree, root, to, steps = 0) END;
+    IF r.stop = 0 THEN Places(root); Combine(r, w, mem, f, to, fewest.count, place, fewest.degree, can, parts) END
+  END LiftAndCombine;
+
+  PROCEDURE Near;                                      (* without the heap, where every use of a number would follow a pointer *)
+  VAR store: ARRAY NearStore OF INT32;
+  BEGIN LiftAndCombine(store)
+  END Near;
+
+BEGIN
+  n := f.power[0]; fits := n < Dense.Size;
+  IF fits & (r.stop = 0) THEN
+    FOR i := 0 TO n DO can[i] := TRUE END; r.p := 2; known.product := 1; p := 0; best := Dense.Size; tries := 0; more := n > 1;
+    WHILE more & (r.stop = 0) & (tries < Primes) DO    (* the prime with the fewest factors *)
+      r.p := Modular.NextPrime(r.p);
+      IF r.p > LastPrime THEN IF p = 0 THEN r.stop := Modular.OutOfTerms ELSE tries := Primes END
+      ELSIF Image(r, f, known, a) THEN
+        INC(tries); Dense.MakeRows(r, a, rows); Dense.ByDegree(r, a, rows, pieces); count := 0;
+        IF r.stop = 0 THEN
+          FOR i := 0 TO pieces.count - 1 DO count := count + pieces.degree[i] DIV pieces.each[i] END; more := Cut();
+          IF more & (count < best) THEN best := count; p := r.p; fewest := pieces; Dense.FreeRows(good); good := rows; FOR i := 0 TO Dense.Size - 1 DO rows[i] := NIL END END
+        END
+      END
+    END;
+    Dense.FreeRows(rows);
+    IF (r.stop # 0) THEN Terms.Free(r, f)
+    ELSIF ~more THEN Add(r, parts, f, 1); f := NIL
+    ELSE
+      r.p := p; Cell.FromInteger(p, prime); exponent := 1; m := prime; WHILE (Cell.Bits(m) <= bits) OR (exponent = 1) DO Cell.Multiply(m, prime, m); INC(exponent) END;
+      step := (Cell.Bits(m) + 11) DIV Bits + 1; k := 1; i := 1; WHILE i < best DO i := 2 * i; INC(k) END;
+      k := (n + k + best) * (2 * k + 8) * step; fits := (step <= MaxLimbs) & (best <= MaxPieces) & (k < LargeStore);
+      IF fits THEN
+        Dense.Separate(r, n, good, fewest);
+        IF k <= NearStore THEN Near
+        ELSIF k <= Store THEN NEW(memory); IF memory = NIL THEN r.stop := Modular.OutOfMemory ELSE LiftAndCombine(memory.at); FREE(memory) END
+        ELSE NEW(large); IF large = NIL THEN r.stop := Modular.OutOfMemory ELSE LiftAndCombine(large.at); FREE(large) END
+        END; Terms.Free(r, f)
+      END
+    END;
+    Dense.FreeRows(good)
+  END
+RETURN fits
+END Factor;
+END Numbers.Internal.Single.

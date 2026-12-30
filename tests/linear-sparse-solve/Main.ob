@@ -1,0 +1,216 @@
+MODULE Main;
+(* Sparse systems, by factors and by steps. Most have answers that are known
+   exactly, so the errors that are claimed can be held against the true ones. *)
+IMPORT SYSTEM, M := Numbers.Matrix, S := Numbers.Sparse, L := Numbers.Linear, Spectrum := Numbers.Spectrum, Wide := Numbers.Internal.Wide, Text;
+
+CONST Infinity = SYSTEM.VAL(REAL, SYSTEM.VAL(UINT64, 7FF0000000000000H)); NaN = SYSTEM.VAL(REAL, SYSTEM.VAL(UINT64, 7FF8000000000000H));
+
+VAR errorAt: INTEGER; seed: INTEGER;
+
+PROCEDURE Random(limit: INTEGER): INTEGER;
+BEGIN seed := (seed * 1103515245 + 12345) MOD 2147483648
+RETURN seed DIV 65536 MOD limit
+END Random;
+
+PROCEDURE Power(n: INTEGER): REAL;
+VAR x: REAL;
+BEGIN x := 1.0; PACK(x, n)
+RETURN x
+END Power;
+
+(* Whole numbers, so that a * x has no rounding *)
+PROCEDURE Whole(n, columns: INTEGER; VAR x: M.Matrix);
+VAR i, j: INTEGER;
+BEGIN M.Zero(n, columns, x); FOR i := 0 TO n - 1 DO FOR j := 0 TO columns - 1 DO M.Set(x, i, j, FLT(1 + Random(100))) END END END Whole;
+
+PROCEDURE Larger(x, y: REAL): REAL;
+BEGIN IF y > x THEN x := y END
+RETURN x
+END Larger;
+
+PROCEDURE Full(a: M.Matrix): BOOLEAN;   (* is no row made of the others? *)
+VAR rank: INTEGER;
+BEGIN ASSERT(Spectrum.Rank(a, rank) = M.Ok)
+RETURN rank = M.Rows(a)
+END Full;
+
+(* The largest distance between a column of x and that of exact, as a part of the
+   largest element there *)
+PROCEDURE Error(x, exact: M.Matrix): REAL;
+VAR i, j: INTEGER; worst, far, most: REAL;
+BEGIN
+  worst := 0.0;
+  FOR j := 0 TO M.Columns(x) - 1 DO
+    far := 0.0; most := 0.0; FOR i := 0 TO M.Rows(x) - 1 DO far := Larger(far, ABS(M.Get(x, i, j) - M.Get(exact, i, j))); most := Larger(most, ABS(M.Get(x, i, j))) END;
+    IF far > 0.0 THEN worst := Larger(worst, far / most) END
+  END
+RETURN worst
+END Error;
+
+(* As Error, for the exact answer "threefold" / 3, which no REAL holds. It is
+   measured with 32 digits. *)
+PROCEDURE Thirds(x, threefold: M.Matrix): REAL;
+VAR i, j: INTEGER; worst, far, most: REAL; d: Wide.Real;
+BEGIN
+  worst := 0.0;
+  FOR j := 0 TO M.Columns(x) - 1 DO
+    far := 0.0; most := 0.0;
+    FOR i := 0 TO M.Rows(x) - 1 DO Wide.Product(3.0, M.Get(x, i, j), d); Wide.AddReal(d, -M.Get(threefold, i, j), d); far := Larger(far, ABS(d.hi + d.lo) / 3.0); most := Larger(most, ABS(M.Get(x, i, j))) END;
+    IF far > 0.0 THEN worst := Larger(worst, far / most) END
+  END
+RETURN worst
+END Thirds;
+
+(* Solve must be right, and must not claim more than is true. *)
+PROCEDURE Solves(a: S.Matrix; exact: M.Matrix; most: REAL);
+VAR b: M.Matrix; more: S.Matrix; r: S.Answer; e: REAL;
+BEGIN
+  S.Multiply(a, exact, b); ASSERT(S.Solve(a, b, r) = S.Ok); e := Error(r.x, exact);
+  ASSERT(e <= r.error); ASSERT(r.error <= most); ASSERT(r.backward <= 1.0E-15); ASSERT((r.reason = S.Settled) & (r.fill >= S.Rows(a)));
+  (* the same with thirds, which have to be rounded *)
+  ASSERT(S.Combine(3.0, a, 0.0, a, more) = S.Ok); ASSERT(S.Solve(more, b, r) = S.Ok); ASSERT(Thirds(r.x, exact) <= r.error); ASSERT(r.error <= most)
+END Solves;
+
+PROCEDURE Steps(a: S.Matrix; exact: M.Matrix; most: REAL; known: BOOLEAN);
+VAR b: M.Matrix; r: S.Answer; e: REAL;
+BEGIN
+  S.Multiply(a, exact, b); ASSERT(S.Iterate(a, b, r) = S.Ok); e := Error(r.x, exact); ASSERT(e <= r.error); ASSERT(e <= most);
+  ASSERT(r.backward <= S.DefaultTolerance); ASSERT((r.error < Infinity) = known); ASSERT(r.reason = S.Reached)
+END Steps;
+
+PROCEDURE Parse(text: STRING; VAR a: S.Matrix);
+VAR f: M.Matrix;
+BEGIN ASSERT(M.Parse(text, f, errorAt) = M.Ok); ASSERT(S.FromDense(f, a) = S.Ok) END Parse;
+
+(* A plate with n by n points and the shift on the diagonal. With free edges only
+   the differences between neighbours count. *)
+PROCEDURE Plate(n: INTEGER; free: BOOLEAN; shift: REAL; VAR a: S.Matrix);
+VAR list: S.Triplets; i, j, p, ties: INTEGER;
+  PROCEDURE Tie(there: BOOLEAN; q: INTEGER);
+  BEGIN IF there THEN S.Add(list, p, q, -1.0); INC(ties) END END Tie;
+BEGIN
+  S.Start(n * n, n * n, list);
+  FOR i := 0 TO n - 1 DO FOR j := 0 TO n - 1 DO
+    p := i * n + j; ties := 0; Tie(i > 0, p - n); Tie(i < n - 1, p + n); Tie(j > 0, p - 1); Tie(j < n - 1, p + 1); IF ~free THEN ties := 4 END; S.Add(list, p, p, FLT(ties) + shift)
+  END END;
+  ASSERT(S.Finish(list, a) = S.Ok)
+END Plate;
+
+(* h with the edges b: the system of a least value under conditions. Its lower
+   right corner is empty. *)
+PROCEDURE Saddle(n, m: INTEGER; VAR a: S.Matrix);
+VAR list: S.Triplets; i, k, j: INTEGER;
+BEGIN
+  S.Start(n + m, n + m, list);
+  FOR i := 0 TO n - 1 DO S.Add(list, i, i, 2.0); IF i > 0 THEN S.Add(list, i, i - 1, -1.0); S.Add(list, i - 1, i, -1.0) END END;
+  FOR k := 0 TO m - 1 DO FOR i := 0 TO 2 DO j := (3 * k + i) MOD n; S.Add(list, n + k, j, FLT(i + 1)); S.Add(list, j, n + k, FLT(i + 1)) END END;
+  ASSERT(S.Finish(list, a) = S.Ok)
+END Saddle;
+
+(* Symmetric, but with eigenvalues of both signs *)
+PROCEDURE Indefinite;
+VAR a: S.Matrix; x, b: M.Matrix; r: S.Answer;
+BEGIN
+  Parse("0 1; 1 0", a); Whole(2, 3, x); Solves(a, x, 1.0E-15); Steps(a, x, 1.0E-15, FALSE);
+  Parse("0 1 0; 1 0 0; 0 0 -3", a); Whole(3, 1, x); Solves(a, x, 1.0E-15); Steps(a, x, 1.0E-15, FALSE);
+  Parse("0 2 1; 2 0 3; 1 3 0", a); Solves(a, x, 1.0E-14); Steps(a, x, 1.0E-14, FALSE);
+  Saddle(60, 20, a); Whole(80, 2, x); Solves(a, x, 1.0E-11); Steps(a, x, 1.0E-8, FALSE);
+  Saddle(3, 1, a); Whole(4, 1, x); Solves(a, x, 1.0E-13);
+  Plate(20, FALSE, -2.0, a); Whole(400, 1, x); S.Multiply(a, x, b); ASSERT(S.Solve(a, b, r) = S.Singular);         (* 2 is an eigenvalue of this plate *)
+  Plate(22, FALSE, -2.0, a); Whole(484, 1, x); Solves(a, x, 1.0E-10); Steps(a, x, 1.0E-9, FALSE) (* an eigenvalue may be nearer to 0 than any that comes to mind *)
+END Indefinite;
+
+(* Any pattern, against the solver for full matrices *)
+PROCEDURE Patterns;
+VAR list: S.Triplets; a: S.Matrix; f, x, b, y: M.Matrix; r, before: S.Answer; turn, n, k, status, full, solved, refused: INTEGER; bound: REAL;
+BEGIN
+  solved := 0; refused := 0; M.Zero(1, 1, x); Parse("4", a); ASSERT(S.Solve(a, x, before) = S.Ok);
+  FOR turn := 1 TO 150 DO
+    n := 1 + Random(25); S.Start(n, n, list); FOR k := 1 TO n + Random(n * n DIV 2 + n) DO S.Add(list, Random(n), Random(n), FLT(Random(9) - 4)) END; IF turn MOD 3 > 0 THEN FOR k := 0 TO n - 1 DO S.Add(list, k, (k + turn) MOD n, 1.0) END END; ASSERT(S.Finish(list, a) = S.Ok);
+    ASSERT(S.ToDense(a, f) = S.Ok); Whole(n, 1, x); S.Multiply(a, x, b); r := before; status := S.Solve(a, b, r); full := L.Solve(f, b, y);
+    IF status = S.Ok THEN INC(solved); ASSERT(full = M.Ok); ASSERT(Error(r.x, x) <= r.error); bound := r.error + 1.0E-12; ASSERT(Error(y, x) <= bound)
+    ELSE INC(refused); ASSERT(status = S.Singular); ASSERT((full = M.Singular) OR ~Full(f)); ASSERT(M.Equal(r.x, before.x) & (r.steps = before.steps)) END
+  END;
+  ASSERT((solved > 25) & (refused > 15))
+END Patterns;
+
+(* Rows, columns and their order as awkward as can be *)
+PROCEDURE Awkward;
+VAR list: S.Triplets; a: S.Matrix; x, y, b: M.Matrix; r: S.Answer; n, i, j: INTEGER;
+BEGIN
+  n := 200; Whole(n, 1, x);
+  S.Start(n, n, list); FOR i := 0 TO n - 1 DO S.Add(list, i, (7 * i + 3) MOD n, FLT(i + 1)) END; ASSERT(S.Finish(list, a) = S.Ok); Solves(a, x, 1.0E-15); (* a diagonal, permuted *)
+  S.Start(n, n, list); FOR i := 0 TO n - 1 DO S.Add(list, i, (7 * i + 3) MOD n, Power(5 * i - 500)) END; ASSERT(S.Finish(list, a) = S.Ok); Solves(a, x, 1.0E-15);
+  S.Start(n, n, list);                          (* row i has the unit 2^(5 i - 500) *)
+  FOR i := 0 TO n - 1 DO S.Add(list, i, i, 5.0 * Power(5 * i - 500)); S.Add(list, i, (i + 1) MOD n, -2.0 * Power(5 * i - 500)); S.Add(list, i, (i + 31) MOD n, Power(5 * i - 500)) END;
+  ASSERT(S.Finish(list, a) = S.Ok); Solves(a, x, 1.0E-14); Steps(a, x, 1.0E-10, TRUE);
+  M.Zero(n, 1, y); FOR i := 0 TO n - 1 DO M.SetItem(y, i, M.Item(x, i) * Power(300 - 3 * i)) END; (* and column i its own *)
+  S.Start(n, n, list); FOR i := 0 TO n - 1 DO S.Add(list, i, i, 5.0 * Power(3 * i - 300)); j := (i + 1) MOD n; S.Add(list, i, j, -2.0 * Power(3 * j - 300)) END; ASSERT(S.Finish(list, a) = S.Ok); Solves(a, y, 1.0E-14);
+  S.Start(n, n, list); FOR i := 0 TO n - 1 DO S.Add(list, i, i, 300.0); IF i > 0 THEN S.Add(list, 0, i, 1.0); S.Add(list, i, 0, 1.0) END END; ASSERT(S.Finish(list, a) = S.Ok);
+  S.Multiply(a, x, b); ASSERT(S.Solve(a, b, r) = S.Ok); ASSERT(r.fill <= 4 * n); (* an arrow: in the wrong order its factors are full *) Solves(a, x, 1.0E-14);
+  S.Start(70, 70, list); FOR i := 0 TO 69 DO FOR j := 0 TO 69 DO S.Add(list, i, j, FLT(Random(201) - 100)) END END; ASSERT(S.Finish(list, a) = S.Ok); Whole(70, 2, x); Solves(a, x, 1.0E-10) (* no zeros *)
+END Awkward;
+
+(* What cannot be solved says so *)
+PROCEDURE Limits;
+VAR list: S.Triplets; a: S.Matrix; b, x, e: M.Matrix; r: S.Answer; s: S.Solver; l: S.Limits; n, i, j, fill: INTEGER; total: REAL;
+BEGIN
+  n := 12; Whole(n * n, 1, x); r.steps := 77;
+  Plate(n, TRUE, 0.0, a); S.Multiply(a, x, b); ASSERT(S.Solve(a, b, r) = S.Singular); ASSERT(r.steps = 77); (* nothing holds the plate, though b has answers *)
+  ASSERT(S.Iterate(a, b, r) = S.Ok); ASSERT(r.error = Infinity); S.Multiply(a, r.x, e); M.Subtract(e, b, e); ASSERT(M.Largest(e) <= 1.0E-9); ASSERT(r.residual <= 1.0E-9);
+  M.Set(b, 0, 0, M.Get(b, 0, 0) + 100.0); ASSERT(S.Iterate(a, b, r) = S.NotSettled); ASSERT(r.residual > 0.1); ASSERT(r.error = Infinity); (* now it has none *)
+  S.Start(14, 14, list); FOR i := 0 TO 13 DO FOR j := 0 TO 13 DO S.Add(list, i, j, 1.0 / FLT(i + j + 1)) END END; ASSERT(S.Finish(list, a) = S.Ok); Whole(14, 1, x); S.Multiply(a, x, b); ASSERT(S.Solve(a, b, r) = S.Singular); (* only nearly singular *)
+  Parse("1 1; 1 1.00000095367431640625", a); Whole(2, 1, x); S.Multiply(a, x, b); ASSERT(S.Solve(a, b, r) = S.Ok); ASSERT((r.condition > 1.0E+6) & (r.condition < 1.0E+8));
+  (* a row or a column without elements *)
+  Parse("1 2 0; 0 0 0; 0 1 1", a); M.Zero(3, 1, b); ASSERT(S.Solve(a, b, r) = S.Singular); Parse("1 0 2; 0 0 1; 3 0 1", a); ASSERT(S.Solve(a, b, r) = S.Singular);
+  Parse("2 0 0; 0 0 0; 0 0 4", a); M.SetItem(b, 0, 6.0); M.SetItem(b, 2, 4.0); ASSERT(S.Iterate(a, b, r) = S.Ok); ASSERT((ABS(M.Item(r.x, 0) - 3.0) < 1.0E-11) & (M.Item(r.x, 1) = 0.0) & (ABS(M.Item(r.x, 2) - 1.0) < 1.0E-11) & (r.error = Infinity));
+  (* the limit for the factors *)
+  Plate(n, FALSE, 0.0, a); Whole(n * n, 1, x); S.Multiply(a, x, b); ASSERT(S.Prepare(a, s) = S.Ok); fill := s.fill; ASSERT(S.SolveWith(s, b, r) = S.Ok); ASSERT(r.fill = fill);
+  S.Defaults(l); l.fill := fill; ASSERT(S.PrepareWithin(a, l, s) = S.Ok); l.fill := fill - 1; ASSERT(S.PrepareWithin(a, l, s) = S.Unfinished); ASSERT(s.fill = fill); r.steps := 77; ASSERT(S.SolveWithin(a, b, l, r) = S.Unfinished); ASSERT(r.steps = 77);
+  l.fill := 0; ASSERT(S.PrepareWithin(a, l, s) = S.Unfinished); l.fill := -1; ASSERT(S.PrepareWithin(a, l, s) = S.Unfinished); ASSERT(Text.Find(S.Describe(S.Unfinished), "limits.fill") > 0);
+  S.Start(40, 40, list); FOR i := 0 TO 39 DO FOR j := 0 TO i DO S.Add(list, (i + 7) MOD 40, j, FLT(1 + Random(50))) END END; ASSERT(S.Finish(list, a) = S.Ok); (* no symmetry: seen while the factors grow *)
+  ASSERT(S.Prepare(a, s) = S.Ok); l.fill := s.fill; ASSERT(S.PrepareWithin(a, l, s) = S.Ok); DEC(l.fill); ASSERT(S.PrepareWithin(a, l, s) = S.Unfinished); l.fill := 0; ASSERT(S.PrepareWithin(a, l, s) = S.Unfinished);
+  (* too large to count on *)
+  S.Start(1200, 1200, list); FOR i := 0 TO 1199 DO FOR j := 0 TO 5 DO S.Add(list, i, Random(1200), 1.0); END; S.Add(list, i, i, 9.0) END; ASSERT(S.Finish(list, a) = S.Ok); S.Transpose(a, a);
+  l.fill := 40000; ASSERT(S.PrepareWithin(a, l, s) = S.Unfinished); Whole(1200, 1, x); Steps(a, x, 1.0E-10, TRUE);
+  total := 0.0; Parse("2", a); M.Zero(1, 1, b); M.SetItem(b, 0, NaN); ASSERT(S.Solve(a, b, r) = S.NotFinite); ASSERT(S.Iterate(a, b, r) = S.NotFinite); M.SetItem(b, 0, Infinity); ASSERT(S.Solve(a, b, r) = S.NotFinite);
+  S.Start(1, 1, list); S.Add(list, 0, 0, Power(-900)); ASSERT(S.Finish(list, a) = S.Ok); M.SetItem(b, 0, Power(900)); ASSERT(S.Solve(a, b, r) = S.TooLarge); ASSERT(S.Iterate(a, b, r) = S.TooLarge);
+  M.SetItem(b, 0, Power(50)); ASSERT(S.Solve(a, b, r) = S.Ok); ASSERT(M.Item(r.x, 0) = Power(950));
+  M.SetItem(b, 0, 0.0); ASSERT(S.Solve(a, b, r) = S.Ok); ASSERT((M.Item(r.x, 0) = 0.0) & (r.error = 0.0)); ASSERT(S.Iterate(a, b, r) = S.Ok); ASSERT((M.Item(r.x, 0) = 0.0) & (r.error = 0.0) & (r.steps = 0));
+  S.Start(0, 0, list); ASSERT(S.Finish(list, a) = S.Ok); M.Zero(0, 1, b); ASSERT(S.Solve(a, b, r) = S.Ok); ASSERT(M.Rows(r.x) = 0); ASSERT(S.Iterate(a, b, r) = S.Ok);
+  Parse("2 1; 1 3", a); M.Zero(2, 0, b); ASSERT(S.Solve(a, b, r) = S.Ok); ASSERT(M.Columns(r.x) = 0)
+END Limits;
+
+(* The numbers beside the answer of Iterate *)
+PROCEDURE Honest;
+VAR a: S.Matrix; x, b: M.Matrix; r: S.Answer; l: S.Limits; list: S.Triplets; n, i: INTEGER; e: REAL;
+BEGIN
+  Plate(30, FALSE, 0.0, a); Whole(900, 2, x); Steps(a, x, 1.0E-9, TRUE); S.Multiply(a, x, b);
+  r.tolerance := 1.0E-4; ASSERT(S.Iterate(a, b, r) = S.Ok); e := Error(r.x, x); ASSERT((e <= r.error) & (r.error < 0.1) & (r.backward <= 1.0E-4)); ASSERT(r.tolerance = 1.0E-4);
+  r.tolerance := 0.0; S.Defaults(l); l.steps := 5; ASSERT(S.IterateWithin(a, b, l, r) = S.Unfinished); ASSERT((r.reason = S.Limited) & (r.steps <= 10)); ASSERT(Error(r.x, x) <= r.error); ASSERT(M.Rows(r.x) = 900);
+  l.steps := 0; ASSERT(S.IterateWithin(a, b, l, r) = S.Unfinished); ASSERT((r.steps = 0) & (r.error = Infinity) & (M.Get(r.x, 0, 0) = 0.0));
+  l.steps := -1; ASSERT(S.IterateWithin(a, b, l, r) = S.Unfinished); ASSERT((r.steps = 0) & (r.error = Infinity));
+  Plate(12, TRUE, Power(-47), a); Whole(144, 1, x); S.Multiply(a, x, b); ASSERT(S.Iterate(a, b, r) = S.NotSettled); ASSERT((r.reason = S.Vague) & (r.error >= 0.1) & (r.error < Infinity) & (r.backward <= 1.0E-12)); ASSERT(Error(r.x, x) <= r.error); (* hardly held: the system fits, the answer need not *)
+  r.tolerance := -1.0; ASSERT(S.Iterate(a, b, r) = S.InvalidRange); r.tolerance := NaN; ASSERT(S.Iterate(a, b, r) = S.InvalidRange);
+  n := 900; S.Start(n, n, list);                (* not symmetric: a stream through a pipe *)
+  FOR i := 0 TO n - 1 DO S.Add(list, i, i, 3.0); IF i > 0 THEN S.Add(list, i, i - 1, -2.0) END; IF i < n - 1 THEN S.Add(list, i, i + 1, -1.0) END END; ASSERT(S.Finish(list, a) = S.Ok); Whole(n, 1, x); Steps(a, x, 1.0E-7, TRUE); Solves(a, x, 1.0E-12);
+  FOR n := 40 TO 400 BY 360 DO                  (* a ring with nothing on the diagonal *)
+    Whole(n, 1, x); S.Start(n, n, list); FOR i := 0 TO n - 1 DO S.Add(list, i, (i + 1) MOD n, 4.0); S.Add(list, i, (i + 5) MOD n, 1.0) END; ASSERT(S.Finish(list, a) = S.Ok); Solves(a, x, 1.0E-14);
+    IF n = 40 THEN Steps(a, x, 1.0E-9, FALSE) ELSE S.Multiply(a, x, b); r.tolerance := 0.0; ASSERT(S.Iterate(a, b, r) = S.NotSettled); ASSERT((r.reason = S.Stuck) & (r.error = Infinity)) END (* too much for the steps, which say so *)
+  END
+END Honest;
+
+(* The same factors for many sides, and a system of a useful size *)
+PROCEDURE Again;
+VAR a: S.Matrix; x, b: M.Matrix; s: S.Solver; r: S.Answer; k: INTEGER;
+BEGIN
+  Plate(40, FALSE, 0.0, a); ASSERT(S.Prepare(a, s) = S.Ok); ASSERT(s.fill < 80000);
+  FOR k := 1 TO 3 DO Whole(1600, k, x); S.Multiply(a, x, b); ASSERT(S.SolveWith(s, b, r) = S.Ok); ASSERT(Error(r.x, x) <= r.error); ASSERT(r.error <= 1.0E-12) END;
+  ASSERT(Text.Find(S.Report(r), "unknown") < 0); ASSERT(S.Iterate(a, x, r) = S.Ok); ASSERT(Text.Find(S.Report(r), "condition: unknown") > 0)
+END Again;
+
+PROCEDURE main*(): INTEGER;
+BEGIN seed := 2718; Indefinite; Patterns; Awkward; Limits; Honest; Again
+RETURN 0
+END main;
+END Main.

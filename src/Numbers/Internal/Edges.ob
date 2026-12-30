@@ -1,0 +1,187 @@
+MODULE Numbers.Internal.Edges;
+(* Private to this package; it may change in any version. What a graph of Numbers.Graph is made of, and the calls that touch
+   the parts. The type is here so that Numbers.Graph, which calls it by its own name, shows none of this to its users.
+   Vertices are checked by the callers. *)
+IMPORT Numbers.Internal.Words, Numbers.Internal.Layers;
+
+CONST
+  MaxOrder* = 2147483647;  (* LIMITS.md#vertices-of-a-graph *)
+  Blocks = 64; Small = 4096;                (* LIMITS.md#blocks-of-a-graph *)
+
+TYPE
+  Graph* = RECORD
+    order, width, height: INTEGER; directed: BOOLEAN;
+    blocks: ARRAY Blocks OF BYTES; rest: Layers.Layers
+  END;
+
+  (* The way through one row. *)
+  Walk* = RECORD cursor: Layers.Cursor; vertex, w: INTEGER END;
+
+  (* A graph made from its rows in order. *)
+  Filler* = RECORD g: Graph; rest: Layers.Filler; words: Words.Builder; end: INTEGER END;
+
+PROCEDURE Create*(order: INTEGER; VAR g: Graph);
+VAR i: INTEGER; empty: BYTES;
+BEGIN
+  ASSERT((order >= 0) & (order <= MaxOrder));
+  g.order := order; g.width := (order + 63) DIV 64; g.height := g.width; g.directed := FALSE; Layers.Clear(g.rest);
+  FOR i := 0 TO Blocks - 1 DO g.blocks[i] := empty END
+END Create;
+
+PROCEDURE Order*(g: Graph): INTEGER;
+RETURN g.order
+END Order;
+
+(* The words of a row. *)
+PROCEDURE Width*(g: Graph): INTEGER;
+RETURN g.width
+END Width;
+
+PROCEDURE IsDirected*(g: Graph): BOOLEAN;
+RETURN g.directed
+END IsDirected;
+
+PROCEDURE Word*(g: Graph; u, w: INTEGER): SET;
+VAR word: SET;
+BEGIN IF g.order <= Small THEN word := BITS(Words.Get(g.blocks[u DIV g.height], u MOD g.height * g.width + w)) ELSE word := Layers.Get(g.rest, u * g.width + w) END
+RETURN word
+END Word;
+
+(* To go through the words of row u that are not {},
+    from word w on. *)
+PROCEDURE StartRow*(g: Graph; u, w: INTEGER; VAR walk: Walk);
+BEGIN walk.vertex := u; walk.w := w; IF g.order > Small THEN Layers.Start(g.rest, u * g.width + w, walk.cursor) END
+END StartRow;
+
+(* The next word of the row that is not {}, and its number w. FALSE at the end of the row. *)
+PROCEDURE NextWord*(g: Graph; VAR walk: Walk; VAR w: INTEGER; VAR word: SET): BOOLEAN;
+VAR more: BOOLEAN; number: INTEGER;
+BEGIN
+  IF g.order <= Small THEN
+    word := {}; WHILE (walk.w < g.width) & (word = {}) DO w := walk.w; word := Word(g, walk.vertex, w); INC(walk.w) END; more := word # {}
+  ELSE more := Layers.Next(g.rest, walk.cursor, number, word); w := number - walk.vertex * g.width; more := more & (w < g.width)
+  END
+RETURN more
+END NextWord;
+
+(* The filler must be new. Words come in order, and
+    those that are {} can be left out. A graph that is not directed must get
+    each edge twice and no loops. *)
+PROCEDURE StartFill*(order: INTEGER; directed: BOOLEAN; VAR f: Filler);
+BEGIN Create(order, f.g); f.g.directed := directed
+END StartFill;
+
+(* The words of a row of the graph that is made. *)
+PROCEDURE Row*(f: Filler): INTEGER;
+RETURN f.g.width
+END Row;
+
+(* Up to place u * width + w the words of f.g are complete, those left out being {}. *)
+PROCEDURE Skip(VAR f: Filler; place: INTEGER);
+VAR size: INTEGER;
+BEGIN
+  size := f.g.width * f.g.height;
+  WHILE f.end < place DO Words.Put(f.words, 0); INC(f.end); IF f.end MOD size = 0 THEN f.g.blocks[f.end DIV size - 1] := Words.Finish(f.words) END END
+END Skip;
+
+(* Word w of row u. *)
+PROCEDURE Fill*(VAR f: Filler; u, w: INTEGER; word: SET);
+VAR size: INTEGER;
+BEGIN
+  IF f.g.order > Small THEN Layers.Fill(f.rest, u * f.g.width + w, word)
+  ELSIF word # {} THEN
+    Skip(f, u * f.g.width + w); size := f.g.width * f.g.height;
+    Words.Put(f.words, ORD(word)); INC(f.end); IF f.end MOD size = 0 THEN f.g.blocks[f.end DIV size - 1] := Words.Finish(f.words) END
+  END
+END Fill;
+
+(* The graph of the words given to Fill. *)
+PROCEDURE Finish*(VAR f: Filler; VAR g: Graph);
+VAR size: INTEGER;
+BEGIN
+  size := f.g.width * f.g.height;
+  IF f.g.order > Small THEN Layers.Finish(f.rest, f.g.rest) ELSIF size > 0 THEN IF f.end MOD size > 0 THEN f.g.blocks[f.end DIV size] := Words.Finish(f.words) END END; g := f.g
+END Finish;
+
+(* The bytes that Load needs as raw. *)
+PROCEDURE Raw*(g: Graph): INTEGER;
+VAR raw, k: INTEGER;
+BEGIN
+  IF g.order > Small THEN raw := Layers.Raw(g.rest)
+  ELSE raw := 0; FOR k := 0 TO Blocks - 1 DO IF LEN(g.blocks[k]) > raw THEN raw := LEN(g.blocks[k]) END END      (* a change makes a block longer than its rows *)
+  END
+RETURN raw
+END Raw;
+
+(* Word w of row u to words[at + u * width + w], where
+    there are only {}. *)
+PROCEDURE Load*(g: Graph; at: INTEGER; VAR words: ARRAY OF SET; VAR raw: ARRAY OF BYTE);
+VAR i, k, count: INTEGER;
+BEGIN
+  IF g.order > Small THEN Layers.Load(g.rest, at, words, raw)
+  ELSE
+    FOR k := 0 TO Blocks - 1 DO
+      count := Words.Count(g.blocks[k]); IF count > 0 THEN raw := g.blocks[k] END; IF count > g.width * g.height THEN count := g.width * g.height END;
+      FOR i := 0 TO count - 1 DO IF at + i < LEN(words) THEN words[at + i] := BITS(Words.Decode(raw, 8 * i)) END END; INC(at, g.width * g.height)
+    END
+  END
+END Load;
+
+(* The graph with these rows. *)
+PROCEDURE Store*(order: INTEGER; directed: BOOLEAN; at: INTEGER; words: ARRAY OF SET; VAR g: Graph);
+VAR f: Filler; u, w: INTEGER;
+BEGIN
+  StartFill(order, directed, f); FOR u := 0 TO order - 1 DO FOR w := 0 TO f.g.width - 1 DO Fill(f, u, w, words[at]); INC(at) END END;
+  Finish(f, g)
+END Store;
+
+(* The places that Unpack needs in both arrays. *)
+PROCEDURE Space*(g: Graph): INTEGER;
+VAR space: INTEGER;
+BEGIN IF g.order <= Small THEN space := Blocks * g.height * g.width ELSE space := 4 * Layers.Bound(g.rest) END
+RETURN space
+END Space;
+
+(* All words that are not {}, and their numbers u * width + w, in order. *)
+PROCEDURE Unpack*(g: Graph; VAR word: ARRAY OF SET; VAR number: ARRAY OF INTEGER; VAR raw: ARRAY OF BYTE): INTEGER;
+VAR i, count, all: INTEGER; set: SET;
+BEGIN
+  IF g.order > Small THEN count := Layers.Unpack(g.rest, FALSE, word, number, raw)
+  ELSE Load(g, 0, word, raw); count := 0; all := g.order * g.width; FOR i := 0 TO all - 1 DO set := word[i]; IF set # {} THEN number[count] := i; word[count] := set; INC(count) END END
+  END
+RETURN count
+END Unpack;
+
+PROCEDURE Change*(VAR g: Graph; from, to: INTEGER; present: BOOLEAN);
+VAR word: SET;
+BEGIN
+  word := {to MOD 64};
+  IF g.order > Small THEN IF present THEN Layers.Change(g.rest, from * g.width + to DIV 64, word, {}) ELSE Layers.Change(g.rest, from * g.width + to DIV 64, {}, word) END
+  ELSE
+    IF present THEN word := Word(g, from, to DIV 64) + word ELSE word := Word(g, from, to DIV 64) - word END;
+    Words.Replace(g.blocks[from DIV g.height], from MOD g.height * g.width + to DIV 64, ORD(word))
+  END
+END Change;
+
+PROCEDURE Equal*(a, b: Graph): BOOLEAN;
+VAR i, w, count: INTEGER; same: BOOLEAN;
+BEGIN
+  same := (a.order = b.order) & (a.directed = b.directed);
+  IF same & (a.order > Small) THEN same := Layers.Equal(a.rest, b.rest) END;
+  FOR i := 0 TO Blocks - 1 DO
+    IF same & (a.blocks[i] # b.blocks[i]) THEN              (* the same rows can have more or fewer zeros after them *)
+      count := a.width * a.height; FOR w := 0 TO count - 1 DO IF Words.Get(a.blocks[i], w) # Words.Get(b.blocks[i], w) THEN same := FALSE END END
+    END
+  END
+RETURN same
+END Equal;
+
+(* A clique, or a colouring where each colour was needed when it was taken, has
+    an edge between any two of its vertices or colours. So with e edges it has at
+    most k of them, where k * (k - 1) / 2 <= e. *)
+PROCEDURE Most*(edges: INTEGER): INTEGER;
+VAR k: INTEGER;
+BEGIN k := 1; WHILE k * (k + 1) DIV 2 <= edges DO INC(k) END
+RETURN k
+END Most;
+END Numbers.Internal.Edges.

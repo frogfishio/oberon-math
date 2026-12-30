@@ -1,0 +1,446 @@
+(** Integrals of a function over a finite or an infinite range, with an estimate
+   of the error.
+
+   The range is cut into panels. On each, the rule of Kronrod with 21 points is
+   compared with that of Gauss with 10 of the same points. The panel with the
+   largest difference is halved until all differences together are small enough.
+   The difference is the error of the poorer rule, so on a smooth function it is
+   far too large. Near a kink or a jump it can be small by chance. Signs of
+   those are looked for, and then more is assumed.
+
+   It is an estimate all the same: a function that does something between the
+   points where it was asked goes unnoticed. *)
+MODULE Numbers.Quadrature;
+IMPORT Math, Grid := Numbers.Internal.Grid, N := Numbers, Words := Numbers.Text, M := Numbers.Matrix, F := Numbers.Functions, Tables := Numbers.Internal.Tables;
+
+CONST
+  (** The estimated error is within the tolerance. *)
+  Ok* = M.Ok;
+  (** The tolerance is negative or a NaN. *)
+  InvalidRange* = M.InvalidRange;
+  (** The function returned a NaN or an infinity, or an end is a NaN. *)
+  NotFinite* = M.NotFinite;
+  (** The limit of calls was reached first. The result holds the best value so far, with its error. *)
+  Unfinished* = M.Unfinished;
+  (** The tolerance is out of reach, or the integral seems to be infinite. The result holds the best value, with its error. *)
+  NotSettled* = M.NotSettled;
+
+  (** What a tolerance of 0 stands for. *)
+  DefaultTolerance* = 1.0E-10;
+  UsualCalls = 1000000;  (* LIMITS.md#calls-of-a-function *)
+  (* Without a limit a call would not come back for a function without an integral that
+     nothing gives away, or one that is all noise. This many take a second or less if f
+     is a plain formula. When it is reached the status is Unfinished, with the best value
+     and its error, and the caller can allow more. *)
+  Opening = 638;                        (* a first look takes 319 calls, and each may need a second beside an infinity. LIMITS.md#calls-of-a-first-look *)
+  Halving = 84;                         (* the same for one panel cut in half *)
+  MaxPanels = Grid.MaxCells DIV 20;     (* what a grid holds. The calls run out long before. LIMITS.md#parts-of-the-largest-table *)
+  (* Where f is asked when every value of the first look was 0. On each side without an end: at these distances from the
+     other end or from 0, up to 1E30, each a fifth further than the last, and all times the end if that is above 1. A bell curve is above 0 up to 38 deviations
+     from its middle, so one of 1/400 of its distance is met. On a finite range: at so many places, evenly. *)
+  Nearest = 1.0E-30; Ratio = 1.2; Far = 759;           (* LIMITS.md#closer-look *)
+  Evenly = 1000;
+  Unit = 1.1102230246251565E-16;        (* 2^-53 *)
+  Rounding = 4.440892098500626E-16;     (* 2^-51, for the last digits of f and of the sums. LIMITS.md#rounding-of-a-few-steps *)
+  Deep = 50;                            (* a panel halved this often without losing weight does not converge *)  (* LIMITS.md#integral-that-does-not-converge *)
+
+  (* What a line of the table holds of its panel *)
+  From = 0; To = 1; Value = 2; Error = 3; Weight = 4; Depth = 5; Stuck = 6; Spread = 7;
+  Before = 8; Middle = 9; After = 10;   (* the function at the ends and in the middle, a NaN for an end of the range *)
+  Raw = 11;                             (* the error as the rules alone give it *)
+  Noise = 12;                           (* what rounding can do *)
+  Tail = 13;                            (* near a rough place: the largest error so far, less by each halving *)
+  First = 14; Turns = 15;               (* how much f varied where that began, and the halvings since *)
+  Steep = 16;                           (* what the rounding of the points can do where f is steep *)
+  Order = 17;                           (* no part of the panel: the panel at this place of the heap *)
+  Seen = 18; Since = 19;                (* the largest error seen on the way here, for the halvings since *)
+  Fields = 20;
+
+TYPE
+  (** Before a call, tolerance may be set. The aim is error <= tolerance * size, and 0 stands for DefaultTolerance.
+
+      Afterwards value is the integral, error the estimate of how far it is off, size the integral of the magnitude of the function, and calls
+      the number of calls. error is infinite if the integral itself seems to be, or if nothing is known yet. Text.FromReal stops the program on an
+      infinity, and Matrix.Number does not. *)
+  Integral* = RECORD tolerance*: REAL; value*, error*, size*: REAL; calls*: INTEGER END;
+
+  (** calls: how often the function may be called. 0 or less allows nothing. The first look needs 638, so that less gives no value at all.
+      A function that is 0 everywhere takes 1837 at most. *)
+  Limits* = RECORD calls*: INTEGER END;
+
+VAR
+  start: ARRAY 6 OF REAL;                       (* the ends of the first panels, as parts of the range. LIMITS.md#terms-of-a-method *)
+
+PROCEDURE Larger(x, y: REAL): REAL;
+BEGIN IF y > x THEN x := y END
+RETURN x
+END Larger;
+
+(** The limits that the other calls use: a million calls. *)
+PROCEDURE Defaults*(VAR limits: Limits);
+BEGIN limits.calls := UsualCalls END Defaults;
+
+(** A sentence for a status of this module. *)
+PROCEDURE Describe*(status: INTEGER): STRING;
+VAR text: STRING;
+BEGIN IF status = Unfinished THEN text := "The limit of calls was reached. Raise limits.calls and call IntegrateWithin. If the error then stays the same, only a larger tolerance helps." ELSE text := Words.Describe(status) END
+RETURN text
+END Describe;
+
+(* The only place where Ok is given: value, error and size are finite, and the error is small enough. Every comparison
+   with a NaN is FALSE, and infinity <= infinity is TRUE, so neither may get as far as the comparison. *)
+PROCEDURE IsReached(r: Integral): BOOLEAN;
+VAR yes: BOOLEAN;
+BEGIN
+  yes := Math.IsFinite(r.value) & Math.IsFinite(r.error) & Math.IsFinite(r.size);
+  IF yes THEN IF r.size = 0.0 THEN yes := r.error = 0.0 ELSE yes := (r.tolerance > Rounding) & (r.error <= r.tolerance * r.size) END END
+RETURN yes
+END IsReached;
+
+(* The integral over one piece, from below to. If scale is 0, it is a finite range of x. Otherwise from and to are places
+   t between -1 and 1, and x = origin + scale * t / (1 - |t|): most places lie about the origin, and 1 stands for
+   infinity. The tolerance of result is above 0. f is asked from least to most and nowhere else: places that are rounded
+   to an end of the whole range, or beyond it, are moved there. NotFinite, or why it stopped: whether the result is good
+   enough is for IsReached to say. *)
+PROCEDURE Piece(f: F.FunctionWith; VAR c: F.Context; origin, scale, from, to, least, most: REAL; limits: Limits; VAR result: Integral): INTEGER;  (* LIMITS.md#terms-of-a-method *)
+VAR g: Grid.Grid; r: Integral; k, count, seen, status: INTEGER; tolerance, x, y, before, after, none: REAL; more, endless: BOOLEAN;
+
+  PROCEDURE Total(field: INTEGER): REAL;
+  VAR k: INTEGER; most, hi, lo, unit: REAL;
+  BEGIN
+    most := 0.0; hi := 0.0; lo := 0.0; unit := 1.0; FOR k := 0 TO count - 1 DO most := Larger(most, ABS(Grid.Get(g, k, field))) END;
+    IF most > 1.0E+290 THEN unit := 1.1754943508222875E-38 END;       (* 2^-126: an exact product of larger numbers overflows on the way. LIMITS.md#staying-inside-the-reals *)
+    FOR k := 0 TO count - 1 DO IF most = N.Infinity THEN hi := hi + Grid.Get(g, k, field) ELSE Grid.AddProduct(1.0, unit * Grid.Get(g, k, field), hi, lo) END END
+  RETURN (hi + lo) / unit
+  END Total;
+
+  PROCEDURE Ask(x: REAL): REAL;
+  BEGIN IF ~(x >= least) THEN x := least ELSIF x > most THEN x := most END; INC(r.calls)
+  RETURN f(x, c)
+  END Ask;
+
+  (* The function of t to be integrated *)
+  PROCEDURE At(t: REAL): REAL;
+  VAR y, s: REAL;
+  BEGIN
+    s := 1.0;
+    IF scale > 0.0 THEN s := 1.0 - ABS(t); IF s > 0.0 THEN y := Ask(origin + scale * (t / s)); s := scale / s / s ELSE y := 0.0 END ELSE y := Ask(t) END;
+    IF (ABS(y) = N.Infinity) & (scale = 0.0) THEN y := Ask(t + 4.0 * Unit * ABS(t)) END;      (* a singularity met exactly: ask beside it *)
+    IF ~Math.IsFinite(y) THEN status := NotFinite
+    ELSIF y # 0.0 THEN y := y * s; IF ~Math.IsFinite(y) & (status = Ok) THEN status := NotSettled END
+    END
+  RETURN y
+  END At;
+
+  (* before and after are the values at from and to. *)
+  PROCEDURE Panel(k: INTEGER; from, to, before, after: REAL);
+  VAR middle, half, x, y, better, poorer, size, spread, left, right, away: REAL; i: INTEGER; low, high: ARRAY 11 OF REAL;
+  BEGIN
+    middle := 0.5 * from + 0.5 * to; half := 0.5 * to - 0.5 * from; y := At(middle);
+    better := Tables.kronrod[0] * y; poorer := 0.0; size := ABS(better); low[0] := y; high[0] := y; left := Tables.near[0] * y; right := left;
+    FOR i := 1 TO 10 DO
+      x := half * Tables.node[i]; y := At(middle - x); x := At(middle + x); low[i] := y; high[i] := x;
+      better := better + Tables.kronrod[i] * (x + y); poorer := poorer + Tables.gauss[i] * (x + y); size := size + Tables.kronrod[i] * (ABS(x) + ABS(y));
+      left := left + Tables.near[i] * y + Tables.far[i] * x; right := right + Tables.near[i] * x + Tables.far[i] * y
+    END;
+    spread := Tables.kronrod[0] * ABS(low[0] - 0.5 * better);  (* the integral of the distance from the mean *)
+    FOR i := 1 TO 10 DO spread := spread + Tables.kronrod[i] * (ABS(low[i] - 0.5 * better) + ABS(high[i] - 0.5 * better)) END; Grid.Put(g, k, Spread, half * spread);
+    Grid.Put(g, k, From, from); Grid.Put(g, k, To, to); Grid.Put(g, k, Value, half * better); Grid.Put(g, k, Weight, half * size);
+    (* The points themselves are rounded, which counts in a short panel far from 0,
+       and most where the function is steep. Beside an origin the places x are rounded like it. *)
+    away := Larger(ABS(from), ABS(to)); IF scale > 0.0 THEN x := 1.0; IF from > 0.0 THEN x := 1.0 - from ELSIF to < 0.0 THEN x := 1.0 + to END; away := away + ABS(origin) / scale * x * x END;
+    x := Tables.kronrod[0] * Larger(ABS(high[1] - high[0]), ABS(low[1] - low[0])) / Tables.node[1];
+    FOR i := 1 TO 10 DO
+      y := Larger(ABS(low[i] - low[i - 1]), ABS(high[i] - high[i - 1])) / (Tables.node[i] - Tables.node[i - 1]);
+      IF i < 10 THEN y := Larger(y, Larger(ABS(low[i + 1] - low[i]), ABS(high[i + 1] - high[i])) / (Tables.node[i + 1] - Tables.node[i])) END; x := x + 2.0 * Tables.kronrod[i] * y
+    END;
+    Grid.Put(g, k, Steep, 0.25 * Rounding * away * x);
+    Grid.Put(g, k, Noise, Rounding * (half * size + 0.25 * away * spread)); x := 0.0;
+    (* A jump between an end and the point next to it, 0.0043 of the half, does not show inside. *)
+    left := ABS(left - before); right := ABS(right - after); IF left = left THEN x := x + 0.005 * half * left END; IF right = right THEN x := x + 0.005 * half * right END;
+    Grid.Put(g, k, Before, before); Grid.Put(g, k, Middle, low[0]); Grid.Put(g, k, After, after);
+    Grid.Put(g, k, Error, half * ABS(better - poorer) + x + Grid.Get(g, k, Noise)); Grid.Put(g, k, Raw, half * ABS(better - poorer) + x); Grid.Put(g, k, Depth, 0.0); Grid.Put(g, k, Stuck, 0.0); Grid.Put(g, k, Tail, 0.0); Grid.Put(g, k, First, 0.0); Grid.Put(g, k, Turns, 0.0); Grid.Put(g, k, Seen, 0.0); Grid.Put(g, k, Since, 0.0)
+  END Panel;
+
+  (* Halve panel k. On a smooth function its value was much better than its error
+     said, and the errors of the halves are far smaller. If not, there is a kink,
+     a jump or worse, and the errors of the halves may be small by chance. Then
+     they are taken to be at least the change of the value, and a tenth of what
+     the function varies there: a jump can cost 0.08 of that.
+
+     Beside a singularity |x - q|^p the errors shrink by a fixed factor from one
+     halving to the next. So the error is what all later halvings would still
+     change, a geometric sum. The factor is seen in how much less f varies in the
+     smaller panels, and an error once seen fades no faster. The factor of today is
+     used for the whole way since then: the first one can be far off, by chance.
+     FALSE if there is no REAL between the ends to speak of. *)
+  PROCEDURE Halve(k: INTEGER): BOOLEAN;
+  VAR from, middle, to, value, error, weight, depth, noise, d, x, after, tail, begun, turns, seen, since, spread, t, decay, steep: REAL; i: INTEGER; done: BOOLEAN;
+  BEGIN
+    from := Grid.Get(g, k, From); to := Grid.Get(g, k, To); middle := 0.5 * from + 0.5 * to;
+    done := (to - from) > 1.0E-14 * Math.Sqrt(ABS(from)) * Math.Sqrt(ABS(to));  (* LIMITS.md#narrowest-panel *)
+    done := done & (to - from > 1.0E-300);  (* LIMITS.md#staying-inside-the-reals *)
+    IF done THEN IF count = g.lines THEN Grid.More(g, Math.Min(2 * count, MaxPanels)) END;
+      value := Grid.Get(g, k, Value); error := Grid.Get(g, k, Raw); noise := Grid.Get(g, k, Noise); weight := Grid.Get(g, k, Weight); spread := Grid.Get(g, k, Spread); tail := Grid.Get(g, k, Tail); seen := Grid.Get(g, k, Seen); since := Grid.Get(g, k, Since); begun := Grid.Get(g, k, First); turns := Grid.Get(g, k, Turns) + 1.0; depth := Grid.Get(g, k, Depth) + 1.0;
+      x := Grid.Get(g, k, Middle); after := Grid.Get(g, k, After);
+      Panel(k, from, middle, Grid.Get(g, k, Before), x); Panel(count, middle, to, x, after); d := ABS(value - Grid.Get(g, k, Value) - Grid.Get(g, count, Value));
+      steep := Larger(Grid.Get(g, k, Steep), Grid.Get(g, count, Steep));        (* what is steeper keeps its tail down to the last digits *)
+      IF Grid.Get(g, k, Steep) + Grid.Get(g, count, Steep) >= 1.8 * steep THEN steep := N.Infinity END;  (* LIMITS.md#integral-that-does-not-converge *)
+      FOR i := 0 TO 1 DO
+        IF ((d > 0.001 * error) OR (Grid.Get(g, k, Raw) > 0.01 * error)) & ((error > 20.0 * noise) OR (tail > 0.0) & (Grid.Get(g, k, Steep) = steep)) THEN  (* LIMITS.md#integral-that-does-not-converge *)
+          x := Grid.Get(g, k, Spread); IF tail = 0.0 THEN begun := spread; turns := 1.0 END;
+          decay := 0.5; IF (x > 0.0) & (begun > 0.0) THEN decay := Larger(0.5, Math.Exp(Math.Log(x / begun) / turns)) END; IF decay > 0.97 THEN decay := 0.97 END;  (* LIMITS.md#integral-that-does-not-converge *)
+          x := 0.0; IF tail > 0.0 THEN x := seen * Math.Exp(Math.Log(decay) * (turns - since)) END;
+          t := Larger(Larger(Grid.Get(g, k, Raw), x), Larger(d, 0.1 * Grid.Get(g, k, Spread)));
+          IF t > x THEN Grid.Put(g, k, Seen, t); Grid.Put(g, k, Since, turns) ELSE Grid.Put(g, k, Seen, seen); Grid.Put(g, k, Since, since) END;
+          Grid.Put(g, k, Tail, t); Grid.Put(g, k, First, begun); Grid.Put(g, k, Turns, turns); Grid.Put(g, k, Error, t * decay / (1.0 - decay) + Grid.Get(g, k, Noise) + Grid.Get(g, k, Steep))
+        END;
+        IF (Grid.Get(g, k, Weight) >= 0.97 * weight) & (Grid.Get(g, k, Error) > 0.001 * weight) THEN Grid.Put(g, k, Stuck, 1.0) END;  (* LIMITS.md#integral-that-does-not-converge *)
+        Grid.Put(g, k, Depth, depth); k := count
+      END;
+      INC(count)
+    END
+  RETURN done
+  END Halve;
+
+  (* Panel k seems to hold a part without bound: halving it takes no weight away. Beside a
+     jump that happens too, by chance, but there the panel soon weighs next to nothing. *)
+  PROCEDURE Endless(k: INTEGER): BOOLEAN;
+  RETURN (Grid.Get(g, k, Stuck) = 1.0) & (Grid.Get(g, k, Weight) > 1.0E-9 * r.size)  (* LIMITS.md#integral-that-does-not-converge *)
+  END Endless;
+
+  (* The heap has the panel with the largest error at place 0, and no panel at place p
+     has a larger one than that at (p - 1) DIV 2. *)
+  PROCEDURE Panelled(place: INTEGER): INTEGER;
+  RETURN FLOOR(Grid.Get(g, place, Order))
+  END Panelled;
+
+  PROCEDURE Worse(k, i: INTEGER): BOOLEAN;
+  VAR x, y: REAL;
+  BEGIN x := Grid.Get(g, k, Error); y := Grid.Get(g, i, Error)
+  RETURN (x > y) OR (x = y) & (k < i)
+  END Worse;
+
+  PROCEDURE Rise(place: INTEGER);              (* the panel at this place may belong higher up *)
+  VAR k, up: INTEGER;
+  BEGIN
+    k := Panelled(place); up := (place - 1) DIV 2;
+    WHILE (place > 0) & Worse(k, Panelled(up)) DO Grid.Put(g, place, Order, Grid.Get(g, up, Order)); place := up; up := (place - 1) DIV 2 END;
+    Grid.Put(g, place, Order, FLT(k))
+  END Rise;
+
+  (* Panel k at the top has a new error, and the last panel is new. *)
+  PROCEDURE Sort;
+  VAR k, place, next, last: INTEGER;
+  BEGIN
+    k := Panelled(0); place := 0; next := 1; last := count - 2;
+    WHILE next <= last DO
+      IF (next < last) & Worse(Panelled(next + 1), Panelled(next)) THEN INC(next) END;
+      IF Worse(Panelled(next), k) THEN Grid.Put(g, place, Order, Grid.Get(g, next, Order)); place := next; next := 2 * place + 1 ELSE next := count END
+    END;
+    Grid.Put(g, place, Order, FLT(k)); Grid.Put(g, count - 1, Order, FLT(count - 1)); Rise(count - 1)
+  END Sort;
+
+BEGIN
+  r := result; r.calls := 0; tolerance := r.tolerance; status := Ok;
+  IF limits.calls < Opening THEN r.value := 0.0; r.error := N.Infinity; r.size := 0.0; result := r; status := Unfinished
+  ELSE
+    Grid.Open(g, 64, Fields); DEFER Grid.Close(g);
+    (* Five unequal panels, so that a function with a period does not meet them all at the same phase.
+       Two of them meet in the middle, where people put their peaks: f is asked there. *)
+    count := 0; y := from; none := N.Infinity - N.Infinity; before := none;
+    FOR k := 0 TO 4 DO
+      IF (from < 0.0) & (to > 0.0) & (scale > 0.0) THEN     (* the two in the middle meet at the origin *)
+        IF k < 3 THEN x := (1.0 - 2.0 * start[k + 1]) * from ELSE x := (2.0 * start[k + 1] - 1.0) * to END
+      ELSE x := (1.0 - start[k + 1]) * from + start[k + 1] * to
+      END;
+      after := none;
+      IF k < 4 THEN
+        seen := status; after := At(x);
+        IF (k = 2) & (seen = Ok) & (status = NotFinite) THEN status := Ok; after := none END      (* like an end: sin(x) / x has no value at 0 *)
+      END;
+      Panel(count, y, x, before, after); y := x; before := after; INC(count)
+    END;
+    FOR k := 0 TO 4 DO more := Halve(k) END;
+    FOR k := 0 TO count - 1 DO Grid.Put(g, k, Order, FLT(k)); Rise(k) END; more := TRUE; endless := FALSE;
+    r.size := Total(Weight); r.error := Total(Error);
+    IF (status = Ok) & (tolerance <= Rounding) & (r.size > 0.0) THEN status := NotSettled END;
+    WHILE more & (status = Ok) DO
+      k := Panelled(0); more := (r.error > tolerance * r.size) OR Endless(k);
+      IF ~more THEN                                     (* once more without the rounding of the running sums *)
+        r.size := Total(Weight); r.error := Total(Error); more := r.error > tolerance * r.size
+      END;
+      IF more THEN
+        endless := Endless(k) & (Grid.Get(g, k, Depth) >= FLT(Deep));
+        IF endless OR (count = MaxPanels) OR (Grid.Get(g, k, Tail) > 0.0) & (Grid.Get(g, k, Steep) > 0.5 * Grid.Get(g, k, Error)) THEN status := NotSettled  (* LIMITS.md#integral-that-does-not-converge *)
+        ELSIF r.calls + Halving > limits.calls THEN status := Unfinished
+        ELSE
+          r.error := r.error - Grid.Get(g, k, Error); r.size := r.size - Grid.Get(g, k, Weight);
+          IF Halve(k) THEN Sort;
+            r.error := r.error + Grid.Get(g, k, Error) + Grid.Get(g, count - 1, Error); r.size := r.size + Grid.Get(g, k, Weight) + Grid.Get(g, count - 1, Weight)
+          ELSE status := NotSettled; endless := Endless(k)
+          END
+        END
+      END
+    END;
+    IF (status = Ok) OR (status = NotSettled) OR (status = Unfinished) THEN
+      r.value := Total(Value); r.size := Total(Weight); r.error := Total(Error);
+      IF ~Math.IsFinite(r.value) OR ~Math.IsFinite(r.size) THEN endless := TRUE END;
+      IF r.value # r.value THEN r.value := 0.0; r.size := N.Infinity END;       (* parts without bound, and of both signs *)
+      IF endless OR (r.error # r.error) THEN r.error := N.Infinity END; result := r
+    END
+  END
+RETURN status
+END Piece;
+
+(* Every value asked for was 0, and that may only mean that f was asked at the wrong places. So ask at many more,
+   and where f is not 0, integrate about the largest value there. r holds what the first look gave. *)
+PROCEDURE Closer(f: F.FunctionWith; VAR c: F.Context; a, b, least, most: REAL; limits: Limits; VAR r: Integral): INTEGER;  (* LIMITS.md#closer-look *)
+VAR g: Grid.Grid; k, n, low, top, first, best, last, status: INTEGER; origin, x, y: REAL;
+
+  (* Number k. They go from low to top - 1 and grow all the way. Beside them are the ends of the range. *)
+  PROCEDURE Place(k: INTEGER): REAL;
+  VAR x: REAL;
+  BEGIN IF k < low THEN x := a ELSIF k >= top THEN x := b ELSE x := Grid.Get(g, k, 0) END
+  RETURN x
+  END Place;
+
+  PROCEDURE Ask(k: INTEGER; x: REAL);
+  VAR y: REAL;
+  BEGIN
+    IF status # NotFinite THEN y := f(x, c); INC(r.calls); Grid.Put(g, k, 0, x); Grid.Put(g, k, 1, y); IF ~Math.IsFinite(y) THEN status := NotFinite END END
+  END Ask;
+
+  (* The numbers first to last are neighbours where f is not 0, and |f| is largest at best. The piece goes on to the
+     next places on both sides, where f is 0, or to the end of the range. Its places crowd about best. *)
+  PROCEDURE About(first, best, last: INTEGER);
+  VAR part: Integral; limit: Limits; p, gap: REAL; s: INTEGER;
+
+    PROCEDURE Up(q: REAL): REAL;                (* the place t of q *)
+    VAR t: REAL;
+    BEGIN t := 1.0; IF Math.IsFinite(q) THEN t := ABS(q - p) / gap; t := t / (1.0 + t) END
+    RETURN t
+    END Up;
+
+  BEGIN
+    p := Place(best); gap := Place(best + 1) - p; IF ~(p - Place(best - 1) >= gap) THEN gap := p - Place(best - 1) END;
+    part.tolerance := r.tolerance; limit.calls := limits.calls - r.calls; s := Piece(f, c, p, gap, -Up(Place(first - 1)), Up(Place(last + 1)), least, most, limit, part);
+    IF s = NotFinite THEN status := s
+    ELSE
+      IF (s # Ok) & (status # Unfinished) THEN status := s END;
+      r.value := r.value + part.value; r.error := r.error + part.error; r.size := r.size + part.size; INC(r.calls, part.calls)
+    END
+  END About;
+
+BEGIN
+  status := Ok; n := Evenly; origin := 0.0;
+  IF ~Math.IsFinite(a) & ~Math.IsFinite(b) THEN n := 2 * Far ELSIF ~Math.IsFinite(a) THEN n := Far; origin := b ELSIF ~Math.IsFinite(b) THEN n := Far; origin := a END;
+  IF r.calls + n > limits.calls THEN status := Unfinished; r.error := N.Infinity
+  ELSE
+    Grid.Open(g, n, 2); DEFER Grid.Close(g);
+    IF n = Evenly THEN
+      x := b / FLT(n) - a / FLT(n); low := 0; top := 0;
+      FOR k := 0 TO n - 1 DO y := a + (FLT(k) + 0.5) * x; IF (y > Place(top - 1)) & (y <= most) THEN Ask(top, y); INC(top) END END
+    ELSE                                                (* near a finite end many places are the same REAL, and count once *)
+      low := n - Far; top := low; IF ~Math.IsFinite(a) THEN low := Far; top := Far END; x := Nearest * Larger(1.0, ABS(origin));
+      FOR k := 0 TO Far - 1 DO
+        y := origin - x; IF ~Math.IsFinite(a) & (y >= least) & (y < origin) THEN IF (low = Far) OR (y < Place(low)) THEN DEC(low); Ask(low, y) END END;
+        y := origin + x; IF ~Math.IsFinite(b) & (y <= most) & (y > origin) THEN IF (top = n - Far) OR (y > Place(top - 1)) THEN Ask(top, y); INC(top) END END;
+        x := Ratio * x
+      END
+    END;
+    k := low;
+    WHILE (k < top) & (status # NotFinite) DO
+      IF Grid.Get(g, k, 1) = 0.0 THEN INC(k)
+      ELSE
+        first := k; best := k; last := k; y := ABS(Grid.Get(g, k, 1)); INC(k);
+        WHILE (k < top) & (Grid.Get(g, k, 1) # 0.0) DO last := k; IF ABS(Grid.Get(g, k, 1)) > y THEN best := k; y := ABS(Grid.Get(g, k, 1)) END; INC(k) END;
+        About(first, best, last)
+      END
+    END;
+    IF (status # NotFinite) & (~Math.IsFinite(r.value) OR ~Math.IsFinite(r.size)) THEN
+      r.error := N.Infinity; IF r.value # r.value THEN r.value := 0.0; r.size := N.Infinity END
+    END
+  END
+RETURN status
+END Closer;
+
+(** The integral of f from a to b with the context c, within limits. An end may be infinite.
+   With a > b the sign is the other one.
+
+   Unfinished if limits.calls was reached first, and NotSettled if the tolerance was not reached,
+   or if the integral seems to be
+   infinite, or if there is no REAL between a and b. In both cases result holds the best value reached, 0 if there is none, with its error, which
+   is infinite if the integral seems to be, and if there was no call at all. With any other status result stays as it was.
+   NotFinite if f returns a NaN or an infinity, or if an end is a NaN. InvalidRange if the
+   tolerance is negative or a NaN.
+   f is asked at finite places between the ends and never at the ends themselves, so f may be infinite there, and the middle of the
+   range is passed over if f has no finite value there, as sin(x) / x at 0. If f is
+   infinite at a place inside, cut the range there: beside an end that is 0 the
+   REALs lie closer, and more digits can be reached. In one piece the tolerance
+   may be out of reach, which gives NotSettled.
+
+   For a narrow peak far from 0 the tolerance can be out of reach too, since the places x themselves are
+   rounded. That ends as Unfinished, after all calls that are allowed, and more of them change nothing:
+   the error of exp(-(w (x - q))^2) stays near 6e-17 * |q| * w of the size. Shift x so that the peak
+   is at 0, or allow a larger tolerance.
+
+   A narrow peak can be missed, and then the answer is Ok, with an error that knows nothing of it.
+   On an infinite range the places crowd about 0, or about the finite end, so "narrow" is meant
+   against the distance from there. If f is 0 at all of the first 319 places, it is asked at up to 1518 more, and what
+   they show is integrated. This finds a bell curve far out whose deviation is at least 1/400 of its distance, and on a finite
+   range one of 1/50000 of the range, but not each narrower one: exp(-1e14 (x - 0.4)^2) from 0 to 1 gives 0. A peak that is 0 outside of its width, such as a box, is found for
+   certain only if it is a fifth of its distance wide, for the places lie a fifth apart, and on a finite range 1/1000 of it.
+   If f is not 0 at the first places, nobody looks for a second peak. size = 0 means that f was 0
+   wherever it was asked. If you know where a peak is, shift x so that it is at 0, or give finite ends
+   near it, or cut the range there and add the parts: in the middle of a range f is always asked.
+
+   The closer look counts against the limit too: Unfinished with an infinite error if there are not enough calls left for it. *)
+PROCEDURE IntegrateWithin*(f: F.FunctionWith; VAR c: F.Context; a, b: REAL; limits: Limits; VAR result: Integral): INTEGER;
+VAR r: Integral; status: INTEGER; sign, x, least, most: REAL;
+BEGIN
+  r := result; r.calls := 0; IF r.tolerance = 0.0 THEN r.tolerance := DefaultTolerance END;
+  sign := 1.0; IF a > b THEN sign := -1.0; x := a; a := b; b := x END; status := Ok;
+  IF (a # a) OR (b # b) THEN status := NotFinite
+  ELSIF ~(r.tolerance > 0.0) THEN status := InvalidRange
+  ELSIF a = b THEN r.value := 0.0; r.error := 0.0; r.size := 0.0
+  ELSE
+    least := N.NextUp(a); most := N.NextDown(b);
+    IF least > most THEN r.value := 0.0; r.error := N.Infinity; r.size := 0.0            (* no REAL lies between *)
+    ELSIF Math.IsFinite(a) & Math.IsFinite(b) THEN status := Piece(f, c, 0.0, 0.0, a, b, least, most, limits, r)
+    ELSIF Math.IsFinite(a) THEN status := Piece(f, c, a, 1.0, 0.0, 1.0, least, most, limits, r)
+    ELSIF Math.IsFinite(b) THEN status := Piece(f, c, b, 1.0, -1.0, 0.0, least, most, limits, r)
+    ELSE status := Piece(f, c, 0.0, 1.0, -1.0, 1.0, least, most, limits, r)
+    END;
+    IF (status # NotFinite) & IsReached(r) & (r.size = 0.0) THEN status := Closer(f, c, a, b, least, most, limits, r) END
+  END;
+  IF (status = Ok) OR (status = NotSettled) OR (status = Unfinished) THEN
+    (* What counts is the error that is handed over: a sum on the way there was rounded, or a small part missed its own aim. *)
+    IF IsReached(r) THEN status := Ok ELSIF status = Ok THEN status := NotSettled END;
+    r.value := sign * r.value; r.tolerance := result.tolerance; result := r END
+RETURN status
+END IntegrateWithin;
+
+(** `IntegrateWithin` with the limits of `Defaults`. Read there which peaks can be missed. *)
+PROCEDURE IntegrateWith*(f: F.FunctionWith; VAR c: F.Context; a, b: REAL; VAR result: Integral): INTEGER;
+VAR limits: Limits;
+BEGIN Defaults(limits)
+RETURN IntegrateWithin(f, c, a, b, limits, result)
+END IntegrateWith;
+
+(** The integral of a plain function f from a to b, in result. An end may be infinite. `IntegrateWithin` explains the statuses.
+
+   Ok is an estimate and no proof: f is asked at some hundred places, and a peak between them is missed. On an infinite range the places
+   crowd about 0, or about the finite end, and a peak far out can be missed: a bell curve whose deviation is less than about 1/400 of its
+   distance, one that is 0 outside of its width if that is less than about a fifth of its distance, and any peak if f is not 0 near 0. Then give finite
+   ends around the peak, or shift x so that it is at 0. result.size = 0
+   means that f was 0 wherever it was asked. *)
+PROCEDURE Integrate*(f: F.Function; a, b: REAL; VAR result: Integral): INTEGER;
+VAR c: F.Plain;
+BEGIN c.f := f
+RETURN IntegrateWith(F.Call, c, a, b, result)
+END Integrate;
+
+BEGIN
+  start[0] := 0.0; start[1] := 0.1171875; start[2] := 0.29296875; start[3] := 0.5; start[4] := 0.7734375; start[5] := 1.0
+END Numbers.Quadrature.

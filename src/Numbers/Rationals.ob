@@ -1,0 +1,65 @@
+(** A list of fractions that grows as needed. It is a plain value. *)
+MODULE Numbers.Rationals;
+IMPORT B := BigNum, Rational := Numbers.Rational, Whole := Numbers.List;
+
+CONST Base = 1000000000000000000;
+
+TYPE
+  (** Fractions in a row, at positions from 0. A plain value: a new list is empty, assignment copies, and there is nothing to close. *)
+  List* = RECORD starts, pieces: Whole.List END;
+
+(** No fractions any more. *)
+PROCEDURE Clear*(VAR list: List);
+BEGIN Whole.Clear(list.starts); Whole.Clear(list.pieces)
+END Clear;
+
+(** The number of fractions. *)
+PROCEDURE Count*(list: List): INTEGER;
+RETURN Whole.Count(list.starts)
+END Count;
+
+PROCEDURE Put(VAR pieces: Whole.List; x: B.Integer);
+VAR base, rest, digit: B.Integer; low: Whole.List; i, value: INTEGER;
+BEGIN
+  B.FromInteger(Base, base); B.Abs(x, rest);
+  WHILE B.Sign(rest) # 0 DO
+    ASSERT(B.DivMod(rest, base, rest, digit) = B.Ok); ASSERT(B.ToInteger(digit, value) = B.Ok); Whole.Add(low, value)
+  END;
+  Whole.Add(pieces, Whole.Count(low) * (1 - 2 * ORD(B.Sign(x) < 0)));
+  FOR i := Whole.Count(low) - 1 TO 0 BY -1 DO Whole.Add(pieces, Whole.Get(low, i)) END
+END Put;
+
+PROCEDURE Take(pieces: Whole.List; VAR at: INTEGER; VAR x: B.Integer);
+VAR base, digit, new: B.Integer; i, count: INTEGER;
+BEGIN
+  B.FromInteger(Base, base); count := Whole.Get(pieces, at); INC(at);
+  FOR i := 1 TO ABS(count) DO
+    B.FromInteger(Whole.Get(pieces, at), digit); INC(at); IF i = 1 THEN new := digit ELSE B.Multiply(new, base, new); B.Add(new, digit, new) END
+  END;
+  IF count < 0 THEN B.Negate(new, new) END; x := new
+END Take;
+
+(** One more fraction at the end. *)
+PROCEDURE Add*(VAR list: List; x: Rational.Number);
+VAR part: B.Integer;
+BEGIN
+  Whole.Add(list.starts, Whole.Count(list.pieces));
+  Rational.Numerator(x, part); Put(list.pieces, part); Rational.Denominator(x, part); Put(list.pieces, part)
+END Add;
+
+(** The fraction at position i, from 0. Another position traps. *)
+PROCEDURE Get*(list: List; i: INTEGER; VAR x: Rational.Number);
+VAR over, under: B.Integer; at: INTEGER;
+BEGIN
+  at := Whole.Get(list.starts, i); Take(list.pieces, at, over); Take(list.pieces, at, under);
+  ASSERT(Rational.FromFraction(over, under, x) = Rational.Ok)
+END Get;
+
+(** The fractions with a space between them, such as "3 -1/2 0". *)
+PROCEDURE Format*(list: List): STRING;
+VAR text: STRING; i: INTEGER; x: Rational.Number;
+BEGIN
+  text := ""; FOR i := 0 TO Count(list) - 1 DO IF i > 0 THEN text := text + " " END; Get(list, i, x); text := text + Rational.Format(x) END
+RETURN text
+END Format;
+END Numbers.Rationals.

@@ -1,0 +1,77 @@
+MODULE Main;
+(* Orders, primitive roots, square roots and logarithms, against trying all numbers one by
+   one, and for large moduli against their definitions. *)
+IMPORT N := Numbers, I := Numbers.Integers, R := Numbers.Residues, Random;
+
+PROCEDURE Failures;
+VAR x: INTEGER;
+BEGIN
+  x := 7;
+  ASSERT(R.Order(2, 4, x) = N.Undefined); ASSERT(R.Order(0, 5, x) = N.Undefined); ASSERT(R.Order(3, 0, x) = N.InvalidRange);
+  ASSERT(R.PrimitiveRoot(8, x) = N.Undefined); ASSERT(R.PrimitiveRoot(0, x) = N.InvalidRange); ASSERT(R.PrimitiveRoot(-7, x) = N.InvalidRange);
+  ASSERT(R.SquareRoot(3, 7, x) = N.Undefined); ASSERT(R.SquareRoot(1, 9, x) = N.InvalidRange); ASSERT(R.SquareRoot(1, -7, x) = N.InvalidRange);
+  ASSERT(R.Logarithm(2, 3, 7, x) = N.Undefined); ASSERT(R.Logarithm(2, 3, 0, x) = N.InvalidRange); ASSERT(R.Logarithm(2, 3, 8, x) = N.Undefined);
+  ASSERT(x = 7)
+END Failures;
+
+(* Every base and every value for one modulus. *)
+PROCEDURE All(m: INTEGER);
+VAR base, value, x, k, y, best, count: INTEGER; first: ARRAY 512 OF INTEGER;
+BEGIN
+  best := -1; count := 0;
+  FOR base := 0 TO m - 1 DO
+    FOR value := 0 TO m - 1 DO first[value] := -1 END; y := 1 MOD m; k := 0; WHILE first[y] < 0 DO first[y] := k; y := y * base MOD m; INC(k) END;
+    FOR value := 0 TO m - 1 DO
+      IF first[value] < 0 THEN ASSERT(R.Logarithm(base, value, m, x) = N.Undefined) ELSE ASSERT(R.Logarithm(base, value, m, x) = N.Ok); ASSERT(x = first[value]) END
+    END;
+    (* k powers before one comes again; they come back to 1 if base has an inverse *)
+    IF I.GCD(base, m) = 1 THEN ASSERT(R.Order(base, m, x) = N.Ok); ASSERT(x = k); IF (k = I.Totient(m)) & (best < 0) THEN best := base END
+    ELSE ASSERT(R.Order(base, m, x) = N.Undefined)
+    END
+  END;
+  IF best >= 0 THEN ASSERT(R.PrimitiveRoot(m, x) = N.Ok); ASSERT(x = best) ELSE ASSERT(R.PrimitiveRoot(m, x) = N.Undefined) END
+END All;
+
+PROCEDURE AllRoots(p: INTEGER);
+VAR a, x, k: INTEGER; root: ARRAY 512 OF INTEGER;
+BEGIN
+  FOR a := 0 TO p - 1 DO root[a] := -1 END; FOR k := p - 1 TO 0 BY -1 DO root[k * k MOD p] := k END;
+  FOR a := 0 TO p - 1 DO
+    IF root[a] < 0 THEN ASSERT(R.SquareRoot(a, p, x) = N.Undefined) ELSE ASSERT(R.SquareRoot(a - p, p, x) = N.Ok); ASSERT(x = root[a]) END
+  END
+END AllRoots;
+
+PROCEDURE Draw(VAR s: Random.State; bound: INTEGER): INTEGER;
+VAR k: INTEGER;
+BEGIN ASSERT(Random.Below(s, bound, k)) RETURN k END Draw;
+
+PROCEDURE Squares(p: INTEGER; VAR s: Random.State);
+VAR i, k, x: INTEGER;
+BEGIN
+  ASSERT(I.IsPrime(p));
+  FOR i := 1 TO 50 DO k := Draw(s, p); ASSERT(R.SquareRoot(I.MulMod(k, k, p), p, x) = N.Ok); ASSERT((x = k) OR (x = p - k)); ASSERT(x <= p - x) END
+END Squares;
+
+(* A logarithm is right if the power is, and the least if it is below the order. *)
+PROCEDURE Logs(base, m, count: INTEGER; VAR s: Random.State);
+VAR i, k, x, order: INTEGER;
+BEGIN
+  ASSERT(R.Order(base, m, order) = N.Ok); ASSERT(I.PowerMod(base, order, m) = 1);
+  FOR i := 1 TO count DO k := Draw(s, order); ASSERT(R.Logarithm(base, I.PowerMod(base, k, m), m, x) = N.Ok); ASSERT(x = k) END
+END Logs;
+
+PROCEDURE main(): INTEGER;
+VAR m, p, q, g, x: INTEGER; s: Random.State;
+BEGIN
+  Failures; Random.Seed(s, 5); FOR m := 1 TO 72 DO All(m) END; All(125); All(128); All(162); All(210); p := 2; WHILE p < 512 DO AllRoots(p); ASSERT(I.NextPrime(p, p) = N.Ok) END;
+  Squares(9223372036854775783, s); Squares(4179340454199820289, s); Squares(1000000007, s); Squares(65537, s);      (* the second is 29 * 2^57 + 1 *)
+  ASSERT(R.PrimitiveRoot(9223372036854775783, g) = N.Ok); ASSERT(R.Order(g, 9223372036854775783, x) = N.Ok); ASSERT(x = 9223372036854775782);
+  ASSERT(R.PrimitiveRoot(2 * 4052555153018976267, g) = N.Ok); ASSERT(R.Order(g, 2 * 4052555153018976267, x) = N.Ok); ASSERT(x = 2 * 1350851717672992089);      (* 2 * 3^39 *)
+  Logs(3, 4179340454199820289, 20, s); Logs(3, 4611686018427387904, 20, s); Logs(5, 1000000007, 20, s); Logs(2, 4052555153018976267, 20, s); Logs(7, 1000003 * 1000033 * 1009, 10, s);
+  (* the largest prime factors of the order: 10^12 and just below the limit *)
+  q := 500000000000; REPEAT ASSERT(I.NextPrime(q, q) = N.Ok) UNTIL I.IsPrime(2 * q + 1); ASSERT(R.PrimitiveRoot(2 * q + 1, g) = N.Ok); Logs(g, 2 * q + 1, 5, s);
+  q := R.MaxPrimeFactor; REPEAT ASSERT(I.PreviousPrime(q, q) = N.Ok) UNTIL I.IsPrime(2 * q + 1); ASSERT(R.PrimitiveRoot(2 * q + 1, g) = N.Ok); Logs(g, 2 * q + 1, 1, s);
+  q := R.MaxPrimeFactor; REPEAT ASSERT(I.NextPrime(q, q) = N.Ok) UNTIL I.IsPrime(2 * q + 1); ASSERT(R.PrimitiveRoot(2 * q + 1, g) = N.Ok); x := 7; ASSERT(R.Logarithm(g, 3 + g, 2 * q + 1, x) = N.TooLarge); ASSERT(x = 7)
+RETURN 0
+END main;
+END Main.

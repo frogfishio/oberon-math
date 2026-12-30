@@ -1,0 +1,104 @@
+(* Polynomials with many variables, many factors and high powers. The same question is asked with few
+   variables, and with others before, between and behind them that must not
+   change the answer. *)
+MODULE Main;
+IMPORT Algebra := Numbers.Algebra, Factors := Numbers.Factors, Groebner := Numbers.Groebner, Text;
+
+VAR seed: INTEGER;
+
+PROCEDURE Random(below: INTEGER): INTEGER;
+BEGIN seed := (seed * 48271 + 11) MOD 2147483647
+RETURN seed DIV 64 MOD below
+END Random;
+
+PROCEDURE Read(text: STRING; VAR p: Algebra.Polynomial);
+VAR at: INTEGER;
+BEGIN ASSERT(Algebra.Parse(text, p, at) = Algebra.Ok)
+END Read;
+
+(* The sum of a1 to a<count> and so on: letters before, between and behind u, v and w. *)
+PROCEDURE Sum(letter: STRING; count: INTEGER): STRING;
+VAR text: STRING; i: INTEGER;
+BEGIN text := letter + "1"; FOR i := 2 TO count DO text := text + (" + " + letter + Text.FromInt(i)) END
+RETURN text
+END Sum;
+
+(* A few terms in u, v and w. *)
+PROCEDURE Small(VAR p: Algebra.Polynomial);
+VAR text: STRING; i: INTEGER;
+BEGIN
+  text := Text.FromInt(1 + Random(9));
+  FOR i := 1 TO 3 DO text := text + (" + " + Text.FromInt(1 + Random(9)) + " u^" + Text.FromInt(Random(3))) + (" v^" + Text.FromInt(Random(3)) + " w^" + Text.FromInt(Random(3))) END; Read(text, p)
+END Small;
+
+(* Rings with 3 + 3 * count variables. A common divisor or a factor that has many
+   variables itself takes too long here. *)
+PROCEDURE Rings(count: INTEGER);
+VAR a, b, c, d, wide, x, y, z: Algebra.Polynomial; f, g: Factors.Factors; i: INTEGER;
+BEGIN
+  Read(Sum("a", count) + " + " + Sum("uu", count) + " + " + Sum("z", count), wide); ASSERT(Algebra.Variables(wide) = 3 * count); ASSERT(Algebra.TotalDegree(wide) = 1);
+  FOR i := 1 TO 12 DO
+    Small(a); Small(b); Small(c);
+    (* (a + wide) b - wide b = a b *)
+    ASSERT(Algebra.Add(a, wide, x) = Algebra.Ok); ASSERT(Algebra.Multiply(x, b, x) = Algebra.Ok); ASSERT(Algebra.Multiply(wide, b, y) = Algebra.Ok); ASSERT(Algebra.Subtract(x, y, x) = Algebra.Ok);
+    ASSERT(Algebra.Multiply(a, b, z) = Algebra.Ok); ASSERT(Algebra.Equal(x, z)); ASSERT(Algebra.Format(x) = Algebra.Format(z));
+    (* A quotient, and a common divisor, with the others in one place or in both. *)
+    ASSERT(Algebra.Divide(y, wide, x) = Algebra.Ok); ASSERT(Algebra.Equal(x, b)); ASSERT(Algebra.Divide(y, b, x) = Algebra.Ok); ASSERT(Algebra.Equal(x, wide));
+    ASSERT(Algebra.Multiply(a, c, x) = Algebra.Ok); ASSERT(Algebra.GCD(z, x, d) = Algebra.Ok); ASSERT(Algebra.Multiply(x, wide, x) = Algebra.Ok); ASSERT(Algebra.GCD(x, z, y) = Algebra.Ok); ASSERT(Algebra.Equal(y, d));
+    ASSERT(Algebra.Multiply(z, wide, z) = Algebra.Ok); IF count <= 3 THEN ASSERT(Algebra.GCD(z, x, y) = Algebra.Ok); ASSERT(Algebra.Multiply(d, wide, x) = Algebra.Ok); ASSERT(Algebra.Equal(y, x)) END;
+    Read(Algebra.Format(z), x); ASSERT(Algebra.Equal(x, z)); ASSERT(Algebra.Degree(x, "z" + Text.FromInt(count)) = 1); ASSERT(Algebra.Degree(x, "u") = Algebra.Degree(b, "u") + Algebra.Degree(a, "u"))
+  END;
+  IF count <= 3 THEN
+    Read("u^2 + v w + 1", a); Read("u - v + 2 w", b); ASSERT(Algebra.Multiply(a, b, x) = Algebra.Ok); ASSERT(Algebra.Multiply(x, b, x) = Algebra.Ok); ASSERT(Factors.Factor(x, f) = Factors.Ok);
+    ASSERT(Algebra.Multiply(x, wide, x) = Algebra.Ok); ASSERT(Factors.Factor(x, g) = Factors.Ok); ASSERT(Factors.Count(f) = 2); ASSERT(Factors.Count(g) = 3); ASSERT(Factors.Product(g, y) = Factors.Ok); ASSERT(Algebra.Equal(x, y))
+  END
+END Rings;
+
+PROCEDURE Same(a, b: Algebra.List);
+VAR p, q: Algebra.Polynomial; i: INTEGER;
+BEGIN ASSERT(Algebra.Count(a) = Algebra.Count(b)); FOR i := 0 TO Algebra.Count(a) - 1 DO Algebra.Get(a, i, p); Algebra.Get(b, i, q); ASSERT(Algebra.Equal(p, q)) END
+END Same;
+
+(* The same basis when others are named that do not occur. *)
+PROCEDURE Bases;
+VAR p: Algebra.Polynomial; given, few, many: Algebra.List; before, behind: STRING; i, k, order: INTEGER;
+BEGIN
+  before := ""; behind := ""; FOR i := 1 TO 50 DO before := before + ("a" + Text.FromInt(i) + " "); behind := behind + (" z" + Text.FromInt(i)) END;
+  FOR i := 1 TO 6 DO
+    Algebra.Clear(given); FOR k := 1 TO 2 DO Small(p); Algebra.AddTo(given, p) END; Read("u^2 + v^2 + w^2 - 3", p); Algebra.AddTo(given, p);
+    order := Groebner.GradedReverse; ASSERT(Groebner.Basis(given, "u v w", order, few) = Groebner.Ok); ASSERT(Groebner.Basis(given, before + "u v w" + behind, order, many) = Groebner.Ok); Same(few, many)
+  END;
+  Algebra.Clear(given); FOR k := 1 TO 40 DO Read("a" + Text.FromInt(k) + " - a" + Text.FromInt(k + 1) + "^2", p); Algebra.AddTo(given, p) END;         (* each is a power of the last *)
+  Read("a41^2 - 1", p); Algebra.AddTo(given, p); ASSERT(Groebner.Basis(given, before, Groebner.Lexicographic, many) = Groebner.Ok); ASSERT(Algebra.Count(many) = 41); 
+  FOR k := 0 TO 40 DO Algebra.Get(many, k, p); IF Algebra.TotalDegree(p) = 2 THEN ASSERT(Algebra.Format(p) = "a41^2 - 1") ELSE ASSERT(Text.EndsWith(Algebra.Format(p), " - 1")) END END
+END Bases;
+
+(* As many variables as there can be. *)
+PROCEDURE Most;
+VAR p, q, r: Algebra.Polynomial;
+BEGIN
+  Read(Sum("x", Algebra.MaxVariables), p); ASSERT(Algebra.Variables(p) = Algebra.MaxVariables); ASSERT(Algebra.Terms(p) = Algebra.MaxVariables);
+  ASSERT(Algebra.Add(p, p, q) = Algebra.Ok); ASSERT(Algebra.Subtract(q, p, r) = Algebra.Ok); ASSERT(Algebra.Equal(p, r)); ASSERT(Algebra.Derivative(p, "x4000", r) = Algebra.Ok); ASSERT(Algebra.Format(r) = "1");
+  Read("y", q); ASSERT(Algebra.Add(p, q, r) = Algebra.TooLarge); ASSERT(Algebra.Substitute(p, "x77", q, r) = Algebra.TooLarge)
+END Most;
+
+(* Many factors, and high degrees. *)
+PROCEDURE Long;
+VAR p, q, g: Algebra.Polynomial; f: Factors.Factors; text: STRING; i, power: INTEGER;
+BEGIN
+  text := "6"; FOR i := 1 TO 500 DO text := text + (" x" + Text.FromInt(i)) END; Read(text + " x7^2 (x1 + x2)^2", p);
+  ASSERT(Factors.Factor(p, f) = Factors.Ok); ASSERT(Factors.Count(f) = 501); Factors.Get(f, 499, q, power); ASSERT(Algebra.Format(q) = "x1 + x2"); ASSERT(power = 2); Factors.Get(f, 500, q, power); ASSERT(Algebra.Format(q) = "x7"); ASSERT(power = 3); ASSERT(Factors.Product(f, q) = Factors.Ok); ASSERT(Algebra.Equal(p, q));
+  Read("(x^30001 + 2) (x + 1)", p); Read("(x + 3) (x + 1)", q); ASSERT(Algebra.GCD(p, q, g) = Algebra.Ok); ASSERT(Algebra.Format(g) = "x + 1");
+  (* These have no terms close together that x + 1 divides by themselves. *)
+  Read("x^30001 + 1", p); ASSERT(Algebra.GCD(p, q, g) = Algebra.Ok); ASSERT(Algebra.Format(g) = "x + 1"); Read("x^30000 + 1", p); ASSERT(Algebra.GCD(p, q, g) = Algebra.Ok); ASSERT(Algebra.Format(g) = "1");
+  Read("(x^200001 + 7 x^1500 - 2) (2 x^9 + x + 1)", p); Read("(x^40 - 3 x + 5) (2 x^9 + x + 1)", q); ASSERT(Algebra.GCD(p, q, g) = Algebra.Ok); ASSERT(Algebra.Format(g) = "2 x^9 + x + 1");
+  ASSERT(Algebra.GCD(q, p, g) = Algebra.Ok); ASSERT(Algebra.Format(g) = "2 x^9 + x + 1");
+  Read("a^2 u + a + u + 1", p); Read("u + 1", q); ASSERT(Algebra.GCD(p, q, g) = Algebra.Ok); ASSERT(Algebra.Format(g) = "1");         (* u + 1 without a^2 u and a *)
+  Read("a b c d e f g h i^600000000", p); ASSERT(Algebra.Multiply(p, p, q) = Algebra.TooLarge)
+END Long;
+
+PROCEDURE main(): INTEGER;
+BEGIN seed := 4711; Rings(1); Rings(2); Rings(3); Rings(11); Rings(40); Bases; Most; Long
+RETURN 0
+END main;
+END Main.

@@ -1,0 +1,1053 @@
+(** Hypothesis tests. Each fills a Result with the statistic and p, the chance of a
+   statistic at least this far out if nothing but chance is at work.
+
+     status := H.Welch(before, 12, after, 15, r);
+     IF (status = N.Ok) & (r.p < 0.01) THEN ... END;
+     status := H.Interval(r, 0.95, low, high)
+
+   A failing call names the reason and leaves the result alone. The tests that sort
+   (MannWhitney, Wilcoxon, the shifts and KolmogorovSmirnov) copy the samples while they run, and
+   give the memory back. For whole vectors of Numbers.Matrix take Numbers.SampleTests.
+
+   TooLarge for a statistic says that no REAL holds it, so that p is next to 0, below 1e-153:
+   the data are overwhelmingly against the assumption. For a t test it can also be the
+   difference itself that no REAL holds, and then p can be anything: divide the values by
+   1000 first. A total beyond MaxCount gives TooLarge too, and so do more than 3037000499
+   values for a test that sorts. NoMemory: there is no room for a copy of the samples. *)
+MODULE Numbers.Tests;
+IMPORT Math, N := Numbers, W := Numbers.Internal.Wide, K := Numbers.Internal.Kernel, D := Numbers.Distributions, X := Numbers.Internal.Scaled, U := Numbers.Statistics, Room := Numbers.Internal.Room;
+
+CONST
+  MaxRanked = 3037000499;          (* LIMITS.md#values-in-a-rank-test: of both samples together, for the tests that sort: beyond it n (n + 1), the sum of the doubled
+                                      ranks, has no room in an INTEGER. *)
+  (** The largest total of a table of counts, 2^53. From there on a REAL does not tell every count
+     from the next. Beyond it GoodnessOfFit and Independence answer TooLarge. *)
+  MaxCount* = 9007199254740992;    (* LIMITS.md#largest-count *)
+
+  (* The exact tests by ranks and paths take time that grows with a power of the counts. Beyond
+     these numbers p comes from an approximation. *)
+  (** MannWhitney gives the exact p for up to so many values in both samples together. *)
+  ExactRanks* = 100;               (* LIMITS.md#exact-tests *)
+  (** MannWhitney gives the exact p also if one sample has at most so many values, and both together
+     at most FewTotal. *)
+  FewRanks* = 8;                   (* LIMITS.md#exact-tests *)
+  (** The largest number of values in both samples for that. *)
+  FewTotal* = 1000;                (* LIMITS.md#exact-tests *)
+  (** Wilcoxon gives the exact p for up to so many pairs that differ. *)
+  ExactSigns* = 200;               (* LIMITS.md#exact-tests *)
+  (** KolmogorovSmirnovTwo gives the exact p while countX * countY is at most this. *)
+  ExactPaths* = 1000000;           (* LIMITS.md#exact-tests *)
+  (** KolmogorovSmirnov gives the exact p for up to so many values. *)
+  ExactSteps* = 2000;              (* LIMITS.md#exact-tests *)
+
+  Nothing = 0; Place = 1; Spread = 2; SpreadRatio = 3; Odds = 4;    (* what Interval is about *)
+  Side = 1000; Band = 40; Window = 340; MaxSums = 400000;  (* LIMITS.md#tables-of-the-exact-tests *)
+  MaxWhole = 9.0E+18;              (* a little below 2^63, for counts that are kept in an INTEGER. LIMITS.md#whole-numbers-in-64-bits *)
+
+TYPE
+  (** What a test found. statistic is t, chi squared, F, D, U, V or the odds ratio, as the test says.
+     less and greater are the chances of a statistic at most and at least as large, if there is
+     nothing to find. p looks both ways: it is twice the smaller of the two, at most 1. Fisher adds
+     up all tables that are not likelier instead. GoodnessOfFit, Independence and both tests of
+     Kolmogorov and Smirnov have no direction: p is the chance of a statistic at least as large, and
+     less and greater are NaN.
+     degrees are the degrees of freedom, and degreesBelow the second ones of F. estimate is what
+     Interval encloses. smallest is the smallest expected count of a test by chi squared: below
+     about 5 its p is a rough one. exact tells whether p is exact under the assumptions of the
+     test, or an approximation. A p below MinNormal, 2.2E-308, is never called exact: no REAL holds its
+     digits, and it may come out as 0. KolmogorovSmirnov alone
+     gives 0 with exact as TRUE, if up to 2000 values all lie at one end of the range of the distribution or beyond it. *)
+  Result* = RECORD
+    statistic*: REAL;              (* t, chi squared, F, D, U, V or the odds ratio *)
+    p*: REAL;                      (* both ways *)
+    less*, greater*: REAL;         (* one-sided, NaN where there is no direction *)
+    degrees*, degreesBelow*: REAL; (* degrees of freedom, and the second ones of F *)
+    estimate*: REAL;               (* what Interval encloses *)
+    smallest*: REAL;               (* chi squared of counts: the smallest expected count *)
+    exact*: BOOLEAN;               (* p is exact under the assumptions of the test, and has its digits *)
+    about: INTEGER; error: REAL;
+    a, b, c, d: INTEGER
+  END;
+  (* What a sample tells: its mean is first + offset, and squares is the sum of squares about it. *)
+  Moments = RECORD count: INTEGER; first, offset, squares: X.Number END;
+  Ranks = ARRAY FewTotal OF INTEGER;
+  Chances = POINTER TO RECORD v: ARRAY MaxSums OF W.Real END;
+  Wholes = POINTER TO RECORD v: ARRAY MaxSums OF INTEGER END;
+  (* What a task on sorted samples needs, and its answer *)
+  Work = RECORD(Room.Context)
+    countX, countY: INTEGER; d: D.Distribution; confidence: REAL;
+    status: INTEGER; r: Result; estimate, low, high: REAL
+  END;
+
+PROCEDURE Clear(VAR r: Result);
+BEGIN
+  r.statistic := N.NaN; r.p := N.NaN; r.less := N.NaN; r.greater := N.NaN; r.degrees := N.NaN; r.degreesBelow := N.NaN;
+  r.estimate := N.NaN; r.smallest := N.NaN; r.exact := FALSE; r.about := Nothing; r.error := N.NaN;
+  r.a := 0; r.b := 0; r.c := 0; r.d := 0
+END Clear;
+
+(* Twice the smaller side, at most 1. *)
+PROCEDURE BothSides(VAR r: Result);
+BEGIN r.p := 2.0 * r.less; IF r.greater < r.less THEN r.p := 2.0 * r.greater END; IF r.p > 1.0 THEN r.p := 1.0 END END BothSides;
+
+(* Whether x, a chance or a ratio of squares, is above 0 and has all its digits as a REAL. *)
+PROCEDURE IsHeld(x: REAL): BOOLEAN;
+BEGIN RETURN (x >= N.MinNormal) & (x <= N.MaxReal) END IsHeld;      (* LIMITS.md#least-exact-p *)
+
+PROCEDURE Sides(VAR r: Result; status: INTEGER; d: D.Distribution);
+BEGIN
+  ASSERT(status = N.Ok);
+  r.less := D.Lower(d, r.statistic); r.greater := D.Upper(d, r.statistic); BothSides(r)
+END Sides;
+
+(* ---- Means and variances ---- *)
+
+PROCEDURE Fits(count, length, least: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := N.Ok; IF (count < 0) OR (count > length) THEN status := N.InvalidRange ELSIF count < least THEN status := N.TooFew END
+RETURN status
+END Fits;
+
+(* What the sample x tells, or that of the differences x - y for paired. Everything is counted
+   from the first value, and the squares are taken in the unit of the largest deviation from it.
+   So a small spread keeps its digits, however large the values are. In the unit of the
+   largest value, the squares of a spread below 1e-154 of it have no room in a REAL. *)
+PROCEDURE Measure(x, y: ARRAY OF REAL; count: INTEGER; paired: BOOLEAN; VAR m: Moments): INTEGER;
+VAR i, up, unit, status: INTEGER; most, far: REAL; start, v, mean, sum: W.Real;
+
+  (* The value i times 2^up, or how far it is from start. *)
+  PROCEDURE Take(i: INTEGER; VAR v: W.Real);
+  VAR a, b: REAL;
+  BEGIN
+    a := x[i]; PACK(a, up); b := 0.0; IF paired THEN b := y[i]; PACK(b, up) END; W.Sum(a, -b, v)
+  END Take;
+
+  PROCEDURE Deviation(i: INTEGER; VAR v: W.Real);
+  BEGIN Take(i, v); W.Subtract(v, start, v); W.Scale(v, -unit) END Deviation;
+
+BEGIN
+  status := N.Ok; most := 0.0; unit := 0;
+  FOR i := 0 TO count - 1 DO
+    IF ~Math.IsFinite(x[i]) OR paired & ~Math.IsFinite(y[i]) THEN status := N.NotFinite
+    ELSE IF ABS(x[i]) > most THEN most := ABS(x[i]) END; IF paired & (ABS(y[i]) > most) THEN most := ABS(y[i]) END
+    END
+  END;
+  IF status = N.Ok THEN
+    (* Room for a difference of differences at the upper end, and for the digits at the lower one. *)
+    up := 0; IF most > 1.0E+300 THEN up := -3 ELSIF most < 1.0E-200 THEN up := 300 END;  (* LIMITS.md#staying-inside-the-reals *)
+    Take(0, start); far := 0.0;
+    FOR i := 1 TO count - 1 DO Deviation(i, v); IF ABS(v.hi) > far THEN far := ABS(v.hi) END END;
+    IF far > 0.0 THEN UNPK(far, unit) END;
+    W.Set(0.0, 0.0, mean); sum := mean;
+    FOR i := 1 TO count - 1 DO Deviation(i, v); W.Add(mean, v, mean) END; W.DivideReal(mean, FLT(count), mean);
+    FOR i := 0 TO count - 1 DO Deviation(i, v); W.Subtract(v, mean, v); W.Multiply(v, v, v); W.Add(sum, v, sum) END;
+    m.count := count; X.Take(start, m.first); X.Take(mean, m.offset); X.Take(sum, m.squares);
+    IF m.first.r.hi # 0.0 THEN m.first.n := m.first.n - up END;
+    IF m.offset.r.hi # 0.0 THEN m.offset.n := m.offset.n + unit - up END;
+    IF m.squares.r.hi # 0.0 THEN m.squares.n := m.squares.n + 2 * (unit - up) END
+  END
+RETURN status
+END Measure;
+
+(* The mean of a less that of b. *)
+PROCEDURE Apart(a, b: Moments; VAR r: X.Number);
+VAR s, t: X.Number;
+BEGIN X.Less(b.first, s); X.Plus(a.first, s, s); X.Less(b.offset, t); X.Plus(a.offset, t, t); X.Plus(s, t, r) END Apart;
+
+(* a := a / x *)
+PROCEDURE Share(VAR a: X.Number; x: REAL);
+VAR t: X.Number;
+BEGIN X.Set(x, t); X.Over(a, t, a) END Share;
+
+(* Student's test of a mean, or of a difference of means, that has this squared error. *)
+PROCEDURE ByStudent(mean, square, degrees: X.Number; VAR result: Result): INTEGER;
+VAR r: Result; d: D.Distribution; t, e: X.Number; status: INTEGER;
+BEGIN
+  status := N.Undefined;
+  IF square.r.hi > 0.0 THEN
+    Clear(r); X.Root(square, e); X.Over(mean, e, t);
+    r.statistic := X.Value(t); r.degrees := X.Value(degrees); r.error := X.Value(e); r.estimate := X.Value(mean); r.about := Place;
+    IF N.IsInfinite(r.statistic) OR N.IsInfinite(r.estimate) THEN status := N.TooLarge
+    ELSE Sides(r, D.Student(r.degrees, d), d); result := r; status := N.Ok
+    END
+  END
+RETURN status
+END ByStudent;
+
+(* The squared error of a mean: squares / (count (count - 1)). *)
+PROCEDURE SquaredError(m: Moments; VAR r: X.Number);
+BEGIN r := m.squares; Share(r, FLT(m.count)); Share(r, FLT(m.count - 1)) END SquaredError;
+
+PROCEDURE One(x, y: ARRAY OF REAL; count: INTEGER; paired: BOOLEAN; expected: REAL; VAR r: Result): INTEGER;
+VAR m, other: Moments; status: INTEGER; e, t, n: X.Number;
+BEGIN
+  status := Measure(x, y, count, paired, m);
+  IF status = N.Ok THEN
+    SquaredError(m, e); X.Set(expected, other.first); X.Set(0.0, other.offset); Apart(m, other, t); X.Set(FLT(count - 1), n);
+    status := ByStudent(t, e, n, r);
+    IF status = N.Ok THEN X.Plus(m.first, m.offset, t); r.estimate := X.Value(t); r.exact := IsHeld(r.p) END
+  END
+RETURN status
+END One;
+
+(** Student's test: is the mean of what the values were drawn from the expected one?
+   less is small when the values lie below it. Exact for normal data. At least 2
+   values, not all the same. A spread that is tiny beside expected keeps its digits. TooLarge
+   if t is larger than any REAL. *)
+PROCEDURE OneSample*(values: ARRAY OF REAL; count: INTEGER; expected: REAL; VAR r: Result): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := Fits(count, LEN(values), 2); IF (status = N.Ok) & ~Math.IsFinite(expected) THEN status := N.InvalidRange END;  (* LIMITS.md#fewest-values *)
+  IF status = N.Ok THEN status := One(values, values, count, FALSE, expected, r) END
+RETURN status
+END OneSample;
+
+(** The same things measured twice: x[i] and y[i] belong together, as before and after for one
+   patient. Student's test of the differences x[i] - y[i] against 0. If the two samples are of
+   different things take Welch or TwoSample, which know nothing of pairs and give another p.
+   Exact for normal differences. They keep their digits beside values of any size. Undefined if all are the same,
+   and TooLarge if t or their mean is larger than any REAL. *)
+PROCEDURE Paired*(x, y: ARRAY OF REAL; count: INTEGER; VAR r: Result): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := Fits(count, Math.Min(LEN(x), LEN(y)), 2);  (* LIMITS.md#fewest-values *)
+  IF status = N.Ok THEN status := One(x, y, count, TRUE, 0.0, r) END
+RETURN status
+END Paired;
+
+(* What two samples tell. *)
+PROCEDURE Two(x: ARRAY OF REAL; countX: INTEGER; y: ARRAY OF REAL; countY: INTEGER; VAR a, b: Moments): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := Fits(countX, LEN(x), 2); IF status = N.Ok THEN status := Fits(countY, LEN(y), 2) END;  (* LIMITS.md#fewest-values *)
+  IF status = N.Ok THEN status := Measure(x, x, countX, FALSE, a) END;
+  IF status = N.Ok THEN status := Measure(y, y, countY, FALSE, b) END
+RETURN status
+END Two;
+
+(** Do x and y have the same mean? For samples of different things: x[i] has nothing to do with
+   y[i]. If each x[i] belongs to y[i] take Paired, which usually finds a smaller difference.
+   Student's test for two samples whose variances are the same; when in doubt take Welch. Exact for normal data. less is small when x lies below y. Undefined if neither sample
+   has a spread, and TooLarge if t or the difference of the means is larger than any REAL. *)
+PROCEDURE TwoSample*(x: ARRAY OF REAL; countX: INTEGER; y: ARRAY OF REAL; countY: INTEGER; VAR r: Result): INTEGER;
+VAR a, b: Moments; status: INTEGER; e, f, t, n: X.Number;
+BEGIN
+  status := Two(x, countX, y, countY, a, b);
+  IF status = N.Ok THEN
+    (* The common variance times 1 / countX + 1 / countY. *)
+    X.Plus(a.squares, b.squares, e); X.Set(FLT(countX + countY - 2), n); X.Over(e, n, e);
+    X.Set(1.0, t); f := t; Share(t, FLT(countX)); Share(f, FLT(countY)); X.Plus(t, f, f); X.Times(e, f, e);
+    Apart(a, b, t); status := ByStudent(t, e, n, r); IF status = N.Ok THEN r.exact := IsHeld(r.p) END
+  END
+RETURN status
+END TwoSample;
+
+(** The question of TwoSample without the assumption of one variance: take this one when in doubt. The
+   degrees of freedom are those of Welch and Satterthwaite, and p is approximate. Undefined
+   and TooLarge as for TwoSample. *)
+PROCEDURE Welch*(x: ARRAY OF REAL; countX: INTEGER; y: ARRAY OF REAL; countY: INTEGER; VAR r: Result): INTEGER;
+VAR a, b: Moments; status: INTEGER; e, f, s, t, n: X.Number;
+BEGIN
+  status := Two(x, countX, y, countY, a, b);
+  IF status = N.Ok THEN
+    SquaredError(a, e); SquaredError(b, f); X.Plus(e, f, s); n := s;
+    IF s.r.hi > 0.0 THEN
+      X.Times(s, s, n); X.Times(e, e, e); Share(e, FLT(countX - 1)); X.Times(f, f, f); Share(f, FLT(countY - 1));
+      X.Plus(e, f, e); X.Over(n, e, n)
+    END;
+    Apart(a, b, t); status := ByStudent(t, s, n, r)
+  END
+RETURN status
+END Welch;
+
+(** Is the variance the expected one? The chi squared test for normal data, exact for
+   those and misleading for others. Undefined for equal values. TooLarge if the
+   statistic lies outside the REALs with all their digits, 2.3e-308 to 1.7e308. *)
+PROCEDURE Variance*(values: ARRAY OF REAL; count: INTEGER; expected: REAL; VAR result: Result): INTEGER;
+VAR m: Moments; status: INTEGER; r: Result; d: D.Distribution; s: X.Number;
+BEGIN
+  status := Fits(count, LEN(values), 2); IF (status = N.Ok) & ~((expected > 0.0) & Math.IsFinite(expected)) THEN status := N.InvalidRange END;  (* LIMITS.md#fewest-values *)
+  IF status = N.Ok THEN status := Measure(values, values, count, FALSE, m) END;
+  IF (status = N.Ok) & (m.squares.r.hi = 0.0) THEN status := N.Undefined END;
+  IF status = N.Ok THEN
+    Clear(r); s := m.squares; Share(s, expected); r.statistic := X.Value(s);
+    r.degrees := FLT(count - 1); s := m.squares; Share(s, r.degrees); r.estimate := X.Value(s);
+    IF ~IsHeld(r.statistic) OR N.IsInfinite(r.estimate) THEN status := N.TooLarge
+    ELSE r.about := Spread; Sides(r, D.ChiSquared(r.degrees, d), d); r.exact := IsHeld(r.p); result := r
+    END
+  END
+RETURN status
+END Variance;
+
+(** Do x and y have the same variance? The F test for normal data, exact for those and
+   misleading for others. The statistic is the variance of x over that of y. Undefined if
+   one of them is 0. TooLarge if the statistic lies outside 2.3e-308 to 1.7e308. *)
+PROCEDURE VarianceRatio*(x: ARRAY OF REAL; countX: INTEGER; y: ARRAY OF REAL; countY: INTEGER; VAR result: Result): INTEGER;
+VAR a, b: Moments; status: INTEGER; r: Result; d: D.Distribution; u, v: X.Number;
+BEGIN
+  status := Two(x, countX, y, countY, a, b);
+  IF (status = N.Ok) & ((a.squares.r.hi = 0.0) OR (b.squares.r.hi = 0.0)) THEN status := N.Undefined END;
+  IF status = N.Ok THEN
+    Clear(r); r.degrees := FLT(countX - 1); r.degreesBelow := FLT(countY - 1);
+    u := a.squares; Share(u, r.degrees); v := b.squares; Share(v, r.degreesBelow); X.Over(u, v, u);
+    r.statistic := X.Value(u); r.estimate := r.statistic; r.about := SpreadRatio;
+    IF ~IsHeld(r.statistic) THEN status := N.TooLarge ELSE Sides(r, D.F(r.degrees, r.degreesBelow, d), d); r.exact := IsHeld(r.p); result := r END
+  END
+RETURN status
+END VarianceRatio;
+
+(* ---- Counts ---- *)
+
+(* Add (count - expected)^2 / expected. *)
+PROCEDURE Pull(VAR sum: X.Number; count: INTEGER; expected: X.Number; VAR r: Result);
+VAR t: X.Number; e: REAL;
+BEGIN
+  X.Set(-FLT(count), t); X.Plus(expected, t, t); X.Times(t, t, t); X.Over(t, expected, t); X.Plus(sum, t, sum);
+  e := X.Value(expected); IF ~(e >= r.smallest) THEN r.smallest := e END
+END Pull;
+
+(* From a sum of such pulls to the result. *)
+PROCEDURE ByCounts(sum: X.Number; degrees: INTEGER; r: Result; VAR result: Result): INTEGER;
+VAR d: D.Distribution; t: Result; status: INTEGER;
+BEGIN
+  t := r; t.statistic := X.Value(sum); t.degrees := FLT(degrees); status := N.TooLarge;
+  IF ~N.IsInfinite(t.statistic) THEN
+    ASSERT(D.ChiSquared(t.degrees, d) = N.Ok); t.p := D.Upper(d, t.statistic); result := t; status := N.Ok
+  END
+RETURN status
+END ByCounts;
+
+(** Pearson's test: do the observed counts follow the expected ones? Only the
+   proportions of expected matter: they are scaled to the observed total. fitted is the
+   number of parameters that were estimated from the same counts, often 0. p is
+   approximate: see smallest. TooLarge if chi squared is larger than any REAL:
+   something was counted where next to nothing was expected. p is next to 0 then, but look at
+   expected first, as this is often a mistake in it. *)
+PROCEDURE GoodnessOfFit*(observed: ARRAY OF INTEGER; expected: ARRAY OF REAL; count, fitted: INTEGER; VAR result: Result): INTEGER;
+VAR status, i, total: INTEGER; r: Result; sum, all, e, n: X.Number;
+BEGIN
+  status := Fits(count, Math.Min(LEN(observed), LEN(expected)), 2); total := 0;  (* LIMITS.md#fewest-values *)
+  IF (status = N.Ok) & (fitted < 0) THEN status := N.InvalidRange
+  ELSIF (status = N.Ok) & (count - 1 - fitted < 1) THEN status := N.TooFew
+  END;
+  i := 0;
+  WHILE (status = N.Ok) & (i < count) DO
+    IF ~((expected[i] > 0.0) & (expected[i] <= N.MaxReal)) OR (observed[i] < 0) THEN status := N.InvalidRange
+    ELSIF observed[i] > MaxCount - total THEN status := N.TooLarge
+    ELSE total := total + observed[i]; INC(i)
+    END
+  END;
+  IF (status = N.Ok) & (total = 0) THEN status := N.TooFew END;
+  IF status = N.Ok THEN
+    Clear(r); X.Set(0.0, sum); X.Set(0.0, all);      (* only proportions matter *)
+    FOR i := 0 TO count - 1 DO X.Set(expected[i], e); X.Plus(all, e, all) END;
+    FOR i := 0 TO count - 1 DO X.Set(expected[i], e); X.Over(e, all, e); X.Set(FLT(total), n); X.Times(e, n, e); Pull(sum, observed[i], e, r) END;
+    status := ByCounts(sum, count - 1 - fitted, r, result)
+  END
+RETURN status
+END GoodnessOfFit;
+
+(** Pearson's test: does the column of a table depend on its row? The first rows and
+   columns count. No correction for continuity. p is approximate: see smallest. For a
+   table of 2 by 2, Fisher is exact. A row or column of zeros gives Undefined. *)
+PROCEDURE Independence*(table: ARRAY OF ARRAY OF INTEGER; rows, columns: INTEGER; VAR result: Result): INTEGER;
+VAR status, i, j, total, down: INTEGER; r: Result; sum, e, n: X.Number;
+
+  PROCEDURE Row(i: INTEGER): INTEGER;
+  VAR j, n: INTEGER;
+  BEGIN n := 0; FOR j := 0 TO columns - 1 DO n := n + table[i][j] END RETURN n END Row;
+
+  PROCEDURE Column(j: INTEGER): INTEGER;
+  VAR i, n: INTEGER;
+  BEGIN n := 0; FOR i := 0 TO rows - 1 DO n := n + table[i][j] END RETURN n END Column;
+
+BEGIN
+  status := Fits(rows, LEN(table), 2); IF status = N.Ok THEN status := Fits(columns, LEN(table[0]), 2) END; total := 0;  (* LIMITS.md#fewest-values *)
+  i := 0;
+  WHILE (status = N.Ok) & (i < rows) DO
+    FOR j := 0 TO columns - 1 DO
+      IF status = N.Ok THEN
+        IF table[i][j] < 0 THEN status := N.InvalidRange
+        ELSIF table[i][j] > MaxCount - total THEN status := N.TooLarge
+        ELSE total := total + table[i][j]
+        END
+      END
+    END;
+    INC(i)
+  END;
+  IF status = N.Ok THEN
+    FOR i := 0 TO rows - 1 DO IF Row(i) = 0 THEN status := N.Undefined END END;
+    FOR j := 0 TO columns - 1 DO IF Column(j) = 0 THEN status := N.Undefined END END
+  END;
+  IF status = N.Ok THEN
+    Clear(r); X.Set(0.0, sum);
+    FOR j := 0 TO columns - 1 DO
+      down := Column(j);
+      FOR i := 0 TO rows - 1 DO X.Set(FLT(Row(i)), e); Share(e, FLT(total)); X.Set(FLT(down), n); X.Times(e, n, e); Pull(sum, table[i][j], e, r) END
+    END;
+    status := ByCounts(sum, (rows - 1) * (columns - 1), r, result)
+  END
+RETURN status
+END Independence;
+
+(** Fisher's exact test of the table with rows a, b and c, d. greater is small when a
+   and d are larger than chance makes them. p adds the chances of all tables that are
+   not likelier than this one, to 14 digits. The statistic is the odds ratio a d / (b c).
+   The total may be up to Distributions.MaxPopulation. *)
+PROCEDURE Fisher*(a, b, c, d: INTEGER; VAR result: Result): INTEGER;
+VAR status, low, high, mode, near, far, k: INTEGER; r: Result; h: D.Distribution; limit: REAL; u, v: W.Real;
+
+  PROCEDURE Rare(k: INTEGER): BOOLEAN;
+  BEGIN RETURN D.Density(h, FLT(k)) <= limit END Rare;
+
+BEGIN
+  IF (a < 0) OR (b < 0) OR (c < 0) OR (d < 0) THEN status := N.InvalidRange
+  ELSIF (a > D.MaxPopulation) OR (b > D.MaxPopulation) OR (c > D.MaxPopulation) OR (d > D.MaxPopulation) OR
+        (a + b + c + d > D.MaxPopulation) THEN status := N.TooLarge
+  ELSIF (a + b = 0) OR (c + d = 0) OR (a + c = 0) OR (b + d = 0) THEN status := N.Undefined
+  ELSE
+    status := D.Hypergeometric(a + b + c + d, a + c, a + b, h); ASSERT(status = N.Ok); Clear(r);
+    r.less := D.Lower(h, FLT(a)); r.greater := D.Upper(h, FLT(a - 1)); limit := D.Density(h, FLT(a)) * (1.0 + 1.0E-14);
+    low := Math.Max(0, a - d); high := Math.Min(a + b, a + c); mode := (a + b + 1) * (a + c + 1) DIV (a + b + c + d + 2);
+    IF a = mode THEN r.p := 1.0
+    ELSIF a > mode THEN      (* far is rare or below the range, near is not or is the mode *)
+      far := low - 1; near := mode;
+      IF Rare(near) THEN far := near
+      ELSE WHILE near - far > 1 DO k := (near + far) DIV 2; IF Rare(k) THEN far := k ELSE near := k END END
+      END;
+      r.p := r.greater + D.Lower(h, FLT(far))
+    ELSE
+      far := high + 1; near := mode;
+      IF Rare(near) THEN far := near
+      ELSE WHILE far - near > 1 DO k := (near + far) DIV 2; IF Rare(k) THEN far := k ELSE near := k END END
+      END;
+      r.p := r.less + D.Upper(h, FLT(far - 1))
+    END;
+    IF r.p > 1.0 THEN r.p := 1.0 END;
+    IF (b = 0) OR (c = 0) THEN r.statistic := N.Infinity
+    ELSE W.Product(FLT(a), FLT(d), u); W.Product(FLT(b), FLT(c), v); W.Divide(u, v, u); r.statistic := W.Round(u, 0)
+    END;
+    r.estimate := r.statistic; r.exact := IsHeld(D.Density(h, FLT(a))); r.about := Odds;      (* below that Rare cannot compare the chances *)
+    r.a := a; r.b := b; r.c := c; r.d := d; result := r
+  END
+RETURN status
+END Fisher;
+
+(* ---- Intervals ---- *)
+
+(* The chance of a or more, or of a or fewer, when the odds ratio is exp(l). *)
+PROCEDURE OddsTail(r: Result; l: REAL; more: BOOLEAN): REAL;
+VAR up, down, w, t: W.Real; n: INTEGER; y: REAL;
+
+  PROCEDURE Run(step: INTEGER; VAR sum: W.Real);    (* the terms beyond a, that of a being 1 *)
+  VAR a, b, c, d: INTEGER; term, f, g: W.Real; going: BOOLEAN;
+  BEGIN
+    a := r.a; b := r.b; c := r.c; d := r.d; W.Set(0.0, 0.0, sum); W.Set(1.0, 0.0, term); going := TRUE;
+    WHILE going DO
+      IF step > 0 THEN W.Product(FLT(b), FLT(c), f); W.Product(FLT(a + 1), FLT(d + 1), g); W.Multiply(f, w, f)
+      ELSE W.Product(FLT(a), FLT(d), f); W.Product(FLT(b + 1), FLT(c + 1), g); W.Multiply(g, w, g)
+      END;
+      W.Multiply(term, f, term); W.Divide(term, g, term); W.Add(sum, term, sum);
+      a := a + step; d := d + step; b := b - step; c := c - step;
+      going := (term.hi > 1.0E-30 * sum.hi) & (sum.hi < 1.0E+100)  (* LIMITS.md#parts-too-small-to-count, LIMITS.md#staying-inside-the-reals *)
+    END
+  END Run;
+
+BEGIN
+  W.Set(l, 0.0, w); W.Exp(w, w, n); W.Scale(w, n); Run(1, up); Run(-1, down);
+  IF more THEN W.AddReal(up, 1.0, up) ELSE t := up; W.AddReal(down, 1.0, up); down := t END;
+  W.Add(up, down, t); W.Divide(up, t, up); y := W.Round(up, 0)
+RETURN y
+END OddsTail;
+
+(* The odds ratio for which the tail has the chance q. It grows with l for more. *)
+PROCEDURE OddsEnd(r: Result; q: REAL; more: BOOLEAN): REAL;
+VAR low, high, step: REAL;
+
+  PROCEDURE Above(l: REAL): BOOLEAN;
+  BEGIN RETURN (OddsTail(r, l, more) > q) = more END Above;
+
+BEGIN
+  (* Start from the table with a half added to each count. 300 only guards the loop: the end
+     satisfies odds >= q / n^2, and with n <= 1e9 and q >= 5e-17 its logarithm is within 80. *)
+  low := Math.Log((FLT(r.a) + 0.5) * (FLT(r.d) + 0.5) / ((FLT(r.b) + 0.5) * (FLT(r.c) + 0.5))); high := low; step := 0.5;
+  IF Above(low) THEN REPEAT high := low; low := low - step; step := 2.0 * step UNTIL (low < -300.0) OR ~Above(low)  (* LIMITS.md#marks-that-no-value-reaches *)
+  ELSE REPEAT low := high; high := high + step; step := 2.0 * step UNTIL (high > 300.0) OR Above(high)  (* LIMITS.md#marks-that-no-value-reaches *)
+  END;
+  WHILE high - low > 1.0E-15 * (1.0 + ABS(low)) DO
+    step := 0.5 * (low + high); IF Above(step) THEN high := step ELSE low := step END;
+    IF (step = low) & (N.NextUp(low) >= high) THEN low := high END
+  END
+RETURN Math.Exp(high)
+END OddsEnd;
+
+(** The interval that holds the true value in this share of cases, such as 0.95. It is
+   about: the mean (OneSample), the difference of means (Paired, TwoSample, Welch), the
+   variance, the ratio of variances, or the odds ratio (Fisher). Both sides leave out
+   the same chance. The other tests give Undefined. An end can be infinite, and the status is Ok: that
+   of the odds ratio if a count of 0 leaves it open, and any that no REAL holds. *)
+PROCEDURE Interval*(r: Result; confidence: REAL; VAR low, high: REAL): INTEGER;
+VAR status: INTEGER; q, x: REAL; d: D.Distribution;
+BEGIN
+  status := N.Ok; q := 0.5 * (1.0 - confidence);
+  IF ~((confidence > 0.0) & (confidence < 1.0)) THEN status := N.InvalidRange
+  ELSIF r.about = Place THEN
+    ASSERT(D.Student(r.degrees, d) = N.Ok); x := D.InverseUpper(d, q);
+    low := r.estimate - x * r.error; high := r.estimate + x * r.error
+  ELSIF r.about = Spread THEN
+    ASSERT(D.ChiSquared(r.degrees, d) = N.Ok);
+    low := r.estimate * (r.degrees / D.InverseUpper(d, q)); high := r.estimate * (r.degrees / D.InverseLower(d, q))
+  ELSIF r.about = SpreadRatio THEN
+    ASSERT(D.F(r.degrees, r.degreesBelow, d) = N.Ok);
+    low := r.estimate / D.InverseUpper(d, q); high := r.estimate / D.InverseLower(d, q)
+  ELSIF r.about = Odds THEN
+    low := 0.0; high := N.Infinity;
+    IF (r.a > 0) & (r.d > 0) THEN low := OddsEnd(r, q, TRUE) END;
+    IF (r.b > 0) & (r.c > 0) THEN high := OddsEnd(r, q, FALSE) END
+  ELSE status := N.Undefined
+  END
+RETURN status
+END Interval;
+
+(* ---- Ranks ---- *)
+
+(* Sort both samples and give every value twice its rank in the pool of both. Equal values share the
+   middle of their ranks. rank[i] belongs to place i of the pool, and is filled only if all have room:
+   the exact tests need no more. sum is that of x, and ties the sum of t^3 - t over groups of t, as a
+   pair of REALs: an INTEGER overflows at t = 2097153. groups counts the values that differ. *)
+PROCEDURE Rank(VAR x, y: ARRAY OF REAL; countX, countY: INTEGER; VAR rank: Ranks; VAR sum: INTEGER; VAR ties: W.Real; VAR groups: INTEGER);
+VAR i, j, k, n, first, own: INTEGER; v: REAL; t: W.Real;
+BEGIN
+  ASSERT(U.Sort(x, countX) = N.Ok); IF countY > 0 THEN ASSERT(U.Sort(y, countY) = N.Ok) END;
+  i := 0; j := 0; sum := 0; groups := 0; W.Set(0.0, 0.0, ties);
+  WHILE i + j < countX + countY DO
+    IF (j = countY) OR (i < countX) & (x[i] <= y[j]) THEN v := x[i] ELSE v := y[j] END;
+    first := i + j; own := i;
+    WHILE (i < countX) & (x[i] = v) DO INC(i) END;
+    WHILE (j < countY) & (y[j] = v) DO INC(j) END;
+    n := i + j - first; INC(groups); sum := sum + (i - own) * (2 * first + n + 1);
+    W.Product(FLT(n), FLT(n - 1), t); W.MultiplyReal(t, FLT(n + 1), t); W.Add(ties, t, ties);
+    IF countX + countY <= LEN(rank) THEN FOR k := first TO i + j - 1 DO rank[k] := 2 * first + n + 1 END END
+  END
+END Rank;
+
+(* The same for values without ties, whose ranks are step, 2 step, ...: the coefficients of the product of
+   (1 - q^(more + i)) / (1 - q^i) for i from 1 to part, with more = count - part. Every number on the way is
+   whole and below 2^100, so nothing is rounded. *)
+PROCEDURE CountUntied(step, count, part: INTEGER; VAR ways: Chances);
+VAR i, j, least, places, gap: INTEGER; t: W.Real;
+BEGIN      (* coefficient j stands at least + step j *)
+  least := step * (part * (part + 1) DIV 2); places := part * (count - part); W.Set(1.0, 0.0, ways.v[least]);
+  FOR i := 1 TO part DO
+    gap := count - part + i;
+    FOR j := places TO gap BY -1 DO t := ways.v[least + step * (j - gap)]; W.Negate(t, t); W.Add(ways.v[least + step * j], t, ways.v[least + step * j]) END;
+    FOR j := i TO places DO W.Add(ways.v[least + step * j], ways.v[least + step * (j - i)], ways.v[least + step * j]) END
+  END
+END CountUntied;
+
+(* Whether the ways to choose fewer than part of the values, however they are split by their sum, all
+   fit into an INTEGER. That holds for up to 8 of 1000 and for up to 18 of 100. *)
+PROCEDURE FitWhole(count, part: INTEGER): BOOLEAN;
+VAR k: INTEGER; all: REAL; fit: BOOLEAN;
+BEGIN
+  all := 1.0; fit := TRUE; FOR k := 1 TO part - 1 DO all := all * FLT(count - k + 1) / FLT(k); fit := fit & (all < MaxWhole) END
+RETURN fit
+END FitWhole;
+
+(* Add count elements from place first on to those from place to on. An array of its own, and not one
+   behind a pointer, is faster in this innermost of all loops. *)
+PROCEDURE Join(VAR v: ARRAY OF INTEGER; first, to, count: INTEGER);
+VAR i, up: INTEGER;
+BEGIN up := to - first; FOR i := first TO first + count - 1 DO v[i + up] := v[i + up] + v[i] END END Join;
+
+(* What CountWays does, for part > 0, in whole numbers where FitWhole allows it: ways.v[s] for s < row.
+   upTo[i] is the sum of the first i ranks. Only the last line can pass 2^63: it goes over to ways
+   before it could. *)
+PROCEDURE CountWhole(rank: Ranks; upTo: ARRAY OF INTEGER; count, part, row: INTEGER; VAR ways: Chances): BOOLEAN;
+VAR whole: Wholes; i, k, to, first, n: INTEGER; more, held: REAL; done: BOOLEAN;
+
+  PROCEDURE Empty(VAR line: Wholes; first, row: INTEGER; VAR ways: Chances);
+  VAR s, n: INTEGER; t: W.Real;
+  BEGIN
+    FOR s := 0 TO row - 1 DO
+      n := line.v[first + s]; line.v[first + s] := 0;
+      IF n # 0 THEN W.Sum(FLT(n DIV 4294967296) * 4294967296.0, FLT(n MOD 4294967296), t); W.Add(ways.v[s], t, ways.v[s]) END
+    END
+  END Empty;
+
+BEGIN
+  NEW(whole); done := FALSE;
+  IF whole # NIL THEN
+    FOR i := 0 TO (part + 1) * row - 1 DO whole.v[i] := 0 END; whole.v[0] := 1; more := 1.0; held := 0.0;
+    FOR i := 0 TO count - 1 DO      (* k chosen so far, if enough are left. The others lie between the k - 1 least and the k - 1 largest. *)
+      IF i >= part - 1 THEN         (* so many ways have value i as the last of part *)
+        IF i >= part THEN more := more * FLT(i) / FLT(i + 1 - part) END;
+        IF held + more >= MaxWhole THEN Empty(whole, part * row, row, ways); held := 0.0 END; held := held + more
+      END;
+      FOR k := Math.Min(i + 1, part) TO Math.Max(1, part - (count - 1 - i)) BY -1 DO
+        first := (k - 1) * row + upTo[k - 1]; to := first + row + rank[i]; n := upTo[i] - upTo[i - k + 1] - upTo[k - 1];
+        Join(whole.v, first, to, n + 1)
+      END
+    END;
+    Empty(whole, part * row, row, ways); FREE(whole); done := TRUE
+  END
+RETURN done
+END CountWhole;
+
+(* Count the ways to choose part of the values, or any number of them if part < 0, by the
+   sum s of their ranks: ways.v[start + s] for s < row. The caller frees ways. *)
+PROCEDURE CountWays(rank: Ranks; count, part: INTEGER; VAR ways: Chances; VAR start, row: INTEGER): INTEGER;
+VAR upTo: ARRAY FewTotal + 1 OF INTEGER; i, k, s, rows, from, status: INTEGER; tied, counted: BOOLEAN;
+BEGIN
+  NEW(ways); status := N.NoMemory;
+  IF ways # NIL THEN
+    rows := Math.Max(part, 0); row := 1; tied := FALSE; FOR i := 1 TO count - 1 DO tied := tied OR (rank[i] # (i + 1) * rank[0]) END;
+    IF part < 0 THEN FOR i := 0 TO count - 1 DO row := row + rank[i] END
+    ELSE FOR i := count - part TO count - 1 DO row := row + rank[i] END
+    END;
+    ASSERT((rows + 1) * row <= MaxSums);
+    upTo[0] := 0; FOR i := 1 TO count DO upTo[i] := upTo[i - 1] + rank[i - 1] END;
+    FOR i := 0 TO (rows + 1) * row - 1 DO W.Set(0.0, 0.0, ways.v[i]) END; start := 0; status := N.Ok;
+    IF (part >= 0) & ~tied THEN CountUntied(rank[0], count, part, ways)
+    ELSIF (part >= 0) & FitWhole(count, part) THEN 
+      counted := CountWhole(rank, upTo, count, part, row, ways); IF ~counted THEN status := N.NoMemory; FREE(ways) END
+    ELSE
+      W.Set(1.0, 0.0, ways.v[0]); start := rows * row;
+      FOR i := 0 TO count - 1 DO
+        IF part < 0 THEN
+          FOR s := upTo[i + 1] TO rank[i] BY -1 DO W.Add(ways.v[s], ways.v[s - rank[i]], ways.v[s]) END
+        ELSE    (* as in CountWhole *)
+          FOR k := Math.Min(i + 1, part) TO Math.Max(1, part - (count - 1 - i)) BY -1 DO
+            from := (k - 1) * row;
+            FOR s := upTo[i] - upTo[i - k + 1] TO upTo[k - 1] BY -1 DO
+              W.Add(ways.v[from + row + s + rank[i]], ways.v[from + s], ways.v[from + row + s + rank[i]])
+            END
+          END
+        END
+      END
+    END
+  END
+RETURN status
+END CountWays;
+
+(* The share of all these ways whose ranks add up to at most sum, and to at least sum. *)
+PROCEDURE Choices(rank: Ranks; count, part, sum: INTEGER; VAR less, greater: REAL): INTEGER;
+VAR ways: Chances; s, start, row, status: INTEGER; all, low, high: W.Real;
+BEGIN
+  status := CountWays(rank, count, part, ways, start, row);
+  IF status = N.Ok THEN
+    W.Set(0.0, 0.0, low); high := low;
+    FOR s := 0 TO row - 1 DO
+      IF s <= sum THEN W.Add(low, ways.v[start + s], low) END;
+      IF s >= sum THEN W.Add(high, ways.v[start + s], high) END
+    END;
+    W.Subtract(high, ways.v[start + sum], all); W.Add(all, low, all);
+    W.Divide(low, all, low); W.Divide(high, all, high); less := W.Round(low, 0); greater := W.Round(high, 0);
+    FREE(ways)
+  END
+RETURN status
+END Choices;
+
+(* The normal approximation, half a step nearer to the middle. *)
+PROCEDURE ByNormal(value, middle, variance: REAL; VAR r: Result);
+VAR d: D.Distribution; z: REAL;
+BEGIN
+  ASSERT(D.Normal(0.0, 1.0, d) = N.Ok); z := Math.Sqrt(variance);
+  r.less := D.Lower(d, (value - middle + 0.5) / z); r.greater := D.Upper(d, (value - middle - 0.5) / z)
+END ByNormal;
+
+(* n^3 - n - ties, over n (n - 1): what is left of n + 1 once ties are taken into account *)
+PROCEDURE Untied(n: INTEGER; ties: W.Real): REAL;
+VAR r: W.Real;
+BEGIN W.DivideReal(ties, FLT(n), r); W.DivideReal(r, FLT(n - 1), r); W.Negate(r, r); W.AddReal(r, FLT(n + 1), r) RETURN r.hi END Untied;
+
+(* Copy both samples, x with extra places behind it, and let the task work on them. *)
+PROCEDURE Together(task: Room.Task; x: ARRAY OF REAL; countX, extra: INTEGER; y: ARRAY OF REAL; countY: INTEGER; VAR w: Work): INTEGER;
+VAR a, b: Room.Room; i, status: INTEGER;
+BEGIN
+  status := N.Ok; w.countX := countX; w.countY := countY;
+  FOR i := 0 TO countX - 1 DO IF ~Math.IsFinite(x[i]) THEN status := N.NotFinite END END;
+  FOR i := 0 TO countY - 1 DO IF ~Math.IsFinite(y[i]) THEN status := N.NotFinite END END;
+  IF status = N.Ok THEN
+    IF Room.Open(a, countX + extra) & Room.Open(b, countY) THEN Room.Load(a, 0, x, countX); Room.Load(b, 0, y, countY); Room.Run(task, a, b, w); status := w.status
+    ELSE status := N.NoMemory
+    END;
+    Room.Close(a); Room.Close(b)
+  END
+RETURN status
+END Together;
+
+(* The counts of two samples for a test that sorts them *)
+PROCEDURE FitBoth(countX, lengthX, countY, lengthY: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := Fits(countX, lengthX, 1); IF status = N.Ok THEN status := Fits(countY, lengthY, 1) END;
+  IF (status = N.Ok) & ((countX > MaxRanked) OR (countY > MaxRanked - countX)) THEN status := N.TooLarge END
+RETURN status
+END FitBoth;
+
+PROCEDURE Pool(VAR x, y: ARRAY OF REAL; VAR c: Room.Context);
+VAR rank: Ranks; ties: W.Real; sum, groups, n: INTEGER; a: REAL;
+BEGIN
+  CASE c OF Work:
+    n := c.countX + c.countY; Rank(x, y, c.countX, c.countY, rank, sum, ties, groups); Clear(c.r); c.r.statistic := 0.5 * FLT(sum - c.countX * (c.countX + 1)); c.status := N.Ok;
+    IF groups = 1 THEN c.status := N.Undefined
+    ELSIF (n <= ExactRanks) OR (n <= FewTotal) & (Math.Min(c.countX, c.countY) <= FewRanks) THEN
+      c.r.exact := TRUE;
+      IF c.countX <= c.countY THEN c.status := Choices(rank, n, c.countX, sum, c.r.less, c.r.greater)
+      ELSE c.status := Choices(rank, n, c.countY, n * (n + 1) - sum, c.r.greater, c.r.less)
+      END
+    ELSE a := FLT(c.countX); ByNormal(c.r.statistic, 0.5 * a * FLT(c.countY), a * FLT(c.countY) / 12.0 * Untied(n, ties), c.r)
+    END
+  END
+END Pool;
+
+(** Do values of x tend to be smaller or larger than those of y? The test of Mann,
+   Whitney and Wilcoxon, by ranks and so for data of any kind. less is small when x lies
+   below y. The statistic U counts the pairs in which x is larger, a tie as half. p is
+   exact, ties included, up to ExactRanks values in both samples or with FewRanks in one,
+   and from the normal approximation beyond. If all values are the same it gives Undefined. *)
+PROCEDURE MannWhitney*(x: ARRAY OF REAL; countX: INTEGER; y: ARRAY OF REAL; countY: INTEGER; VAR result: Result): INTEGER;
+VAR status: INTEGER; w: Work;
+BEGIN
+  status := FitBoth(countX, LEN(x), countY, LEN(y));
+  IF status = N.Ok THEN status := Together(Pool, x, countX, 0, y, countY, w) END;
+  IF status = N.Ok THEN BothSides(w.r); result := w.r END
+RETURN status
+END MannWhitney;
+
+(* Leave the sizes of the positive differences in x, and of the negative ones in y. *)
+PROCEDURE Signs(VAR x, y: ARRAY OF REAL; VAR c: Room.Context);
+VAR rank: Ranks; ties: W.Real; i, sum, groups, up, down, count: INTEGER; e, n: REAL;
+BEGIN
+  CASE c OF Work:
+    c.status := N.Ok; up := 0; down := 0;
+    FOR i := 0 TO c.countX - 1 DO
+      e := x[i] - y[i];
+      IF ~Math.IsFinite(e) THEN c.status := N.TooLarge
+      ELSIF e > 0.0 THEN x[up] := e; INC(up)
+      ELSIF e < 0.0 THEN y[down] := -e; INC(down)
+      END
+    END;
+    IF (c.status = N.Ok) & (up + down = 0) THEN c.status := N.Undefined END;
+    IF c.status = N.Ok THEN
+      count := up + down; Rank(x, y, up, down, rank, sum, ties, groups); Clear(c.r); c.r.statistic := 0.5 * FLT(sum);
+      IF count <= ExactSigns THEN c.r.exact := TRUE; c.status := Choices(rank, count, -1, sum, c.r.less, c.r.greater)
+      ELSE n := FLT(count); ByNormal(c.r.statistic, 0.25 * n * (n + 1.0), n * (n + 1.0) * (2.0 * n + 1.0) / 24.0 - ties.hi / 48.0, c.r)
+      END
+    END
+  END
+END Signs;
+
+(** Are the differences x[i] - y[i] spread evenly around 0? Wilcoxon's signed ranks.
+   Differences of 0 are left out, as Wilcoxon did. less is small when x lies below y.
+   The differences are ranked as REALs, so rounding can part a tie of decimal data: for 0.3 0.1 0.5 0.9
+   against 0.2 0.2 0.4 0.5 p is 0.625, and for the same values times ten 0.5, as on paper. Whole numbers keep
+   their ties: give cents, or tenths, instead of 0.01 or 0.1.
+   The statistic V is the sum of the ranks of the positive differences. p is exact, ties
+   included, up to ExactSigns differences, and from the normal approximation beyond. If
+   no pair differs it gives Undefined. *)
+PROCEDURE Wilcoxon*(x, y: ARRAY OF REAL; count: INTEGER; VAR result: Result): INTEGER;
+VAR status: INTEGER; w: Work;
+BEGIN
+  status := Fits(count, Math.Min(LEN(x), LEN(y)), 1); IF (status = N.Ok) & (count > MaxRanked) THEN status := N.TooLarge END;
+  IF status = N.Ok THEN status := Together(Signs, x, count, 0, y, count, w) END;
+  IF status = N.Ok THEN BothSides(w.r); result := w.r END
+RETURN status
+END Wilcoxon;
+
+(* ---- Intervals from ranks, after Hodges and Lehmann ---- *)
+
+(* The greatest k for which a statistic below k has at most the chance q. The statistic
+   is U for two samples, or V for differences if countY = 0, for values without ties. *)
+PROCEDURE Outside(countX, countY: INTEGER; q: REAL; VAR k: INTEGER): INTEGER;
+VAR status, i, s, start, row, part, n: INTEGER; a, b, c, middle, variance: REAL; rank: Ranks; ways: Chances; d: D.Distribution; all, low: W.Real; going: BOOLEAN;
+BEGIN
+  n := countX + countY; part := Math.Min(countX, countY); IF countY = 0 THEN part := -1 END;
+  IF (countY = 0) & (n <= ExactSigns) OR (countY > 0) & ((n <= ExactRanks) OR (n <= FewTotal) & (part <= FewRanks)) THEN
+    FOR i := 0 TO n - 1 DO rank[i] := i + 1 END; status := CountWays(rank, n, part, ways, start, row);
+    IF status = N.Ok THEN
+      W.Set(0.0, 0.0, all); FOR s := 0 TO row - 1 DO W.Add(all, ways.v[start + s], all) END; W.MultiplyReal(all, q, all); W.Set(0.0, 0.0, low); k := 0; s := 0; going := TRUE;
+      IF part > 0 THEN s := part * (part + 1) DIV 2 END;      (* the least sum of ranks *)
+      WHILE going DO W.Add(low, ways.v[start + s + k], low); going := (low.hi < all.hi) OR (low.hi = all.hi) & (low.lo <= all.lo); IF going THEN INC(k) END END;
+      FREE(ways)
+    END
+  ELSE
+    a := FLT(countX); b := FLT(countY); c := a + b; status := N.Ok;
+    IF countY = 0 THEN middle := 0.25 * a * (a + 1.0); variance := a * (a + 1.0) * (2.0 * a + 1.0) / 24.0 ELSE middle := 0.5 * a * b; variance := a * b * (c + 1.0) / 12.0 END;
+    ASSERT(D.Normal(0.0, 1.0, d) = N.Ok); k := Math.Max(0, FLOOR(middle + 0.5 + Math.Sqrt(variance) * D.InverseLower(d, q)))
+  END
+RETURN status
+END Outside;
+
+(* How many of all differences x[i] - y[j] are at most t, or of the means of x[i] and
+   x[j] for i <= j if countY = 0. Both samples are sorted. *)
+PROCEDURE CountUpTo(x, y: ARRAY OF REAL; countX, countY: INTEGER; t: REAL): INTEGER;
+VAR i, j, n: INTEGER;
+BEGIN
+  n := 0;
+  IF countY > 0 THEN      (* y from j on is near enough to x[i], or above *)
+    j := 0; FOR i := 0 TO countX - 1 DO WHILE (j < countY) & (x[i] - y[j] > t) DO INC(j) END; n := n + countY - j END
+  ELSE
+    j := countX;
+    FOR i := 0 TO countX - 1 DO
+      WHILE (j > 0) & (0.5 * x[i] + 0.5 * x[j - 1] > t) DO DEC(j) END; n := n + j; IF j > i THEN INC(n) END  (* LIMITS.md#counts-of-the-method *)
+    END;
+    n := n DIV 2      (* each pair came twice, and with itself *)
+  END
+RETURN n
+END CountUpTo;
+
+(* The k-th least of them, from 1 on: the least REAL that so many do not exceed. *)
+PROCEDURE KthLeast(x, y: ARRAY OF REAL; countX, countY, k: INTEGER): REAL;
+VAR low, high, middle: INTEGER;
+BEGIN
+  high := N.Place(N.MaxReal); low := -high - 1;
+  WHILE low < high - 1 DO middle := low DIV 2 + high DIV 2 + (low MOD 2 + high MOD 2) DIV 2; IF CountUpTo(x, y, countX, countY, N.AtPlace(middle)) >= k THEN high := middle ELSE low := middle END END
+RETURN N.AtPlace(high)
+END KthLeast;
+
+PROCEDURE Enclose(VAR x, y: ARRAY OF REAL; countX, countY: INTEGER; confidence: REAL; VAR estimate, low, high: REAL): INTEGER;
+VAR status, k, all: INTEGER;
+BEGIN
+  ASSERT(U.Sort(x, countX) = N.Ok); all := countX * (countX + 1) DIV 2;
+  IF countY > 0 THEN ASSERT(U.Sort(y, countY) = N.Ok); all := countX * countY END;
+  IF (countY > 0) & ~(Math.IsFinite(x[0] - y[countY - 1]) & Math.IsFinite(x[countX - 1] - y[0])) THEN status := N.TooLarge
+  ELSE status := Outside(countX, countY, 0.5 * (1.0 - confidence), k); IF (status = N.Ok) & (k = 0) THEN status := N.TooFew END
+  END;
+  IF status = N.Ok THEN
+    low := KthLeast(x, y, countX, countY, k); high := KthLeast(x, y, countX, countY, all + 1 - k);
+    estimate := 0.5 * KthLeast(x, y, countX, countY, (all + 1) DIV 2) + 0.5 * KthLeast(x, y, countX, countY, all DIV 2 + 1)
+  END
+RETURN status
+END Enclose;
+
+PROCEDURE Shift(VAR x, y: ARRAY OF REAL; VAR c: Room.Context);
+BEGIN CASE c OF Work: c.status := Enclose(x, y, c.countX, c.countY, c.confidence, c.estimate, c.low, c.high) END END Shift;
+
+PROCEDURE ShiftOfPairs(VAR x, y: ARRAY OF REAL; VAR c: Room.Context);
+VAR i: INTEGER;
+BEGIN
+  CASE c OF Work:
+    c.status := N.Ok; FOR i := 0 TO c.countX - 1 DO x[i] := x[i] - y[i]; IF ~Math.IsFinite(x[i]) THEN c.status := N.TooLarge END END;
+    IF c.status = N.Ok THEN c.status := Enclose(x, y, c.countX, 0, c.confidence, c.estimate, c.low, c.high) END
+  END
+END ShiftOfPairs;
+
+(** How far x lies above y, for data of any kind: the interval that belongs to MannWhitney.
+   estimate is the median of all differences x[i] - y[j]. low and high are two of these
+   differences, and enclose the true shift in at least this share of cases, such as 0.95,
+   with ties too. Exact and approximate as MannWhitney. TooFew if there are so few values
+   that not even the least and the greatest difference reach that confidence. *)
+PROCEDURE ShiftInterval*(x: ARRAY OF REAL; countX: INTEGER; y: ARRAY OF REAL; countY: INTEGER; confidence: REAL; VAR estimate, low, high: REAL): INTEGER;
+VAR status: INTEGER; w: Work;
+BEGIN
+  status := FitBoth(countX, LEN(x), countY, LEN(y)); w.confidence := confidence;
+  IF ~((confidence > 0.0) & (confidence < 1.0)) THEN status := N.InvalidRange END;
+  IF status = N.Ok THEN status := Together(Shift, x, countX, 0, y, countY, w) END;
+  IF status = N.Ok THEN estimate := w.estimate; low := w.low; high := w.high END
+RETURN status
+END ShiftInterval;
+
+(** The same for pairs: the middle of the differences x[i] - y[i], if these spread evenly
+   around it, as Wilcoxon asks. low and high are among the means of two differences or of
+   one with itself, and estimate is the median of these. Differences of 0 count here. *)
+PROCEDURE PairedShiftInterval*(x, y: ARRAY OF REAL; count: INTEGER; confidence: REAL; VAR estimate, low, high: REAL): INTEGER;
+VAR status: INTEGER; w: Work;
+BEGIN
+  status := Fits(count, Math.Min(LEN(x), LEN(y)), 1); IF (status = N.Ok) & (count > MaxRanked) THEN status := N.TooLarge END; w.confidence := confidence;
+  IF ~((confidence > 0.0) & (confidence < 1.0)) THEN status := N.InvalidRange END;
+  IF status = N.Ok THEN status := Together(ShiftOfPairs, x, count, 0, y, count, w) END;
+  IF status = N.Ok THEN estimate := w.estimate; low := w.low; high := w.high END
+RETURN status
+END PairedShiftInterval;
+
+(* ---- Kolmogorov and Smirnov ---- *)
+
+(* The limit for large samples: the chance that the distance exceeds t / sqrt(count). *)
+PROCEDURE Limit(t: REAL): REAL;
+VAR s, sign, k: REAL;
+BEGIN
+  s := 0.0;
+  IF t < 1.0 THEN    (* 1 - sqrt(2 pi) / t * sum of exp(-(2k - 1)^2 pi^2 / (8 t^2)) *)
+    IF t > 0.04 THEN  (* LIMITS.md#changes-of-formula *)
+      k := 1.0; REPEAT s := s + Math.Exp(-k * k * N.Pi * N.Pi / (8.0 * t * t)); k := k + 2.0 UNTIL k > 9.0  (* LIMITS.md#terms-of-a-method *)
+    END;
+    s := 1.0 - Math.Sqrt(2.0 * N.Pi) * s / t
+  ELSE
+    k := 1.0; sign := 2.0; REPEAT s := s + sign * Math.Exp(-2.0 * k * k * t * t); sign := -sign; k := k + 1.0 UNTIL k > 9.0  (* LIMITS.md#terms-of-a-method *)
+  END
+RETURN s
+END Limit;
+
+(* The chance that one side of the distance reaches d, by Smirnov's sum. The first term is (1 - d)^n, and
+   the only one for 1 - d up to 1 / n: so it needs all digits of 1 - d, which d as a REAL has lost next to 1. All
+   terms are above 0, and each carries its own power of two, for p may be near the least REAL and its terms far
+   below that. *)
+PROCEDURE OneSide(n: INTEGER; d: W.Real; VAR p: X.Number);
+VAR j: INTEGER; x, y, t, a, b: W.Real; term: X.Number;
+BEGIN
+  W.Negate(d, t); W.Log1p(t, t); W.MultiplyReal(t, FLT(n), t); W.Exp(t, p.r, p.n); X.Tidy(p);
+  FOR j := 1 TO n - 1 DO
+    W.Ratio(FLT(j), FLT(n), x); W.Add(x, d, x); W.Negate(x, y); W.AddReal(y, 1.0, y);
+    IF y.hi > 0.0 THEN   (* d C(n, j) x^(j - 1) y^(n - j) *)
+      W.Set(FLT(j), 0.0, a); W.Set(FLT(n - j + 1), 0.0, b); K.BetaFront(a, b, x, y, t, term.n);
+      W.Divide(t, y, t); W.Divide(t, x, t); W.Multiply(t, d, term.r); X.Tidy(term); X.Plus(p, term, p)
+    END
+  END
+END OneSide;
+
+(* The chance that both sides stay below d, by the matrix of Durbin: see Marsaglia,
+   Tsang and Wang (2003). Here a vector goes through the n steps. On the way its elements fall to
+   about exp(-n / e), 1e-320 for 2000 steps, and come back up. So they are kept near 1, times 2^e. *)
+PROCEDURE Inside(n: INTEGER; d: W.Real; VAR p: W.Real);
+VAR u, v, edge: ARRAY Window OF W.Real; inverse: ARRAY Band OF W.Real; h, power, t, sum: W.Real; i, j, k, m, step, e: INTEGER; most: REAL;
+BEGIN
+  W.MultiplyReal(d, FLT(n), h); k := FLOOR(h.hi); W.AddReal(h, -FLT(k), h);
+  IF h.hi < 0.0 THEN DEC(k); W.AddReal(h, 1.0, h) END;
+  INC(k); W.Negate(h, h); W.AddReal(h, 1.0, h); m := 2 * k - 1;    (* d = (k - h) / n *)
+  W.Set(1.0, 0.0, inverse[0]); FOR i := 1 TO Band - 1 DO W.DivideReal(inverse[i - 1], FLT(i), inverse[i]) END;
+  (* edge[i] is the first column, and from below the last row: (1 - h^(i + 1)) / (i + 1)!. *)
+  power := h;
+  FOR i := 0 TO m - 1 DO
+    IF i + 1 < Band THEN W.Negate(power, t); W.AddReal(t, 1.0, t); W.Multiply(t, inverse[i + 1], edge[i])
+    ELSE W.Set(0.0, 0.0, edge[i])
+    END;
+    W.Multiply(power, h, power)
+  END;
+  IF m < Band THEN      (* the corner: 1 - 2 h^m + max(0, 2h - 1)^m, over m! *)
+    W.Set(1.0, 0.0, sum); W.Set(1.0, 0.0, power); FOR i := 1 TO m DO W.Multiply(power, h, power) END;
+    W.Scale(power, 1); W.Subtract(sum, power, sum);
+    t := h; W.Scale(t, 1); W.AddReal(t, -1.0, t);
+    IF t.hi > 0.0 THEN W.Set(1.0, 0.0, power); FOR i := 1 TO m DO W.Multiply(power, t, power) END; W.Add(sum, power, sum) END;
+    W.Multiply(sum, inverse[m], edge[m - 1])
+  END;
+  FOR i := 0 TO m - 1 DO W.Set(0.0, 0.0, v[i]) END; W.Set(1.0, 0.0, v[k - 1]); e := 0;
+  FOR step := 1 TO n DO
+    FOR i := 0 TO m - 1 DO
+      W.Set(0.0, 0.0, sum);
+      IF i < m - 1 THEN
+        W.Multiply(edge[i], v[0], sum);
+        FOR j := Math.Max(1, i + 2 - Band) TO i + 1 DO W.Multiply(inverse[i + 1 - j], v[j], t); W.Add(sum, t, sum) END
+      ELSE FOR j := 0 TO m - 1 DO W.Multiply(edge[m - 1 - j], v[j], t); W.Add(sum, t, sum) END
+      END;
+      W.MultiplyReal(sum, FLT(step), sum); W.DivideReal(sum, FLT(n), u[i])
+    END;
+    v := u; most := 0.0; FOR i := 0 TO m - 1 DO IF v[i].hi > most THEN most := v[i].hi END END;
+    j := 0; IF (most < 1.0E-60) & (most > 0.0) THEN j := 200 ELSIF most > 1.0E+60 THEN j := -200 END;  (* LIMITS.md#staying-inside-the-reals *)
+    IF j # 0 THEN FOR i := 0 TO m - 1 DO W.Scale(v[i], j) END; e := e - j END
+  END;
+  p := v[k - 1]; W.Scale(p, e)      (* 0 below the REALs, for a chance that is taken from 1 *)
+END Inside;
+
+(* rest := the smaller one of rest and k / n + chance *)
+PROCEDURE Nearer(k, n: INTEGER; chance: REAL; VAR rest: W.Real);
+VAR t: W.Real;
+BEGIN
+  W.Ratio(FLT(k), FLT(n), t); W.AddReal(t, chance, t);
+  IF (t.hi < rest.hi) OR (t.hi = rest.hi) & (t.lo < rest.lo) THEN rest := t END
+END Nearer;
+
+(* The distance is 1 - rest, and rest is a sum of chances above 0, so that it has all digits of a REAL. far keeps
+   them, also where the distance as a REAL is 1: a rest below 1 / n is one chance alone, and far is exact then. *)
+PROCEDURE Against(VAR x, y: ARRAY OF REAL; VAR c: Room.Context);
+VAR i: INTEGER; n, t: REAL; w, far, rest: W.Real; p: X.Number;
+BEGIN
+  CASE c OF Work:
+    c.status := N.Ok; ASSERT(U.Sort(x, c.countX) = N.Ok); n := FLT(c.countX); W.Set(1.0, 0.0, rest);
+    FOR i := 0 TO c.countX - 1 DO
+      Nearer(c.countX - 1 - i, c.countX, D.Lower(c.d, x[i]), rest); Nearer(i, c.countX, D.Upper(c.d, x[i]), rest)
+    END;
+    W.Negate(rest, far); W.AddReal(far, 1.0, far); Clear(c.r); c.r.statistic := W.Round(far, 0); c.r.exact := c.countX <= ExactSteps;
+    IF 2.0 * n * c.r.statistic <= 1.0 THEN c.r.p := 1.0
+    ELSIF ~c.r.exact THEN
+      t := c.r.statistic * Math.Sqrt(n); c.r.p := Limit(t + 1.0 / (6.0 * Math.Sqrt(n)) + (t - 1.0) / (4.0 * n))    (* Vrbik *)
+    ELSIF rest.hi = 0.0 THEN      (* no chance at all if the distribution excludes all values on one side, else it is too small for a REAL *)
+      c.r.p := 0.0; c.r.exact := (x[0] >= D.InverseUpper(c.d, 0.0)) OR (x[c.countX - 1] <= D.InverseLower(c.d, 0.0))
+    ELSIF (far.hi >= 0.5) OR (n * far.hi * far.hi > 13.0) THEN    (* reaching both sides adds less than 1e-33 of p, and nothing from 1/2 on *)
+      OneSide(c.countX, far, p); INC(p.n); c.r.p := X.Value(p); c.r.exact := IsHeld(c.r.p) & IsHeld(rest.hi)
+    ELSE Inside(c.countX, far, w); W.Negate(w, w); W.AddReal(w, 1.0, w); c.r.p := W.Round(w, 0)
+    END
+  END
+END Against;
+
+(** Do the values come from this distribution, which must have a density and not be
+   fitted to the same values? The statistic is the largest distance between the share
+   of values up to x and Lower. p is exact up to ExactSteps values, 2000. It was compared with a
+   separate calculation at 1 to 2000 values, so up to that limit. The distance may be next to 1, and round to 1:
+   p is made from what is left to 1. Its error is up to 2.3e-16 of itself for each value. *)
+PROCEDURE KolmogorovSmirnov*(values: ARRAY OF REAL; count: INTEGER; d: D.Distribution; VAR result: Result): INTEGER;
+VAR status: INTEGER; w: Work;
+BEGIN
+  status := Fits(count, LEN(values), 1);
+  IF (status = N.Ok) & (count > MaxRanked) THEN status := N.TooLarge ELSIF (status = N.Ok) & ~D.IsSmooth(d) THEN status := N.InvalidRange END;
+  IF status = N.Ok THEN w.d := d; status := Together(Against, values, count, 0, values, 0, w) END;
+  IF status = N.Ok THEN result := w.r END
+RETURN status
+END KolmogorovSmirnov;
+
+(* The chance that a random order of all values has a distance of at least reach /
+   (long short), for long and short values, short <= Side. Place i of the pool ends a group of ties
+   if last[from + i] is not 0. A path only ever loses chance, so what counts for the result is no smaller on its way
+   there: no scale is needed, and a result of 1e-306 is still the nearest REAL. *)
+PROCEDURE Paths(countX, countY, reach: INTEGER; last: ARRAY OF REAL; from: INTEGER): REAL;
+VAR v: ARRAY Side + 1 OF W.Real; i, j, left: INTEGER; out, t: W.Real;
+BEGIN
+  FOR j := 0 TO countY DO W.Set(0.0, 0.0, v[j]) END; W.Set(1.0, 0.0, v[0]); W.Set(0.0, 0.0, out);
+  FOR i := 0 TO countX DO
+    FOR j := 0 TO countY DO
+      IF i + j > 0 THEN
+        left := countX + countY - i - j + 1;
+        IF i > 0 THEN W.MultiplyReal(v[j], FLT(countX - i + 1), t) ELSE W.Set(0.0, 0.0, t) END;
+        IF j > 0 THEN W.MultiplyReal(v[j - 1], FLT(countY - j + 1), v[j]); W.Add(t, v[j], t) END;
+        W.DivideReal(t, FLT(left), t);
+        IF (last[from + i + j - 1] # 0.0) & (ABS(i * countY - j * countX) >= reach) THEN W.Add(out, t, out); W.Set(0.0, 0.0, t) END;
+        v[j] := t
+      END
+    END
+  END
+RETURN W.Round(out, 0)
+END Paths;
+
+(* The places behind the values of x are 0 and take the marks for Paths, if p is exact. *)
+PROCEDURE Between(VAR x, y: ARRAY OF REAL; VAR c: Room.Context);
+VAR i, j, far, nx, ny: INTEGER; v, n, m: REAL; w: W.Real;
+BEGIN
+  CASE c OF Work:
+    nx := c.countX; ny := c.countY; c.status := N.Ok; Clear(c.r); c.r.exact := nx * ny <= ExactPaths;
+    ASSERT((U.Sort(x, nx) = N.Ok) & (U.Sort(y, ny) = N.Ok)); i := 0; j := 0; far := 0;
+    WHILE i + j < nx + ny DO
+      IF (j = ny) OR (i < nx) & (x[i] <= y[j]) THEN v := x[i] ELSE v := y[j] END;
+      WHILE (i < nx) & (x[i] = v) DO INC(i) END;
+      WHILE (j < ny) & (y[j] = v) DO INC(j) END;
+      IF c.r.exact THEN x[nx + i + j - 1] := 1.0 END; far := Math.Max(far, ABS(i * ny - j * nx))
+    END;
+    W.Ratio(FLT(far), FLT(nx) * FLT(ny), w); c.r.statistic := W.Round(w, 0);
+    IF far = 0 THEN c.r.p := 1.0
+    ELSIF ~c.r.exact THEN
+      (* The correction of Hodges (1957), and half of the distance between two possible values. *)
+      n := FLT(nx); m := FLT(ny); v := Math.Sqrt(n * m / (n + m)); i := nx; j := ny;
+      WHILE j # 0 DO far := i MOD j; i := j; j := far END;
+      c.r.p := Limit(v * (c.r.statistic - 0.5 * FLT(i) / (n * m)) + (n + m + FLT(Math.Min(nx, ny))) / (6.0 * v * (n + m)));
+      IF c.r.p > 1.0 THEN c.r.p := 1.0 END
+    ELSE
+      IF nx < ny THEN c.r.p := Paths(ny, nx, far, x, nx) ELSE c.r.p := Paths(nx, ny, far, x, nx) END;
+      c.r.exact := IsHeld(c.r.p)
+    END
+  END
+END Between;
+
+(** Do x and y come from the same distribution, whatever it is? The statistic is the
+   largest distance between their shares of values up to a point. p is exact, ties
+   included, while countX * countY is at most ExactPaths, and approximate beyond. *)
+PROCEDURE KolmogorovSmirnovTwo*(x: ARRAY OF REAL; countX: INTEGER; y: ARRAY OF REAL; countY: INTEGER; VAR result: Result): INTEGER;
+VAR status, extra: INTEGER; w: Work;
+BEGIN
+  status := FitBoth(countX, LEN(x), countY, LEN(y)); extra := 0;
+  IF status = N.Ok THEN IF countX * countY <= ExactPaths THEN extra := countX + countY END; status := Together(Between, x, countX, extra, y, countY, w) END;
+  IF status = N.Ok THEN result := w.r END
+RETURN status
+END KolmogorovSmirnovTwo;
+
+END Numbers.Tests.

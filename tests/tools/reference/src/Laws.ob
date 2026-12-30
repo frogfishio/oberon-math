@@ -1,0 +1,317 @@
+MODULE Laws;
+(* Exact values about distributions. Whole values: the chances are summed one by one, where
+   the library uses the incomplete gamma and beta functions. The others: the textbook
+   density, and tails from the series in Functions. The parameters are the first sample. *)
+IMPORT Math, L := Long, F := Functions, S := Samples;
+
+CONST
+  Normal = 0; LogNormal = 1; Uniform = 2; Exponential = 3; Weibull = 4; Gamma = 5; ChiSquared = 6; Beta = 7;
+  Student = 8; Ratio = 9; Binomial = 10; NegativeBinomial = 11; Geometric = 12; Poisson = 13; Hypergeometric = 14;
+  Digits = 150;
+
+TYPE
+  Number = L.Number;
+  Walk = RECORD law, at: INTEGER; p: ARRAY 3 OF REAL; q, rest, chance: Number END;      (* the chance of one whole value *)
+
+VAR one: Number;
+
+(* e^a, or a power of two far outside of the REALs where a is large. *)
+PROCEDURE Exp(a: Number; VAR r: Number);
+VAR up: BOOLEAN;
+BEGIN
+  IF L.Exponent(a) <= 30 THEN L.Exp(a, r) ELSE up := L.Sign(a) > 0; L.FromInt(1, r); IF up THEN L.Scale(r, 100000, r) ELSE L.Scale(r, -100000, r) END END
+END Exp;
+
+(* Both tails of the normal curve at z. *)
+PROCEDURE NormalTails*(z: Number; VAR lower, upper: Number);
+VAR x, p: Number;
+BEGIN
+  IF ABS(L.ToReal(z)) > 41.0 THEN IF L.Sign(z) > 0 THEN L.FromInt(1, lower); L.FromInt(0, upper) ELSE L.FromInt(0, lower); L.FromInt(1, upper) END
+  ELSE
+    L.FromInt(2, x); L.Sqrt(x, x); L.Divide(z, x, x); F.ErfParts(x, p, upper); L.Scale(upper, -1, upper); L.Negate(x); F.ErfParts(x, p, lower); L.Scale(lower, -1, lower)
+  END
+END NormalTails;
+
+(* Both tails of Student's t with nu degrees, where s = nu / t^2: the outer one, and the rest. *)
+PROCEDURE StudentTail*(nu, s: Number; VAR outer, rest: Number);
+VAR a, b, q: Number; old: INTEGER;
+BEGIN L.Scale(nu, -1, a); L.Scale(one, -1, b); F.OddsParts(a, b, s, outer, q); old := L.Digits(420); L.Scale(outer, -1, outer); L.Subtract(one, outer, rest); L.Keep(old) END StudentTail;
+
+(* The t > 0 with the chance p outside of -t to t. *)
+PROCEDURE StudentPoint*(nu: Number; p: REAL; VAR t: Number);
+VAR a, b, w: Number;
+BEGIN L.Scale(nu, -1, a); L.Scale(one, -1, b); F.InverseOdds(a, b, p, FALSE, w); L.Divide(nu, w, t); L.Sqrt(t, t) END StudentPoint;
+
+(* ---- Whole values ---- *)
+
+PROCEDURE Choose*(n, k: INTEGER; VAR r: Number);
+VAR i: INTEGER;
+BEGIN k := Math.Min(k, n - k); L.FromInt(1, r); FOR i := 0 TO k - 1 DO L.Times(r, n - i, r); L.Over(r, i + 1, r) END END Choose;
+
+PROCEDURE Limits(law: INTEGER; VAR low, high: REAL);
+VAR a, b, c: REAL;
+BEGIN
+  a := S.first[0]; b := S.first[1]; c := S.first[2]; low := 0.0; high := L.Infinity();
+  IF law = Binomial THEN high := a; IF b = 0.0 THEN high := 0.0 ELSIF b = 1.0 THEN low := a END
+  ELSIF law = Hypergeometric THEN low := F.Larger(0.0, c + b - a); high := F.Smaller(c, b)
+  ELSIF (law = NegativeBinomial) & (b = 1.0) OR (law = Geometric) & (a = 1.0) THEN high := 0.0
+  END
+END Limits;
+
+PROCEDURE Start(law: INTEGER; VAR w: Walk);
+VAR a, b, c: REAL; t, u: Number; n, k, m, old: INTEGER; low, high: REAL;
+BEGIN
+  w.law := law; a := S.first[0]; b := S.first[1]; c := S.first[2]; w.p[0] := a; w.p[1] := b; w.p[2] := c; w.at := 0; Limits(law, low, high);
+  IF law = Hypergeometric THEN
+    n := FLOOR(a); k := FLOOR(b); m := FLOOR(c); w.at := FLOOR(low); old := L.Exactly(); Choose(k, w.at, t); Choose(n - k, m - w.at, u); L.Multiply(t, u, t); Choose(n, m, u); L.Keep(old); L.Divide(t, u, w.chance)
+  ELSE
+    IF law = Geometric THEN L.FromReal(a, w.q) ELSE L.FromReal(b, w.q) END; L.Subtract(one, w.q, w.rest);
+    IF law = Binomial THEN L.Ln(w.rest, t); L.Times(t, FLOOR(a), t)
+    ELSIF law = Geometric THEN L.FromInt(0, t)
+    ELSIF law = NegativeBinomial THEN L.Ln(w.q, t); L.FromReal(a, u); L.Multiply(t, u, t)
+    ELSE L.FromReal(a, t); L.Copy(t, w.q); L.Negate(t)
+    END;
+    Exp(t, w.chance); IF law = Geometric THEN L.Copy(w.q, w.chance) END
+  END
+END Start;
+
+(* From the chance of a value to the chance of the next one. *)
+PROCEDURE Next(VAR w: Walk);
+VAR t: Number; n, k, m, i: INTEGER;
+BEGIN
+  i := w.at; INC(w.at);
+  IF w.law = Hypergeometric THEN
+    n := FLOOR(w.p[0]); k := FLOOR(w.p[1]); m := FLOOR(w.p[2]); L.Times(w.chance, k - i, w.chance); L.Times(w.chance, m - i, w.chance); L.Over(w.chance, i + 1, w.chance); L.Over(w.chance, n - k - m + i + 1, w.chance)
+  ELSE
+    IF w.law = Binomial THEN L.Times(w.chance, FLOOR(w.p[0]) - i, t); L.Multiply(t, w.q, t); L.Divide(t, w.rest, t)
+    ELSIF w.law = Poisson THEN L.Multiply(w.chance, w.q, t)
+    ELSE IF w.law = Geometric THEN L.FromInt(i + 1, t) ELSE L.FromReal(w.p[0], t); L.FromInt(i, w.q); L.Add(t, w.q, t) END; L.Multiply(t, w.rest, t); L.Multiply(t, w.chance, t)
+    END;
+    L.Over(t, i + 1, w.chance)
+  END
+END Next;
+
+(* The same for a value too far out to count up to: by the beta and gamma functions, whose
+   values come from integrals and series of their own. *)
+PROCEDURE Far(law, k: INTEGER; x: REAL; VAR v: F.Value);
+VAR a, m, n, p, q, t, u: Number; old: INTEGER;
+BEGIN
+  old := L.Exactly(); L.FromReal(x, m); L.Add(m, one, n); L.FromReal(S.first[0], a); L.FromReal(S.first[1], p); IF law = Geometric THEN L.Copy(a, p); L.Copy(one, a) END; L.Subtract(one, p, q); L.Subtract(a, m, u); L.Keep(old);
+  old := L.Digits(1100);
+  IF k > 0 THEN
+    IF law = Poisson THEN L.Copy(a, t); F.GammaParts(n, t, q, p) ELSIF law = Binomial THEN F.BetaParts(n, u, p, q, t, a); L.Copy(t, q); L.Copy(a, p) ELSE F.BetaParts(a, n, p, q, t, u); L.Copy(t, p); L.Copy(u, q) END;
+    IF k = 1 THEN F.Give(p, v) ELSE F.Give(q, v) END
+  ELSE
+    IF law = Poisson THEN L.Ln(a, t); L.Multiply(t, m, t); L.Subtract(t, a, t); F.LnGamma(n, u); L.Subtract(t, u, t)
+    ELSIF law = Binomial THEN
+      L.Ln(p, p); L.Multiply(p, m, p); L.Ln(q, q); L.Multiply(q, u, q); L.Add(p, q, t); L.Add(u, one, u); F.LnBeta(n, u, p); L.Subtract(t, p, t); L.Add(a, one, a); L.Ln(a, a); L.Subtract(t, a, t)
+    ELSE L.Ln(p, p); L.Multiply(p, a, p); L.Ln(q, q); L.Multiply(q, m, q); L.Add(p, q, t); F.LnBeta(m, a, p); L.Subtract(t, p, t); L.Ln(m, m); L.Subtract(t, m, t)
+    END;
+    Exp(t, t); F.Give(t, v)
+  END;
+  L.Keep(old)
+END Far;
+
+PROCEDURE Whole(law, k: INTEGER; x: REAL; VAR v: F.Value);
+VAR w: Walk; s: Number; low, high, f: REAL; old: INTEGER;
+BEGIN
+  Limits(law, low, high); f := x; IF ~F.IsWhole(x) THEN f := FLT(FLOOR(x)) END;
+  IF k = 0 THEN
+    IF (x # f) OR (x < low) OR (x > high) THEN F.Plain(0.0, v) ELSIF low = high THEN F.Plain(1.0, v)
+    ELSIF (f > 20000.0) & (law # Hypergeometric) THEN Far(law, k, f, v)
+    ELSE old := L.Digits(420); Start(law, w); WHILE FLT(w.at) < f DO Next(w) END; F.Give(w.chance, v); L.Keep(old)
+    END
+  ELSIF (f >= high) OR (f < low) THEN IF (f >= high) = (k = 1) THEN F.Plain(1.0, v) ELSE F.Plain(0.0, v) END
+  ELSIF (f > 20000.0) & (law # Hypergeometric) THEN Far(law, k, f, v)
+  ELSE
+    old := L.Digits(420); Start(law, w); L.Copy(w.chance, s); WHILE FLT(w.at) < f DO Next(w); L.Add(s, w.chance, s) END;
+    IF k = 2 THEN L.Subtract(one, s, s) END; F.Give(s, v); L.Keep(old)
+  END
+END Whole;
+
+(* The least value whose lower tail, as a REAL, is at least t, or whose upper one is at most t. *)
+PROCEDURE WholePoint(law: INTEGER; t: REAL; upper: BOOLEAN; VAR v: F.Value);
+VAR w: Walk; s, u: Number; low, high: REAL; found: BOOLEAN; old: INTEGER;
+BEGIN
+  Limits(law, low, high);
+  IF low = high THEN F.Plain(low, v)
+  ELSE
+    old := L.Digits(420); Start(law, w); L.Copy(w.chance, s); found := FALSE;
+    REPEAT
+      IF upper THEN L.Subtract(one, s, u); found := L.ToReal(u) <= t ELSE found := L.ToReal(s) >= t END;
+      IF FLT(w.at) >= high THEN found := TRUE END; IF ~found THEN Next(w); L.Add(s, w.chance, s) END
+    UNTIL found;
+    F.Plain(FLT(w.at), v); L.Keep(old)
+  END
+END WholePoint;
+
+(* ---- Values on a line ---- *)
+
+(* (x / s)^k *)
+PROCEDURE Power(x, k, s: Number; VAR u: Number);
+BEGIN L.Divide(x, s, u); L.Ln(u, u); L.Multiply(u, k, u); IF L.ToReal(u) > 30.0 THEN L.FromInt(1, u); L.Scale(u, 50, u) ELSE Exp(u, u) END END Power;
+
+(* The density, or a tail, strictly inside of the range. *)
+PROCEDURE Line(law, k: INTEGER; x: REAL; VAR v: F.Value);
+VAR a, b, m, n, t, u, z, p, q: Number; g: REAL; old: INTEGER;
+BEGIN
+  L.FromReal(S.first[0], a); L.FromReal(S.first[1], b); L.FromReal(x, z); g := S.first[0];
+  IF law <= LogNormal THEN
+    IF law = LogNormal THEN L.Ln(z, t) ELSE L.Copy(z, t) END; old := L.Exactly(); L.Subtract(t, a, t); L.Keep(old); L.Divide(t, b, t);
+    IF k > 0 THEN NormalTails(t, p, q)
+    ELSE
+      L.Multiply(t, t, t); L.Scale(t, -1, t); L.Negate(t); Exp(t, t); L.Pi(u); L.Scale(u, 1, u); L.Sqrt(u, u); L.Divide(t, u, t); L.Divide(t, b, t);
+      IF law = LogNormal THEN L.Divide(t, z, t) END
+    END
+  ELSIF law = Uniform THEN
+    old := L.Exactly(); L.Subtract(b, a, u); L.Copy(one, t); L.Subtract(z, a, p); L.Subtract(b, z, q); L.Keep(old); L.Divide(t, u, t); L.Divide(p, u, p); L.Divide(q, u, q)
+  ELSIF (law = Exponential) OR (law = Weibull) THEN
+    IF law = Exponential THEN L.Copy(a, b); L.Copy(one, a) END; Power(z, a, b, u); L.Copy(u, t); L.Negate(t); Exp(t, q);
+    IF k = 0 THEN L.Multiply(q, u, t); L.Multiply(t, a, t); L.Divide(t, z, t)
+    ELSE old := L.Digits(700); IF L.Exponent(u) < 11 THEN Exp(t, t); L.Subtract(one, t, p) ELSE L.Subtract(one, q, p) END; L.Keep(old)
+    END
+  ELSIF (law = Gamma) OR (law = ChiSquared) THEN
+    IF law = ChiSquared THEN g := 0.5 * g; L.FromReal(g, a); L.FromInt(2, b) END; L.Divide(z, b, u);
+    IF k > 0 THEN F.GammaParts(a, u, p, q)
+    ELSE
+      old := L.Digits(150 + F.Ahead(g)); L.Divide(z, b, u); L.Ln(u, t); L.Multiply(t, a, t); L.Subtract(t, u, t); F.LnGamma(a, u); L.Subtract(t, u, t); Exp(t, t); L.Divide(t, z, t); L.Keep(old)
+    END
+  ELSIF law = Beta THEN
+    old := L.Exactly(); L.Subtract(one, z, u); L.Keep(old);
+    IF k > 0 THEN F.BetaParts(a, b, z, u, p, q)
+    ELSE
+      old := L.Digits(150 + F.Ahead(g) + F.Ahead(S.first[1])); F.LnBeta(a, b, n); L.Subtract(a, one, a); L.Subtract(b, one, b); L.Ln(z, t); L.Multiply(t, a, t); L.Ln(u, u); L.Multiply(u, b, u); L.Add(t, u, t); L.Subtract(t, n, t); Exp(t, t); L.Keep(old)
+    END
+  ELSIF law = Student THEN
+    IF k = 0 THEN
+      old := L.Digits(150 + F.Ahead(g) + 2 * F.Lost(x));
+      L.Multiply(z, z, t); L.Divide(t, a, t); L.Add(t, one, t); L.Ln(t, t); L.Add(a, one, u); L.Multiply(t, u, t); L.Scale(t, -1, t); L.Scale(one, -1, m); L.Scale(a, -1, n); F.LnBeta(m, n, u); L.Add(t, u, t);
+      L.Negate(t); Exp(t, t); L.Sqrt(a, u); L.Divide(t, u, t); L.Keep(old)
+    ELSIF x = 0.0 THEN L.Scale(one, -1, p); L.Copy(p, q)
+    ELSE L.Multiply(z, z, t); L.Divide(a, t, t); IF x > 0.0 THEN StudentTail(a, t, q, p) ELSE StudentTail(a, t, p, q) END
+    END
+  ELSE
+    old := L.Digits(800);  L.Multiply(a, z, u); L.Divide(u, b, u); L.Keep(old); L.Scale(a, -1, m); L.Scale(b, -1, n);
+    IF k > 0 THEN F.OddsParts(m, n, u, p, q)
+    ELSE old := L.Digits(150 + F.Ahead(g) + F.Ahead(S.first[1]) + F.Lost(L.ToReal(u))); L.Ln(u, t); L.Multiply(t, m, t); L.Add(u, one, u); L.Ln(u, u); L.Add(m, n, p); L.Multiply(u, p, u); L.Subtract(t, u, t); F.LnBeta(m, n, u); L.Subtract(t, u, t); Exp(t, t); L.Divide(t, z, t); L.Keep(old)
+    END
+  END;
+  IF k = 0 THEN F.Give(t, v) ELSIF k = 1 THEN F.Give(p, v) ELSE F.Give(q, v) END
+END Line;
+
+PROCEDURE Support(law: INTEGER; VAR low, high: REAL);
+BEGIN
+  high := L.Infinity(); low := 0.0;
+  IF law >= Binomial THEN Limits(law, low, high) ELSIF (law = Normal) OR (law = Student) THEN low := -high
+  ELSIF law = Uniform THEN low := S.first[0]; high := S.first[1] ELSIF law = Beta THEN high := 1.0
+  END
+END Support;
+
+(* The density at the end of a range, where it goes like x^(shape - 1). *)
+PROCEDURE AtEnd(shape: REAL; rate: Number; VAR v: F.Value);
+BEGIN IF shape < 1.0 THEN F.Plain(L.Infinity(), v) ELSIF shape = 1.0 THEN F.Plain(L.ToReal(rate), v) ELSE F.Plain(0.0, v) END END AtEnd;
+
+PROCEDURE Chance(law, k: INTEGER; x: REAL; VAR v: F.Value);
+VAR low, high, a, b: REAL; t: Number;
+BEGIN
+  Support(law, low, high); a := S.first[0]; b := S.first[1];
+  IF F.IsNaN(x) THEN F.Plain(x, v)
+  ELSIF ABS(x) = L.Infinity() THEN IF (k > 0) & ((x > 0.0) = (k = 1)) THEN F.Plain(1.0, v) ELSE F.Plain(0.0, v) END
+  ELSIF law >= Binomial THEN Whole(law, k, x, v)
+  ELSIF (k = 0) & ((x < low) OR (x > high)) THEN F.Plain(0.0, v)
+  ELSIF (k = 0) & ((x = low) OR (x = high)) & (law # Uniform) THEN
+    IF law = Beta THEN IF x = 0.0 THEN L.FromReal(b, t); AtEnd(a, t, v) ELSE L.FromReal(a, t); AtEnd(b, t, v) END
+    ELSIF law = LogNormal THEN F.Plain(0.0, v)
+    ELSIF law = Ratio THEN AtEnd(0.5 * a, one, v)
+    ELSE IF law = Exponential THEN b := a; a := 1.0 ELSIF law = ChiSquared THEN b := 2.0; a := 0.5 * a END; L.FromReal(b, t); L.Divide(one, t, t); AtEnd(a, t, v)
+    END
+  ELSIF (k > 0) & (x <= low) THEN F.Plain(FLT(k - 1), v)
+  ELSIF (k > 0) & (x >= high) THEN F.Plain(FLT(2 - k), v)
+  ELSE Line(law, k, x, v)
+  END
+END Chance;
+
+PROCEDURE Point(law: INTEGER; t: REAL; upper: BOOLEAN; VAR v: F.Value);
+VAR low, high, p, g: REAL; a, b, z, u: Number; old: INTEGER;
+BEGIN
+  Support(law, low, high); g := S.first[0]; L.FromReal(g, a); L.FromReal(S.first[1], b);
+  IF ~(t >= 0.0) OR (t > 1.0) THEN F.Plain(L.NaN(), v)
+  ELSIF (t = 0.0) OR (t = 1.0) THEN IF (t = 1.0) = upper THEN F.Plain(low, v) ELSE F.Plain(high, v) END
+  ELSIF law >= Binomial THEN WholePoint(law, t, upper, v)
+  ELSIF law <= LogNormal THEN
+    F.NormalPoint(t, z); IF upper THEN L.Negate(z) END; L.Multiply(z, b, z); L.Add(z, a, z); IF law = LogNormal THEN Exp(z, z) END; F.Give(z, v)
+  ELSIF law = Uniform THEN
+    old := L.Exactly(); L.FromReal(t, z); IF upper THEN L.Subtract(one, z, z) END; L.Subtract(b, a, u); L.Multiply(u, z, u); L.Add(u, a, u); L.Keep(old); F.Give(u, v)
+  ELSIF (law = Exponential) OR (law = Weibull) THEN
+    IF law = Exponential THEN L.Copy(a, b); L.Copy(one, a) END; L.FromReal(t, z); IF ~upper THEN old := L.Exactly(); L.Subtract(one, z, z); L.Keep(old) END;
+    L.Ln(z, z); L.Negate(z); L.Ln(z, z); L.Divide(z, a, z); Exp(z, z); L.Multiply(z, b, z); F.Give(z, v)
+  ELSIF (law = Gamma) OR (law = ChiSquared) THEN
+    IF law = ChiSquared THEN g := 0.5 * g; L.FromInt(2, b) END; F.InverseGamma(g, t, upper, v); IF ~v.plain THEN L.Multiply(v.long, b, z); F.Give(z, v) END
+  ELSIF law = Beta THEN F.InverseBeta(g, S.first[1], t, upper, v)
+  ELSIF law = Student THEN
+    IF t = 0.5 THEN F.Plain(0.0, v)
+    ELSE p := t; IF t > 0.5 THEN p := 1.0 - t END; StudentPoint(a, 2.0 * p, z); IF (t < 0.5) # upper THEN L.Negate(z) END; F.Give(z, v)
+    END
+  ELSE L.Scale(a, -1, z); L.Scale(b, -1, u); F.InverseOdds(z, u, t, upper, z); L.Multiply(z, b, z); L.Divide(z, a, z); F.Give(z, v)
+  END
+END Point;
+
+(* The mean m, or the variance as s - m^2 from the mean s of the squares. *)
+PROCEDURE Moment(law: INTEGER; variance: BOOLEAN; VAR v: F.Value);
+VAR a, b, c, m, s, t, u: Number; old: INTEGER; x, y: REAL; plain: BOOLEAN;
+
+  PROCEDURE GammaAt(j: INTEGER; h: Number; VAR r: Number);      (* Gamma(1 + j / h) *)
+  VAR t: Number;
+  BEGIN L.FromInt(j, t); L.Divide(t, h, t); L.Add(t, one, t); F.LnGamma(t, t); Exp(t, r) END GammaAt;
+
+BEGIN
+  x := S.first[0]; y := S.first[1]; plain := FALSE; IF (law = LogNormal) OR (law = Exponential) OR (law = Weibull) THEN old := L.Digits(150 + 2 * F.Lost(y) + 2 * F.Ahead(x)) ELSE old := L.Exactly() END;      (* m^2 and s have as many digits in common *)
+  L.FromReal(x, a); L.FromReal(y, b);
+  IF law = Normal THEN L.Copy(a, m); L.Multiply(b, b, s); L.Multiply(a, a, t); L.Add(s, t, s)
+  ELSIF law = LogNormal THEN
+    L.Multiply(b, b, t); L.Scale(t, -1, u); L.Add(a, u, m); Exp(m, m); L.Add(a, t, s); L.Scale(s, 1, s); Exp(s, s)
+  ELSIF law = Uniform THEN L.Add(a, b, m); L.Scale(m, -1, m); L.Multiply(a, a, s); L.Multiply(a, b, t); L.Add(s, t, s); L.Multiply(b, b, t); L.Add(s, t, s); L.Over(s, 3, s)
+  ELSIF (law = Exponential) OR (law = Weibull) THEN
+    IF law = Exponential THEN L.Copy(a, b); L.Copy(one, a) END; GammaAt(1, a, m); L.Multiply(m, b, m); GammaAt(2, a, s); L.Multiply(s, b, s); L.Multiply(s, b, s)
+  ELSIF (law = Gamma) OR (law = ChiSquared) THEN
+    IF law = ChiSquared THEN L.Scale(a, -1, a); L.FromInt(2, b) END; L.Multiply(a, b, m); L.Add(a, one, s); L.Multiply(s, m, s); L.Multiply(s, b, s)
+  ELSIF law = Beta THEN L.Add(a, b, t); L.Divide(a, t, m); L.Add(a, one, s); L.Multiply(s, m, s); L.Add(t, one, t); L.Divide(s, t, s)
+  ELSIF law = Student THEN
+    L.FromInt(0, m); L.FromInt(0, s); plain := (x <= 2.0) & (variance OR (x <= 1.0)); IF x <= 1.0 THEN F.Plain(L.NaN(), v) ELSE F.Plain(L.Infinity(), v) END;
+    IF x > 2.0 THEN L.FromInt(2, t); L.Subtract(a, t, t); L.Divide(a, t, s) END
+  ELSIF law = Ratio THEN
+    L.FromInt(0, m); L.FromInt(0, s); plain := (y <= 2.0) OR variance & (y <= 4.0); IF (y <= 2.0) & variance THEN F.Plain(L.NaN(), v) ELSE F.Plain(L.Infinity(), v) END;
+    IF ~plain THEN
+      L.FromInt(2, t); L.Subtract(b, t, u); L.Divide(b, u, m); IF y > 4.0 THEN L.Add(a, t, s); L.Multiply(s, m, s); L.Multiply(s, b, s); L.Divide(s, a, s); L.Subtract(u, t, u); L.Divide(s, u, s) END
+    END
+  ELSIF law = Binomial THEN L.Multiply(a, b, m); L.Subtract(one, b, t); L.Multiply(m, t, s); L.Multiply(m, m, t); L.Add(s, t, s)
+  ELSIF (law = NegativeBinomial) OR (law = Geometric) THEN
+    IF law = Geometric THEN L.Copy(a, b); L.Copy(one, a) END; L.Subtract(one, b, m); L.Multiply(m, a, m); L.Divide(m, b, m); L.Divide(m, b, s); L.Multiply(m, m, t); L.Add(s, t, s)
+  ELSIF law = Poisson THEN L.Copy(a, m); L.Multiply(a, a, s); L.Add(s, a, s)
+  ELSE
+    L.FromInt(0, m); L.FromInt(0, s);
+    IF x > 0.0 THEN
+      L.FromReal(S.first[2], c); L.Multiply(b, c, m); L.Divide(m, a, m);
+      IF x > 1.0 THEN L.Subtract(c, one, t); L.Subtract(b, one, u); L.Multiply(t, u, t); L.Subtract(a, one, u); L.Multiply(t, m, t); L.Divide(t, u, s) END; L.Add(s, m, s)
+    END
+  END;
+  IF ~plain THEN
+    IF variance THEN
+      L.Multiply(m, m, t); L.Subtract(s, t, u); IF (law = LogNormal) OR (law = Weibull) THEN IF L.Exponent(t) > 5000 THEN L.Copy(t, u) END END;      (* infinite *)
+      IF (L.Sign(u) # 0) & (L.Sign(t) > 0) & (L.Top(u) < L.Top(t) - L.limbs + 5) THEN L.FromInt(0, u) END      (* all digits cancel *)
+    ELSE L.Copy(m, u)
+    END;
+    F.Give(u, v)
+  END;
+  L.Keep(old)
+END Moment;
+
+(* Question k as in Law of tests/distributions. *)
+PROCEDURE Law*(law, k: INTEGER; x: REAL; VAR v: F.Value);
+VAR old: INTEGER;
+BEGIN
+  old := L.Digits(Digits); IF k < 3 THEN Chance(law, k, x, v) ELSIF k < 5 THEN Point(law, x, k = 4, v) ELSE Moment(law, k = 6, v) END; L.Keep(old)
+END Law;
+
+BEGIN L.FromInt(1, one)
+END Laws.

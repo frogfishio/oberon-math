@@ -1,0 +1,211 @@
+(** Fractions without rounding, as plain values. A new variable is 0. Results
+    come last, and a result variable may also be an operand. *)
+MODULE Numbers.Rational;
+IMPORT Common := Numbers, Sentences := Numbers.Text, B := BigNum, Text;
+
+CONST
+  (** The call did what it says. With any other status its results are unchanged, unless their description says more. *)
+  Ok* = Common.Ok;
+  (** The text is not a number such as -3, 2/3 or 0.25. *)
+  Syntax* = Common.Syntax;
+  (** ToReal: beyond the REAL numbers. *)
+  TooLarge* = Common.TooLarge;
+  (** The number to divide by is 0. *)
+  DivideByZero* = Common.DivideByZero;
+  (** The REAL is infinite or not a number. *)
+  NotFinite* = Common.NotFinite;
+
+TYPE
+  (** A fraction of whole numbers of any length, always in lowest terms. A plain value: a new variable is 0, and assignment copies. *)
+  Number* = RECORD over, under: B.Integer END;
+
+(** What a status of this module means, in a sentence for a person. *)
+PROCEDURE Describe*(status: INTEGER): STRING;
+VAR text: STRING;
+BEGIN
+  IF status = Ok THEN text := "The operation succeeded."
+  ELSIF status = Syntax THEN text := "The text is not a number."
+  ELSIF status = TooLarge THEN text := "The number is beyond the REAL numbers."
+  ELSIF status = NotFinite THEN text := "The REAL is infinite or not a number."
+  ELSE text := Sentences.Describe(status)
+  END
+RETURN text
+END Describe;
+
+(** The number above the line. Its sign is that of x. *)
+PROCEDURE Numerator*(x: Number; VAR result: B.Integer);
+BEGIN result := x.over
+END Numerator;
+
+(** The number below the line. It is always above 0, and 1 for a whole number. *)
+PROCEDURE Denominator*(x: Number; VAR result: B.Integer);
+BEGIN result := x.under; IF B.Sign(result) = 0 THEN B.FromInteger(1, result) END
+END Denominator;
+
+(** The fraction over / under. DivideByZero if under is 0. *)
+PROCEDURE FromFraction*(over, under: B.Integer; VAR result: Number): INTEGER;
+VAR n, d, g: B.Integer; status: INTEGER;
+BEGIN
+  status := DivideByZero;
+  IF B.Sign(under) # 0 THEN
+    n := over; d := under; IF B.Sign(d) < 0 THEN B.Negate(n, n); B.Negate(d, d) END;
+    B.GCD(n, d, g); ASSERT(B.Divide(n, g, result.over) = B.Ok); ASSERT(B.Divide(d, g, result.under) = B.Ok); status := Ok
+  END
+RETURN status
+END FromFraction;
+
+PROCEDURE Reduce(over, under: B.Integer; VAR result: Number);
+BEGIN ASSERT(FromFraction(over, under, result) = Ok)
+END Reduce;
+
+(** The whole number as a fraction. *)
+PROCEDURE FromInteger*(value: INTEGER; VAR result: Number);
+BEGIN B.FromInteger(value, result.over); B.FromInteger(1, result.under)
+END FromInteger;
+
+(** The fraction over / under. 0 for under stops the program. *)
+PROCEDURE FromRatio*(over, under: INTEGER; VAR result: Number);
+VAR n, d: B.Integer;
+BEGIN ASSERT(under # 0); B.FromInteger(over, n); B.FromInteger(under, d); Reduce(n, d, result)
+END FromRatio;
+
+(** result = a + b, exactly. In all calls here, result may be the same variable as a or b. *)
+PROCEDURE Add*(a, b: Number; VAR result: Number);
+VAR an, ad, bn, bd: B.Integer;
+BEGIN
+  an := a.over; bn := b.over; Denominator(a, ad); Denominator(b, bd);
+  B.Multiply(an, bd, an); B.Multiply(bn, ad, bn); B.Add(an, bn, an); B.Multiply(ad, bd, ad); Reduce(an, ad, result)
+END Add;
+
+(** result = -a. *)
+PROCEDURE Negate*(a: Number; VAR result: Number);
+BEGIN result := a; B.Negate(result.over, result.over)
+END Negate;
+
+(** result = a - b, exactly. *)
+PROCEDURE Subtract*(a, b: Number; VAR result: Number);
+VAR minus: Number;
+BEGIN Negate(b, minus); Add(a, minus, result)
+END Subtract;
+
+(** result = a * b, exactly. *)
+PROCEDURE Multiply*(a, b: Number; VAR result: Number);
+VAR n, d, bd: B.Integer;
+BEGIN Denominator(a, d); Denominator(b, bd); B.Multiply(a.over, b.over, n); B.Multiply(d, bd, d); Reduce(n, d, result)
+END Multiply;
+
+(** result = a / b, exactly. DivideByZero if b is 0. *)
+PROCEDURE Divide*(a, b: Number; VAR result: Number): INTEGER;
+VAR n, d, ad, bd: B.Integer; status: INTEGER;
+BEGIN
+  status := DivideByZero;
+  IF B.Sign(b.over) # 0 THEN
+    Denominator(a, ad); Denominator(b, bd); B.Multiply(a.over, bd, n); B.Multiply(ad, b.over, d); Reduce(n, d, result); status := Ok
+  END
+RETURN status
+END Divide;
+
+(** -1 if a is below 0, 0 if it is 0, and 1 if it is above 0. *)
+PROCEDURE Sign*(a: Number): INTEGER;
+RETURN B.Sign(a.over)
+END Sign;
+
+(** -1 if a < b, 0 if they are equal, and 1 if a > b. *)
+PROCEDURE Compare*(a, b: Number): INTEGER;
+VAR ad, bd: B.Integer;
+BEGIN Denominator(a, ad); Denominator(b, bd); B.Multiply(ad, b.over, ad); B.Multiply(bd, a.over, bd)
+RETURN B.Compare(bd, ad)
+END Compare;
+
+(** They are the same number. *)
+PROCEDURE Equal*(a, b: Number): BOOLEAN;
+RETURN Compare(a, b) = 0
+END Equal;
+
+(** The denominator is 1. *)
+PROCEDURE IsInteger*(a: Number): BOOLEAN;
+VAR d, one: B.Integer;
+BEGIN Denominator(a, d); B.FromInteger(1, one)
+RETURN B.Equal(d, one)
+END IsInteger;
+
+(** The largest whole number that is not above a. *)
+PROCEDURE Floor*(a: Number; VAR result: Number);
+VAR d, q: B.Integer;
+BEGIN Denominator(a, d); ASSERT(B.Divide(a.over, d, q) = B.Ok); result.over := q; B.FromInteger(1, result.under)
+END Floor;
+
+(** The fraction as text, such as "-3" or "2/3". Parse reads it back. *)
+PROCEDURE Format*(a: Number): STRING;
+VAR text: STRING; d: B.Integer;
+BEGIN text := B.Format(a.over); IF ~IsInteger(a) THEN Denominator(a, d); text := text + "/" + B.Format(d) END
+RETURN text
+END Format;
+
+(** An optional + or -, then digits, and then nothing, a / and digits, or a
+    point and digits: "-3", "2/3", "0.25". There is no limit on the digits, and putting a
+    fraction in lowest terms can take long: look at LEN(text) first if a stranger wrote it.
+    errorAt is the place of what is wrong, from 0 on, or -1 after success. *)
+PROCEDURE Parse*(text: STRING; VAR result: Number; VAR errorAt: INTEGER): INTEGER;
+VAR over, under: STRING; i, digits, mark, status: INTEGER; n, d: B.Integer; new: Number; c, sign: CHAR;
+BEGIN
+  digits := 0; mark := LEN(text); sign := 0X; status := Ok; i := 0; errorAt := -1;
+  WHILE (status = Ok) & (i < LEN(text)) DO
+    c := text[i];
+    IF (c >= "0") & (c <= "9") THEN INC(digits)
+    ELSIF ((c = "/") OR (c = ".")) & (sign = 0X) & (digits > 0) THEN mark := i; sign := c; digits := 0
+    ELSIF ((c # "-") & (c # "+")) OR (i > 0) THEN status := Syntax; errorAt := i
+    END;
+    INC(i)
+  END;
+  IF (status = Ok) & (digits = 0) THEN status := Syntax; errorAt := LEN(text) END;
+  IF status = Ok THEN
+    ASSERT(Text.Substr(text, 0, mark, over)); B.FromInteger(1, d);
+    IF sign # 0X THEN ASSERT(Text.Substr(text, mark + 1, digits, under)) END;
+    IF sign = "/" THEN ASSERT(B.Parse(under, d) = B.Ok) ELSIF sign = "." THEN over := over + under; B.FromInteger(10, d); ASSERT(B.Power(d, digits, d) = B.Ok) END;
+    ASSERT(B.Parse(over, n) = B.Ok); status := FromFraction(n, d, new); IF status # Ok THEN errorAt := mark + 1 END
+  END;
+  IF status = Ok THEN result := new END
+RETURN status
+END Parse;
+
+
+(** The REAL that is nearest to x, and of two that are, the one with an even last
+    digit: rounded once, as IEEE 754 asks for. TooLarge if that is infinite. *)
+PROCEDURE ToReal*(x: Number; VAR result: REAL): INTEGER;  (* LIMITS.md#form-of-a-real *)
+VAR n, d, q, rest, scale: B.Integer; e, s, value, status, order: INTEGER; y: REAL; again: BOOLEAN;
+BEGIN
+  status := Ok; y := 0.0;
+  IF B.Sign(x.over) # 0 THEN
+    Denominator(x, d); B.Abs(x.over, n); e := B.BitLength(n) - B.BitLength(d) - 1;                    (* 2^e <= abs(x) < 2^(e + 2) *)
+    IF e > 1023 THEN status := TooLarge
+    ELSE
+      REPEAT
+        s := 52 - e; IF s > 1074 THEN s := 1074 END; B.FromInteger(2, scale); ASSERT(B.Power(scale, ABS(s), scale) = B.Ok);
+        IF s >= 0 THEN B.Multiply(n, scale, q); ASSERT(B.DivMod(q, d, q, rest) = B.Ok) ELSE B.Multiply(d, scale, scale); ASSERT(B.DivMod(n, scale, q, rest) = B.Ok) END;
+        ASSERT(B.ToInteger(q, value) = B.Ok); again := value >= 9007199254740992; IF again THEN INC(e) END                  (* 2^53 *)
+      UNTIL ~again;
+      B.Add(rest, rest, rest); IF s >= 0 THEN order := B.Compare(rest, d) ELSE order := B.Compare(rest, scale) END;
+      IF (order > 0) OR (order = 0) & ODD(value) THEN INC(value) END;
+      IF (e > 1023) OR (e = 1023) & (value = 9007199254740992) THEN status := TooLarge
+      ELSE y := FLT(value); IF value # 0 THEN PACK(y, -s) END; IF B.Sign(x.over) < 0 THEN y := -y END
+      END
+    END
+  END;
+  IF status = Ok THEN result := y END
+RETURN status
+END ToReal;
+
+(** Exactly the value of x: every finite REAL is a fraction. *)
+PROCEDURE FromReal*(x: REAL; VAR result: Number): INTEGER;
+VAR status, exponent: INTEGER; y: REAL; n, d, scale: B.Integer;
+BEGIN
+  status := NotFinite;
+  IF x - x = 0.0 THEN
+    status := Ok; exponent := 0; y := ABS(x); IF y > 0.0 THEN UNPK(y, exponent); PACK(y, 52); DEC(exponent, 52) END;
+    B.FromInteger(FLOOR(y), n); B.FromInteger(1, d); B.FromInteger(2, scale); ASSERT(B.Power(scale, ABS(exponent), scale) = B.Ok);
+    IF exponent < 0 THEN d := scale ELSE B.Multiply(n, scale, n) END; IF x < 0.0 THEN B.Negate(n, n) END; Reduce(n, d, result)
+  END
+RETURN status
+END FromReal;
+END Numbers.Rational.

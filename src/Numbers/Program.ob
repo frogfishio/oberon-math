@@ -1,0 +1,384 @@
+(** Linear programs: the largest or least value of a sum under constraints that
+    are sums too. Numbers.Optimum solves them. All numbers are fractions without
+    rounding. Constraints can be written as text, as in "2 x + y <= 10", or be
+    built from terms.
+    A variable may have any value, also below 0, unless constraints say
+    otherwise. One that is marked as an integer may only have whole values. Variables are numbered from 1, and so are constraints. *)
+MODULE Numbers.Program;
+IMPORT Notation := Numbers.Internal.Notation, Common := Numbers, Sentences := Numbers.Text, Rational := Numbers.Rational, Numbers.Rationals, Numbers.List, Numbers.BitSet, Names := Numbers.Formula, Text;
+
+CONST
+  (** The call did what it says. With any other status its results are unchanged, unless their description says more. *)
+  Ok* = Common.Ok;
+  (** The text is not written as Add and Parse describe it. *)
+  Syntax* = Common.Syntax;
+  (** The text uses a name that is not the name of a variable. *)
+  Unknown* = 53;
+  (** More variables or constraints than MaxVariables or MaxConstraints. *)
+  TooLarge* = Common.TooLarge;
+
+  (** The relation <=. *)
+  AtMost* = -1;
+  (** The relation =. *)
+  Equal* = 0;
+  (** The relation >=. *)
+  AtLeast* = 1;
+  (** The goal of a program that looks for any point which meets the constraints. *)
+  Find* = 0;
+  (** The goal of a program that looks for the largest value of a sum. *)
+  Maximize* = 1;
+  (** The goal of a program that looks for the least value of a sum. *)
+  Minimize* = -1;
+
+  (* STOPGAP: Optimum has a cell for each variable in each constraint, 0 or not. Rows that hold only what is not 0 replace it, planned for 1.1.
+     LIMITS.md#variables-and-constraints-of-a-program *)
+  (** The largest number of variables. *)
+  MaxVariables* = 4096;  (* LIMITS.md#variables-and-constraints-of-a-program *)
+  (** The largest number of constraints. *)
+  MaxConstraints* = 65536;  (* LIMITS.md#variables-and-constraints-of-a-program *)
+
+TYPE
+  (** Factors times variables, added up. A plain value, and 0 at first. *)
+  Sum* = RECORD variables: List.List; factors: Rationals.List END;
+
+  (** A linear program: variables, constraints and a goal, all with exact fractions. Nothing is assumed about signs, so write x >= 0
+      if a variable must not be negative. A plain value: a new one is empty, and assignment copies. *)
+  Program* = RECORD
+    names: Names.Formula;                          (* used as a table of names *)
+    terms: Sum; ends, relations: List.List; rights: Rationals.List;
+    goal: INTEGER; objective: Sum; integers: BitSet.Set
+  END;
+
+(** What a status of this module means, in a sentence for a person. *)
+PROCEDURE Describe*(status: INTEGER): STRING;
+VAR text: STRING;
+BEGIN
+  IF status = Ok THEN text := "The text was read."
+  ELSIF status = Syntax THEN text := "The text is not a constraint or a sum. A number such as 1e5, 3e-5 or 3e+5 is refused: write it out, as 100000, or with spaces if e is a variable, as 3 * e - 5."
+  ELSIF status = Unknown THEN text := "There is no variable of this name."
+  ELSIF status = TooLarge THEN text := "There are too many variables or constraints."
+  ELSE text := Sentences.Describe(status)
+  END
+RETURN text
+END Describe;
+
+(* ---- Variables ---- *)
+
+PROCEDURE IsDigit(c: CHAR): BOOLEAN;
+RETURN (c >= "0") & (c <= "9")
+END IsDigit;
+
+PROCEDURE InName(c: CHAR): BOOLEAN;
+RETURN (c > " ") & (c # "+") & (c # "-") & (c # "*") & (c # "/") & (c # "<") & (c # ">") & (c # "=") & (c # "#")
+END InName;
+
+PROCEDURE IsName(name: STRING): BOOLEAN;
+VAR good: BOOLEAN; i: INTEGER;
+BEGIN
+  good := name # ""; IF good THEN good := ~IsDigit(name[0]) & (name[0] # ".") END;
+  FOR i := 0 TO LEN(name) - 1 DO IF ~InName(name[i]) THEN good := FALSE END END
+RETURN good & (name # "variables") & (name # "integers") & (name # "maximize") & (name # "minimize")
+END IsName;
+
+(** The number of variables. They have the numbers from 1 on. *)
+PROCEDURE Variables*(p: Program): INTEGER;
+RETURN Names.Variables(p.names)
+END Variables;
+
+(** The variable with this name, which is made if there is none. A name has no
+    spaces and none of + - * / < > = #, does not start with a digit or a point,
+    and is not one of the words that Parse looks for. *)
+PROCEDURE Variable*(VAR p: Program; name: STRING): INTEGER;
+VAR variable: INTEGER;
+BEGIN
+  ASSERT(IsName(name)); variable := Names.Lookup(p.names, name);
+  IF variable = 0 THEN ASSERT(Variables(p) < MaxVariables); variable := Names.Variable(p.names, name) END
+RETURN variable
+END Variable;
+
+(** The number of the variable, or 0 if there is none of this name. *)
+PROCEDURE Lookup*(p: Program; name: STRING): INTEGER;
+RETURN Names.Lookup(p.names, name)
+END Lookup;
+
+(** Only whole values are allowed for this variable from now on. *)
+PROCEDURE MakeInteger*(VAR p: Program; variable: INTEGER);
+BEGIN ASSERT((variable >= 1) & (variable <= Variables(p))); BitSet.Include(p.integers, variable)
+END MakeInteger;
+
+(** Only whole values are allowed for this variable. *)
+PROCEDURE IsInteger*(p: Program; variable: INTEGER): BOOLEAN;
+RETURN BitSet.Contains(p.integers, variable)
+END IsInteger;
+
+(** At least one variable must be whole. *)
+PROCEDURE HasIntegers*(p: Program): BOOLEAN;
+RETURN ~BitSet.IsEmpty(p.integers)
+END HasIntegers;
+
+(** The name of a variable, or "" for a number that no variable has. *)
+PROCEDURE Name*(p: Program; variable: INTEGER): STRING;
+RETURN Names.Name(p.names, variable)
+END Name;
+
+(* ---- Terms ---- *)
+
+(** Add factor times the variable to the sum. *)
+PROCEDURE AddFraction*(VAR sum: Sum; factor: Rational.Number; variable: INTEGER);
+BEGIN ASSERT(variable >= 1); List.Add(sum.variables, variable); Rationals.Add(sum.factors, factor)
+END AddFraction;
+
+(** Add factor times the variable to the sum, for a whole factor. *)
+PROCEDURE AddTerm*(VAR sum: Sum; factor, variable: INTEGER);
+VAR x: Rational.Number;
+BEGIN Rational.FromInteger(factor, x); AddFraction(sum, x, variable)
+END AddTerm;
+
+PROCEDURE CheckSum(p: Program; sum: Sum);
+VAR i: INTEGER;
+BEGIN FOR i := 0 TO List.Count(sum.variables) - 1 DO ASSERT(List.Get(sum.variables, i) <= Variables(p)) END
+END CheckSum;
+
+(** The number of constraints. They have the numbers from 1 on. *)
+PROCEDURE Constraints*(p: Program): INTEGER;
+RETURN List.Count(p.ends)
+END Constraints;
+
+(** Add a constraint: the sum on its left side, a relation, which is AtMost, Equal or AtLeast, and the number on its right side.
+    One more than MaxConstraints, or a variable that p does not have, stops the program. *)
+PROCEDURE Constrain*(VAR p: Program; sum: Sum; relation: INTEGER; right: Rational.Number);
+VAR i: INTEGER; x: Rational.Number;
+BEGIN
+  ASSERT((ABS(relation) <= 1) & (Constraints(p) < MaxConstraints)); CheckSum(p, sum);
+  FOR i := 0 TO List.Count(sum.variables) - 1 DO Rationals.Get(sum.factors, i, x); AddFraction(p.terms, x, List.Get(sum.variables, i)) END;
+  List.Add(p.ends, List.Count(p.terms.variables)); List.Add(p.relations, relation); Rationals.Add(p.rights, right)
+END Constrain;
+
+(** Look for the largest value of the sum with Maximize, or for the least with Minimize. With Find any point will do. This takes
+    the place of an earlier goal. *)
+PROCEDURE SetGoal*(VAR p: Program; goal: INTEGER; objective: Sum);
+VAR none: Sum;
+BEGIN ASSERT(ABS(goal) <= 1); CheckSum(p, objective); p.goal := goal; IF goal = Find THEN p.objective := none ELSE p.objective := objective END
+END SetGoal;
+
+(* ---- Reading ---- *)
+
+(** Maximize, Minimize or Find. *)
+PROCEDURE Goal*(p: Program): INTEGER;
+RETURN p.goal
+END Goal;
+
+(** AtMost, Equal or AtLeast, as the constraint was given. *)
+PROCEDURE Relation*(p: Program; constraint: INTEGER): INTEGER;
+RETURN List.Get(p.relations, constraint - 1)
+END Relation;
+
+(** The number on the right side of the constraint. *)
+PROCEDURE Right*(p: Program; constraint: INTEGER; VAR right: Rational.Number);
+BEGIN Rationals.Get(p.rights, constraint - 1, right)
+END Right;
+
+PROCEDURE First(p: Program; constraint: INTEGER): INTEGER;
+VAR first: INTEGER;
+BEGIN first := 0; IF constraint > 1 THEN first := List.Get(p.ends, constraint - 2) END
+RETURN first
+END First;
+
+(** The terms in a constraint, or in the sum of the goal for constraint 0. A
+    variable may be in more than one. *)
+PROCEDURE Terms*(p: Program; constraint: INTEGER): INTEGER;
+VAR count: INTEGER;
+BEGIN
+  IF constraint = 0 THEN count := List.Count(p.objective.variables) ELSE count := List.Get(p.ends, constraint - 1) - First(p, constraint) END
+RETURN count
+END Terms;
+
+(** Term i of a constraint, from 0. *)
+PROCEDURE Term*(p: Program; constraint, i: INTEGER; VAR factor: Rational.Number; VAR variable: INTEGER);
+BEGIN
+  ASSERT((i >= 0) & (i < Terms(p, constraint)));
+  IF constraint = 0 THEN variable := List.Get(p.objective.variables, i); Rationals.Get(p.objective.factors, i, factor)
+  ELSE i := First(p, constraint) + i; variable := List.Get(p.terms.variables, i); Rationals.Get(p.terms.factors, i, factor)
+  END
+END Term;
+
+(* ---- Text ---- *)
+
+(* Read sums with relations between them, from text at "at" to its end. The
+   terms go to sum, with constants under variable 0. Relations are found one by
+   one: relation is 2 if the text ended. *)
+PROCEDURE ReadSum(p: Program; text: STRING; VAR at: INTEGER; VAR sum: Sum; VAR constant: Rational.Number; VAR relation: INTEGER): INTEGER;
+VAR status, start, sign, variable, terms, wrong: INTEGER; factor: Rational.Number; name: STRING; number, more: BOOLEAN; empty: Sum; zero: Rational.Number;
+
+  PROCEDURE Peek(): CHAR;
+  VAR c: CHAR;
+  BEGIN c := 0X; IF at < LEN(text) THEN c := text[at] END
+  RETURN c
+  END Peek;
+
+  PROCEDURE Spaces;
+  BEGIN WHILE (Peek() = " ") OR (Peek() = 9X) DO INC(at) END
+  END Spaces;
+
+  PROCEDURE Word(digits: BOOLEAN): STRING;           (* a number, or a name *)
+  VAR from: INTEGER; word: STRING;
+  BEGIN from := at; WHILE digits & (IsDigit(Peek()) OR (Peek() = ".") OR (Peek() = "/")) OR ~digits & InName(Peek()) DO INC(at) END; ASSERT(Text.Substr(text, from, at - from, word))
+  RETURN word
+  END Word;
+
+BEGIN
+  status := Ok; terms := 0; relation := 2; more := TRUE; sum := empty; constant := zero;
+  WHILE (status = Ok) & more DO
+    Spaces; start := at; sign := 1;
+    IF (Peek() = "+") OR (Peek() = "-") THEN sign := 1 - 2 * ORD(Peek() = "-"); INC(at); Spaces ELSIF terms > 0 THEN status := Syntax END;
+    number := IsDigit(Peek()); Rational.FromInteger(1, factor);
+    IF number & (status = Ok) THEN
+      start := at; IF Rational.Parse(Word(TRUE), factor, wrong) # Rational.Ok THEN status := Syntax ELSIF Notation.IsPowerOfTen(text, at) THEN status := Syntax; start := at END;
+      IF status = Ok THEN Spaces; IF Peek() = "*" THEN INC(at); Spaces; number := FALSE END END
+    END;
+    IF status = Ok THEN
+      IF sign < 0 THEN Rational.Negate(factor, factor) END;
+      IF InName(Peek()) THEN
+        start := at; name := Word(FALSE); variable := 0;
+        IF ~IsName(name) THEN status := Syntax ELSE variable := Lookup(p, name); IF variable = 0 THEN status := Unknown ELSE AddFraction(sum, factor, variable) END END
+      ELSIF number THEN Rational.Add(constant, factor, constant)
+      ELSE status := Syntax; start := at
+      END
+    END;
+    IF status # Ok THEN at := start
+    ELSE
+      INC(terms); Spaces;
+      IF at = LEN(text) THEN more := FALSE
+      ELSIF Peek() = "=" THEN relation := Equal; INC(at); more := FALSE
+      ELSIF (Peek() = "<") OR (Peek() = ">") THEN
+        relation := 1 - 2 * ORD(Peek() = "<"); INC(at); more := FALSE; IF Peek() = "=" THEN INC(at) ELSE status := Syntax END
+      END
+    END
+  END
+RETURN status
+END ReadSum;
+
+(** Add constraints written as text: sums with <=, = or >= between them, such as
+    "2 x + 1/2 y <= 10", "x = y" and "0 <= x <= 5", which is two constraints. Numbers are written as for
+    Rational.Parse, and a * after them is allowed. 1e5 is refused, as it could be
+    the number 100000 or a variable e5: write 1 e5 for the variable. ErrorAt is the character at
+    fault. The program is unchanged unless the status is Ok. *)
+PROCEDURE Add*(VAR p: Program; text: STRING; VAR errorAt: INTEGER): INTEGER;
+VAR new: Program; left, right, all: Sum; a, b, x: Rational.Number; at, status, relation, next, i: INTEGER; empty: Sum;
+BEGIN
+  new := p; at := 0; status := ReadSum(p, text, at, left, a, relation); IF (status = Ok) & (relation = 2) THEN status := Syntax END;
+  WHILE (status = Ok) & (relation # 2) DO
+    status := ReadSum(p, text, at, right, b, next);
+    IF (status = Ok) & (Constraints(new) = MaxConstraints) THEN status := TooLarge END;
+    IF status = Ok THEN
+      all := left;
+      FOR i := 0 TO List.Count(right.variables) - 1 DO Rationals.Get(right.factors, i, x); Rational.Negate(x, x); AddFraction(all, x, List.Get(right.variables, i)) END;
+      Rational.Subtract(b, a, x); Constrain(new, all, relation, x); left := right; a := b; relation := next
+    END
+  END;
+  errorAt := -1; IF status = Ok THEN p := new ELSE errorAt := at END
+RETURN status
+END Add;
+
+PROCEDURE ReadGoal(VAR p: Program; goal: INTEGER; text: STRING; VAR errorAt: INTEGER): INTEGER;
+VAR sum: Sum; constant: Rational.Number; at, status, relation: INTEGER;
+BEGIN
+  at := 0; status := ReadSum(p, text, at, sum, constant, relation);
+  IF (status = Ok) & ((relation # 2) OR (Rational.Sign(constant) # 0)) THEN status := Syntax; at := LEN(text) END;
+  errorAt := -1; IF status = Ok THEN SetGoal(p, goal, sum) ELSE errorAt := at END
+RETURN status
+END ReadGoal;
+
+(** Look for the largest value of a sum such as "3 x - y". A number without a
+    variable is not allowed in it. *)
+PROCEDURE Largest*(VAR p: Program; text: STRING; VAR errorAt: INTEGER): INTEGER;
+RETURN ReadGoal(p, Maximize, text, errorAt)
+END Largest;
+
+(** Look for the least value of a sum such as "3 x - y". A number without a variable is not allowed in it. *)
+PROCEDURE Least*(VAR p: Program; text: STRING; VAR errorAt: INTEGER): INTEGER;
+RETURN ReadGoal(p, Minimize, text, errorAt)
+END Least;
+
+PROCEDURE FormatSum(p: Program; constraint: INTEGER): STRING;
+VAR text: STRING; i, variable: INTEGER; x, one: Rational.Number;
+BEGIN
+  text := ""; Rational.FromInteger(1, one);
+  FOR i := 0 TO Terms(p, constraint) - 1 DO
+    Term(p, constraint, i, x, variable);
+    IF i > 0 THEN text := text + " " END;
+    IF Rational.Sign(x) < 0 THEN Rational.Negate(x, x); text := text + "- " ELSIF i > 0 THEN text := text + "+ " END;
+    IF ~Rational.Equal(x, one) THEN text := text + (Rational.Format(x) + " ") END; text := text + Name(p, variable)
+  END;
+  IF text = "" THEN text := "0" END
+RETURN text
+END FormatSum;
+
+(** The program as text, in the form that Parse reads. *)
+PROCEDURE Format*(p: Program): STRING;
+VAR text: STRING; i: INTEGER; x: Rational.Number;
+BEGIN
+  text := "variables"; FOR i := 1 TO Variables(p) DO text := text + (" " + Name(p, i)) END; text := text + "\n";
+  IF HasIntegers(p) THEN text := text + "integers"; FOR i := 1 TO Variables(p) DO IF IsInteger(p, i) THEN text := text + (" " + Name(p, i)) END END; text := text + "\n" END;
+  IF p.goal = Maximize THEN text := text + ("maximize " + FormatSum(p, 0) + "\n") ELSIF p.goal = Minimize THEN text := text + ("minimize " + FormatSum(p, 0) + "\n") END;
+  FOR i := 1 TO Constraints(p) DO
+    Right(p, i, x); text := text + FormatSum(p, i);
+    IF Relation(p, i) = AtMost THEN text := text + " <= " ELSIF Relation(p, i) = Equal THEN text := text + " = " ELSE text := text + " >= " END;
+    text := text + (Rational.Format(x) + "\n")
+  END
+RETURN text
+END Format;
+
+(** A whole program, one thing on each line:
+      variables bread cake
+      integers cake                      only whole values, or no such line
+      maximize 3 bread + 5 cake          or minimize, or no such line
+      bread + 2 cake <= 40               as for Add
+    What follows a # is a comment. Variables come before their use. ErrorAt is
+    the character at fault in the text. *)
+PROCEDURE Parse*(text: STRING; VAR p: Program; VAR errorAt: INTEGER): INTEGER;
+VAR new: Program; line, word: STRING; at, i, start, status, inside, variable: INTEGER; goals, whole: BOOLEAN;
+
+  PROCEDURE NextWord;                                (* word, from start to i *)
+  BEGIN
+    WHILE (i < LEN(line)) & (line[i] <= " ") DO INC(i) END; start := i;
+    WHILE (i < LEN(line)) & (line[i] > " ") DO INC(i) END; ASSERT(Text.Substr(line, start, i - start, word))
+  END NextWord;
+
+  PROCEDURE Rest(): STRING;                          (* as long as before, with spaces for what was read *)
+  VAR rest, spaces: STRING;
+  BEGIN ASSERT(Text.Substr(line, i, LEN(line) - i, rest)); ASSERT(Text.Repeat(" ", i, spaces)); rest := spaces + rest
+  RETURN rest
+  END Rest;
+
+BEGIN
+  at := 0; status := Ok; goals := FALSE; inside := 0; errorAt := -1;
+  WHILE (status = Ok) & (at < LEN(text)) DO
+    i := at; WHILE (i < LEN(text)) & (text[i] # 0AX) & (text[i] # "#") DO INC(i) END; ASSERT(Text.Substr(text, at, i - at, line));
+    inside := 0; variable := i; i := 0; NextWord;
+    IF word = "" THEN                                  (* nothing here *)
+    ELSIF (word = "variables") OR (word = "integers") THEN
+      whole := word = "integers"; NextWord;
+      WHILE (status = Ok) & (word # "") DO
+        inside := start;
+        IF ~IsName(word) OR ~whole & (Lookup(new, word) # 0) THEN status := Syntax
+        ELSIF whole THEN IF Lookup(new, word) = 0 THEN status := Unknown ELSE MakeInteger(new, Lookup(new, word)); NextWord END
+        ELSIF Variables(new) = MaxVariables THEN status := TooLarge
+        ELSE ASSERT(Variable(new, word) > 0); NextWord
+        END
+      END
+    ELSIF (word = "maximize") OR (word = "minimize") THEN
+      IF goals THEN status := Syntax; inside := start
+      ELSE goals := TRUE; status := ReadGoal(new, 1 - 2 * ORD(word = "minimize"), Rest(), inside)
+      END
+    ELSE status := Add(new, line, inside)
+    END;
+    IF status # Ok THEN errorAt := at + inside
+    ELSE
+      at := variable; WHILE (at < LEN(text)) & (text[at] # 0AX) DO INC(at) END; INC(at)
+    END
+  END;
+  IF status = Ok THEN p := new END
+RETURN status
+END Parse;
+END Numbers.Program.

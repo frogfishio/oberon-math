@@ -1,0 +1,187 @@
+(** Orders, primitive roots, square roots and logarithms of remainders.
+
+     status := R.SquareRoot(2, 7, x)              (* 3, for 3 * 3 MOD 7 = 2 *)
+     status := R.PrimitiveRoot(17, g)             (* 3 *)
+     status := R.Logarithm(3, 13, 17, x)          (* 4, for 3^4 MOD 17 = 13 *)
+
+   A call that fails leaves the caller's variable alone. *)
+MODULE Numbers.Residues;
+IMPORT SYSTEM, N := Numbers, I := Numbers.Integers, R := Numbers.Internal.Remainders;
+
+CONST
+  (* STOPGAP: Logarithm takes time as the square root of the largest prime in the order, about
+     a second here. The index calculus would replace it. *)
+  (** Logarithm gives TooLarge if the order of its base has a prime factor above this, 1e15. *)
+  MaxPrimeFactor* = 1000000000000000;  (* LIMITS.md#prime-factor-of-an-order *)
+  Few = 1000;                              (* so many powers are tried one by one. LIMITS.md#two-ways-to-the-same-result *)
+  Ways = 32;  (* LIMITS.md#two-ways-to-the-same-result *)
+  Attempts = 8;  (* LIMITS.md#walks-of-a-logarithm *)
+
+PROCEDURE Word(x: INTEGER): UINT64;
+BEGIN RETURN SYSTEM.VAL(UINT64, x) END Word;
+
+PROCEDURE Whole(x: UINT64): INTEGER;
+BEGIN RETURN SYSTEM.VAL(INTEGER, x) END Whole;
+
+(* prime^power, which fits. *)
+PROCEDURE Raised(prime, power: INTEGER): INTEGER;
+VAR r: INTEGER;
+BEGIN ASSERT(I.Power(prime, power, r) = N.Ok) RETURN r END Raised;
+
+(* The order of a modulo a power of a prime, and its factors. *)
+PROCEDURE OrderOf(a, prime, power: INTEGER; VAR f: I.Factors): INTEGER;
+VAR m, r, i, k: INTEGER; g: I.Factors;
+BEGIN
+  m := Raised(prime, power); r := m DIV prime * (prime - 1); ASSERT(I.Factor(r, g) = N.Ok); k := 0;
+  FOR i := 0 TO g.count - 1 DO
+    WHILE (g.power[i] > 0) & (I.PowerMod(a, r DIV g.prime[i], m) = 1 MOD m) DO r := r DIV g.prime[i]; DEC(g.power[i]) END;
+    IF g.power[i] > 0 THEN f.prime[k] := g.prime[i]; f.power[k] := g.power[i]; INC(k) END
+  END;
+  f.count := k
+RETURN r
+END OrderOf;
+
+(** The least k > 0 with a^k MOD m = 1 MOD m. Undefined if a and m have a divisor in common. *)
+PROCEDURE Order*(a, m: INTEGER; VAR order: INTEGER): INTEGER;
+VAR status, i, r: INTEGER; f, g: I.Factors;
+BEGIN
+  status := I.Factor(m, f);
+  IF (status = N.Ok) & (I.GCD(a MOD m, m) # 1) THEN status := N.Undefined END;
+  IF status = N.Ok THEN
+    r := 1; FOR i := 0 TO f.count - 1 DO ASSERT(I.LCM(r, OrderOf(a, f.prime[i], f.power[i], g), r) = N.Ok) END;
+    order := r
+  END
+RETURN status
+END Order;
+
+(** The least g >= 0 whose powers are all numbers below m without a divisor in common with
+   m. Undefined unless m is 1, 2, 4, or p^k or 2 p^k for an odd prime p. *)
+PROCEDURE PrimitiveRoot*(m: INTEGER; VAR root: INTEGER): INTEGER;
+VAR status, g, i, n: INTEGER; f: I.Factors; found: BOOLEAN;
+BEGIN
+  status := I.Factor(m, f);
+  IF status = N.Ok THEN
+    IF ~((m <= 4) OR ODD(m) & (f.count = 1) OR (m MOD 4 = 2) & (f.count = 2)) THEN status := N.Undefined  (* LIMITS.md#facts-of-mathematics *)
+    ELSE
+      n := I.Totient(m); ASSERT(I.Factor(n, f) = N.Ok); g := -1;
+      REPEAT
+        INC(g); found := I.GCD(g, m) = 1; i := 0;
+        WHILE found & (i < f.count) DO found := I.PowerMod(g, n DIV f.prime[i], m) # 1; INC(i) END
+      UNTIL found;
+      root := g
+    END
+  END
+RETURN status
+END PrimitiveRoot;
+
+(** The least x >= 0 with x x MOD p = a MOD p, for a prime p; p - x is the other one.
+   Undefined if a is not a square, InvalidRange if p is not a prime. After Tonelli and Shanks. *)
+PROCEDURE SquareRoot*(a, p: INTEGER; VAR root: INTEGER): INTEGER;
+VAR status, odd, twos, i, k, r: INTEGER; f: R.Field; x, t, c, b: UINT64;
+BEGIN
+  IF ~I.IsPrime(p) THEN status := N.InvalidRange
+  ELSE
+    a := a MOD p; status := N.Ok;
+    IF a < 2 THEN root := a  (* LIMITS.md#facts-of-mathematics *)
+    ELSIF I.Jacobi(a, p) # 1 THEN status := N.Undefined
+    ELSE
+      odd := p - 1; twos := 0; WHILE ~ODD(odd) DO odd := odd DIV 2; INC(twos) END;
+      k := 2; WHILE I.Jacobi(k, p) # -1 DO INC(k) END;
+      R.SetUp(p, f); b := R.Times(Word(a), f.square, f); c := R.Raise(R.Times(Word(k), f.square, f), odd, f);      (* c has the order 2^twos *)
+      x := R.Raise(b, odd DIV 2, f); t := R.Times(R.Times(x, x, f), b, f); x := R.Times(x, b, f);
+      WHILE t # f.one DO      (* x x = a t, and the order of t is 2^i with i below twos *)
+        i := 0; b := t; REPEAT b := R.Times(b, b, f); INC(i) UNTIL b = f.one;
+        FOR k := 1 TO twos - i - 1 DO c := R.Times(c, c, f) END;
+        x := R.Times(x, c, f); c := R.Times(c, c, f); t := R.Times(t, c, f); twos := i
+      END;
+      r := Whole(R.Times(x, Word(1), f)); IF r > p - r THEN r := p - r END; root := r
+    END
+  END
+RETURN status
+END SquareRoot;
+
+(* ---- Logarithms ---- *)
+
+(* x with g^x = h, for g of the prime order q, which is above Few, and a power h of g. By
+   Pollard's rho: a walk over g^a h^b until it meets itself, about 2 sqrt(q) steps. It ends at
+   64 sqrt(q) steps in any case, and the next begins elsewhere. *)
+PROCEDURE Walk(g, h: UINT64; q: INTEGER; f: R.Field; VAR x: INTEGER): INTEGER;
+VAR status, seed, i, steps, limit, power, count, a, b, a0, b0, t: INTEGER; y, old: UINT64; to: ARRAY Ways OF UINT64; da, db: ARRAY Ways OF INTEGER;
+BEGIN
+  status := N.TooLarge; seed := 0; ASSERT(I.Root(q, 2, limit) = N.Ok); limit := 64 * limit;
+  WHILE (status # N.Ok) & (seed < Attempts) DO
+    t := 1000003 + seed;
+    FOR i := 0 TO Ways - 1 DO
+      t := I.MulMod(t, 6364136223846793005, I.MaxInteger); da[i] := t MOD q; t := I.MulMod(t, 6364136223846793005, I.MaxInteger); db[i] := t MOD q;
+      to[i] := R.Times(R.Raise(g, da[i], f), R.Raise(h, db[i], f), f)
+    END;
+    INC(seed); a := seed; b := 0; y := R.Raise(g, a, f); a0 := a; b0 := b; old := y; power := 1; count := 0; steps := 0;
+    REPEAT      (* after Brent: compare with the place at the last power of 2 *)
+      IF count = power THEN old := y; a0 := a; b0 := b; power := 2 * power; count := 0 END;
+      i := Whole(y) MOD Ways; y := R.Times(y, to[i], f);
+      a := a + da[i]; IF a >= q THEN a := a - q END; b := b + db[i]; IF b >= q THEN b := b - q END;
+      INC(count); INC(steps)
+    UNTIL (y = old) OR (steps = limit);
+    IF (y = old) & (b # b0) THEN      (* g^(a - a0) = h^(b0 - b) *)
+      ASSERT(I.InverseMod(b0 - b, q, t) = N.Ok); x := I.MulMod(a - a0, t, q); status := N.Ok
+    END
+  END
+RETURN status
+END Walk;
+
+(* The least x with g^x MOD m = h, below the order of g, for a power m of a prime without a
+   divisor in common with g and h. The digits of x for each prime of the order come one by
+   one, after Pohlig and Hellman. order is that of g. *)
+PROCEDURE Digits(g, h, prime, power: INTEGER; VAR x, order: INTEGER): INTEGER;
+VAR status, m, i, j, k, q, unit, part, digit, step, rest, own, t, y: INTEGER; n: I.Factors; f: R.Field; remainders, moduli: ARRAY I.MaxPrimes OF INTEGER;
+BEGIN
+  m := Raised(prime, power); g := g MOD m; h := h MOD m; order := OrderOf(g, prime, power, n); status := N.Ok; i := 0; x := 0;
+  IF I.PowerMod(h, order, m) # 1 MOD m THEN status := N.Undefined END;      (* not a power of g *)
+  IF ODD(m) THEN R.SetUp(m, f) END;
+  WHILE (status = N.Ok) & (i < n.count) DO
+    q := n.prime[i]; k := n.power[i]; moduli[i] := Raised(q, k); step := I.PowerMod(g, order DIV q, m); part := 0; unit := 1; j := 0;
+    ASSERT(I.InverseMod(I.PowerMod(g, order DIV moduli[i], m), m, t) = N.Ok); rest := I.PowerMod(h, order DIV moduli[i], m);      (* g^-1 and h without the other primes *)
+    WHILE (status = N.Ok) & (j < k) DO
+      INC(j); digit := 0; own := I.PowerMod(I.MulMod(rest, I.PowerMod(t, part, m), m), moduli[i] DIV unit DIV q, m);      (* = step^digit *)
+      IF q <= Few THEN
+        y := 1; WHILE (y # own) & (digit < q) DO y := I.MulMod(y, step, m); INC(digit) END; IF digit = q THEN status := N.Undefined END
+      ELSIF q > MaxPrimeFactor THEN status := N.TooLarge
+      ELSIF own # 1 THEN status := Walk(R.Times(Word(step), f.square, f), R.Times(Word(own), f.square, f), q, f, digit)
+      END;
+      part := part + digit * unit; IF j < k THEN unit := unit * q END
+    END;
+    remainders[i] := part; INC(i)
+  END;
+  IF (status = N.Ok) & (n.count > 0) THEN status := I.ChineseRemainder(remainders, moduli, n.count, x, t) END
+RETURN status
+END Digits;
+
+(** The least x >= 0 with base^x MOD m = value MOD m, for any m > 0. Undefined if there is
+   none. The time grows with the root of the largest prime q that divides the order of base.
+   Beyond MaxPrimeFactor it gives TooLarge. *)
+PROCEDURE Logarithm*(base, value, m: INTEGER; VAR exponent: INTEGER): INTEGER;  (* LIMITS.md#counts-of-the-method *)
+VAR status, i, x, y, d, shared, order, all: INTEGER; f: I.Factors; remainders, moduli: ARRAY 2 OF INTEGER;  (* LIMITS.md#counts-of-the-method *)
+BEGIN
+  status := I.Factor(m, f);
+  IF status = N.Ok THEN
+    (* From some power on, at most 62, all powers have the same divisor in common with m. *)
+    base := base MOD m; value := value MOD m; x := 0; y := 1 MOD m; shared := 1;
+    REPEAT d := shared; shared := I.GCD(I.MulMod(y, base, m), m); IF (y # value) & (shared # d) THEN y := I.MulMod(y, base, m); INC(x) END UNTIL (y = value) OR (shared = d);
+    IF y # value THEN
+      IF value MOD d # 0 THEN status := N.Undefined END;
+      remainders[0] := x; moduli[0] := 1; i := 0;      (* all exponents from x on, first without a condition *)
+      WHILE (status = N.Ok) & (i < f.count) DO
+        IF base MOD f.prime[i] # 0 THEN
+          status := Digits(base, value, f.prime[i], f.power[i], remainders[1], moduli[1]);
+          IF status = N.Ok THEN status := I.ChineseRemainder(remainders, moduli, 2, y, all); IF status = N.Ok THEN remainders[0] := y; moduli[0] := all END END
+        END;
+        INC(i)
+      END;
+      IF status = N.Ok THEN x := x + (remainders[0] - x) MOD moduli[0] END
+    END;
+    IF status = N.Ok THEN exponent := x END
+  END
+RETURN status
+END Logarithm;
+
+END Numbers.Residues.

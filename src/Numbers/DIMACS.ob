@@ -1,0 +1,160 @@
+(** The DIMACS CNF format, in which SAT solvers take a formula. Reading is
+    strict: the header must state the exact number of clauses. *)
+MODULE Numbers.DIMACS;
+IMPORT Common := Numbers, Sentences := Numbers.Text, Numbers.Formula, Numbers.List, Numbers.Internal.Arrays, Text;
+
+CONST
+  (** The call did what it says. With any other status its results are unchanged, unless their description says more. *)
+  Ok* = Common.Ok;
+  (** Not a comment, a header or a whole number. *)
+  Syntax* = Common.Syntax;
+  (** The formula has more variables, clauses or literals than the limits allow. *)
+  TooLarge* = Common.TooLarge;
+  (** The text ends before the header or inside a clause. *)
+  Truncated* = Common.Truncated;
+  (** The header does not agree with the clauses. *)
+  Corrupt* = Common.Corrupt;
+
+TYPE
+  (** The largest number of variables, of clauses, and of literals in all clauses that ParseWithin accepts. Call Defaults first and
+      then change what you need: 0 allows none. *)
+  Limits* = RECORD variables*, clauses*, literals*: INTEGER END;
+
+(** What a status of this module means, in a sentence for a person. *)
+PROCEDURE Describe*(status: INTEGER): STRING;
+VAR text: STRING;
+BEGIN
+  IF status = Ok THEN text := "The text is a formula."
+  ELSIF status = Syntax THEN text := "The text is not DIMACS CNF."
+  ELSIF status = TooLarge THEN text := "The formula is larger than the limits allow."
+  ELSIF status = Truncated THEN text := "The text ends too early."
+  ELSIF status = Corrupt THEN text := "The header does not agree with the clauses."
+  ELSE text := Sentences.Describe(status)
+  END
+RETURN text
+END Describe;
+
+(** A million variables, ten million clauses and fifty million literals. *)
+PROCEDURE Defaults*(VAR limits: Limits);
+BEGIN limits.variables := 1000000; limits.clauses := 10000000; limits.literals := 50000000  (* LIMITS.md#size-of-a-dimacs-text *)
+END Defaults;
+
+(** The same as Parse, within limits. Limits beyond what a Formula can hold stop the program. *)
+PROCEDURE ParseWithin*(text: STRING; limits: Limits; VAR f: Formula.Formula; VAR errorAt: INTEGER): INTEGER;
+VAR data: BYTES; new: Formula.Formula; clause, none: List.List; at, status, variables, clauses, literals, value, start: INTEGER;
+
+  PROCEDURE Fail(why, place: INTEGER);
+  BEGIN IF status = Ok THEN status := why; errorAt := place END
+  END Fail;
+
+  PROCEDURE Peek(): INTEGER;
+  VAR b: INTEGER;
+  BEGIN b := -1; IF at < LEN(data) THEN b := data[at] END
+  RETURN b
+  END Peek;
+
+  PROCEDURE IsBreak(b: INTEGER): BOOLEAN;
+  RETURN (b = 10) OR (b = 13)
+  END IsBreak;
+
+  PROCEDURE IsDigit(b: INTEGER): BOOLEAN;
+  RETURN (b >= ORD("0")) & (b <= ORD("9"))
+  END IsDigit;
+
+  (* At least one space or tab. *)
+  PROCEDURE Blanks;
+  BEGIN
+    IF Peek() = -1 THEN Fail(Truncated, at) ELSIF (Peek() # 32) & (Peek() # 9) THEN Fail(Syntax, at) END;
+    WHILE (Peek() = 32) OR (Peek() = 9) DO INC(at) END
+  END Blanks;
+
+  (* Skip white space, and comments, which are lines that start with c. *)
+  PROCEDURE Space;
+  VAR b: INTEGER; fresh, more: BOOLEAN;
+  BEGIN
+    more := TRUE;
+    WHILE more DO
+      b := Peek(); fresh := at = 0; IF ~fresh THEN fresh := IsBreak(data[at - 1]) END;
+      IF (b = 32) OR (b = 9) OR IsBreak(b) THEN INC(at)
+      ELSIF fresh & (b = ORD("c")) THEN WHILE (Peek() # -1) & ~IsBreak(Peek()) DO INC(at) END
+      ELSE more := FALSE
+      END
+    END
+  END Space;
+
+  (* A whole number without a plus, a minus zero or leading zeros. *)
+  PROCEDURE Number(): INTEGER;
+  VAR value, first: INTEGER; negative: BOOLEAN;
+  BEGIN
+    value := 0; start := at; negative := Peek() = ORD("-"); IF negative THEN INC(at) END; first := at;
+    WHILE IsDigit(Peek()) & (at - first < 12) DO value := 10 * value + Peek() - ORD("0"); INC(at) END;  (* LIMITS.md#whole-numbers-in-64-bits *)
+    IF at = first THEN IF Peek() = -1 THEN Fail(Truncated, at) ELSE Fail(Syntax, at) END
+    ELSIF (data[first] = ORD("0")) & (negative OR (at - first > 1)) THEN Fail(Syntax, start)
+    ELSIF IsDigit(Peek()) THEN Fail(TooLarge, start)
+    ELSIF (Peek() # -1) & (Peek() # 32) & (Peek() # 9) & ~IsBreak(Peek()) THEN Fail(Syntax, at)
+    END;
+    IF negative THEN value := -value END
+  RETURN value
+  END Number;
+
+  PROCEDURE Header(limit: INTEGER): INTEGER;
+  VAR value: INTEGER;
+  BEGIN
+    Blanks; value := Number();
+    IF value < 0 THEN Fail(Syntax, start) ELSIF value > limit THEN Fail(TooLarge, start) END
+  RETURN value
+  END Header;
+
+  PROCEDURE Word(text: STRING);
+  VAR i: INTEGER;
+  BEGIN
+    FOR i := 0 TO LEN(text) - 1 DO
+      IF Peek() = ORD(text[i]) THEN INC(at) ELSIF Peek() = -1 THEN Fail(Truncated, at) ELSE Fail(Syntax, at) END
+    END
+  END Word;
+
+BEGIN
+  ASSERT((limits.variables <= Formula.MaxVariables) & (Arrays.Allowed(limits.clauses) + Arrays.Allowed(limits.literals) <= Formula.MaxLength));
+  data := Text.Encode(text); at := 0; status := Ok; errorAt := -1; literals := 0;
+  Space; Word("p"); Blanks; Word("cnf"); variables := Header(limits.variables); clauses := Header(limits.clauses);
+  WHILE (Peek() = 32) OR (Peek() = 9) DO INC(at) END;
+  IF (Peek() # -1) & ~IsBreak(Peek()) THEN Fail(Syntax, at) END;
+  Space;
+  WHILE (status = Ok) & (at < LEN(data)) DO
+    value := Number();
+    IF status # Ok THEN                                           (* nothing more to read *)
+    ELSIF Formula.Clauses(new) = clauses THEN Fail(Corrupt, start)
+    ELSIF ABS(value) > variables THEN Fail(Corrupt, start)
+    ELSIF value = 0 THEN Formula.Clause(new, clause); clause := none
+    ELSIF literals >= limits.literals THEN Fail(TooLarge, start)
+    ELSE List.Add(clause, value); INC(literals)
+    END;
+    Space
+  END;
+  IF List.Count(clause) > 0 THEN Fail(Truncated, at) ELSIF Formula.Clauses(new) < clauses THEN Fail(Corrupt, at) END;
+  IF status = Ok THEN Formula.Declare(new, variables); f := new END
+RETURN status
+END ParseWithin;
+
+(** Read a formula in the DIMACS format. On failure errorAt is the place of the fault in the UTF-8 text, and f is unchanged. On
+    success it is -1. All its variables are yours: none of them is a help variable, whatever program wrote the text. The limits are
+    those of Defaults. *)
+PROCEDURE Parse*(text: STRING; VAR f: Formula.Formula; VAR errorAt: INTEGER): INTEGER;
+VAR limits: Limits;
+BEGIN Defaults(limits)
+RETURN ParseWithin(text, limits, f, errorAt)
+END Parse;
+
+(** The header and one line for each clause. Names are not part of the format
+    and are left out. *)
+PROCEDURE Format*(f: Formula.Formula): STRING;
+VAR text: STRING; i, literal: INTEGER;
+BEGIN
+  text := "p cnf " + Text.FromInt(Formula.Variables(f)) + " " + Text.FromInt(Formula.Clauses(f)) + "\n";
+  FOR i := 0 TO Formula.Length(f) - 1 DO
+    literal := Formula.Literal(f, i);
+    IF literal = 0 THEN text := text + "0\n" ELSE text := text + (Text.FromInt(literal) + " ") END
+  END
+RETURN text
+END Format;
+END Numbers.DIMACS.

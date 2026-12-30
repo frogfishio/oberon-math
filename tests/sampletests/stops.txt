@@ -1,0 +1,16 @@
+- 0
+0 1 Numbers.SampleTests.OneSample: a 3 by 2 matrix is not a vector, take a column first: Matrix.Column
+1 1 Numbers.SampleTests.Paired: a 3 by 2 matrix is not a vector, take a column first: Matrix.Column
+2 1 Numbers.SampleTests.TwoSample: a 3 by 2 matrix is not a vector, take a column first: Matrix.Column
+3 1 Numbers.SampleTests.Welch: a 3 by 2 matrix is not a vector, take a column first: Matrix.Column
+4 1 Numbers.SampleTests.Variance: a 3 by 2 matrix is not a vector, take a column first: Matrix.Column
+5 1 Numbers.SampleTests.VarianceRatio: a 3 by 2 matrix is not a vector, take a column first: Matrix.Column
+6 1 Numbers.SampleTests.MannWhitney: a 3 by 2 matrix is not a vector, take a column first: Matrix.Column
+7 1 Numbers.SampleTests.Wilcoxon: a 3 by 2 matrix is not a vector, take a column first: Matrix.Column
+8 1 Numbers.SampleTests.KolmogorovSmirnov: a 3 by 2 matrix is not a vector, take a column first: Matrix.Column
+9 1 Numbers.SampleTests.KolmogorovSmirnovTwo: a 3 by 2 matrix is not a vector, take a column first: Matrix.Column
+10 1 Numbers.SampleTests.ShiftInterval: a 3 by 2 matrix is not a vector, take a column first: Matrix.Column
+11 1 Numbers.SampleTests.PairedShiftInterval: a 3 by 2 matrix is not a vector, take a column first: Matrix.Column
+12 1 Numbers.SampleTests.Paired: x has 6 values and y has 4
+13 1 Numbers.SampleTests.Wilcoxon: x has 6 values and y has 4
+14 1 Numbers.SampleTests.PairedShiftInterval: x has 6 values and y has 4

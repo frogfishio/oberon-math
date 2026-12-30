@@ -1,0 +1,52 @@
+(* Limits of 0 and below allow nothing: every call that takes Limits says Unfinished, and its results stay as they were. *)
+MODULE Main;
+IMPORT Algebra := Numbers.Algebra, Expression := Numbers.Expression, Factors := Numbers.Factors, Groebner := Numbers.Groebner, Rational := Numbers.Rational, Roots := Numbers.Roots;
+
+CONST Calls = 13; Least = -9223372036854775807 - 1;
+
+PROCEDURE Read(text: STRING; VAR p: Algebra.Polynomial);
+VAR at: INTEGER;
+BEGIN ASSERT(Algebra.Parse(text, p, at) = Algebra.Ok)
+END Read;
+
+(* Call number i. The answer is 100 more than the status if a result has changed though the status is not Ok. *)
+PROCEDURE Call(i: INTEGER; limits: Algebra.Limits): INTEGER;
+VAR a, b, c, r, s, t: Algebra.Polynomial; e, f: Expression.Expression; parts: Factors.Factors; list, basis: Algebra.List; roots: Roots.List; low, high: Rational.Number; status, at, count: INTEGER; same: BOOLEAN;
+BEGIN
+  Read("(x^2 - 2)(x + 1)^2", a); Read("(x + 1)(x - 5)", b); Read("7", c); r := c; s := c; t := c; same := TRUE; count := 77; at := 0;
+  ASSERT(Expression.Parse("(x + sin(x))^3 + x", e, at) = Expression.Ok); ASSERT(Expression.Parse("7", f, at) = Expression.Ok); Rational.FromInteger(-9, low); Rational.FromInteger(9, high); Algebra.AddTo(list, a); Algebra.AddTo(list, b);
+  IF i = 0 THEN status := Algebra.ParseWithin("x + 1", limits, r, at)
+  ELSIF i = 1 THEN status := Algebra.GCDWithin(a, b, limits, r)
+  ELSIF i = 2 THEN status := Algebra.ExtendedGCDWithin(a, b, limits, r, s, t)
+  ELSIF i = 3 THEN status := Algebra.ResultantWithin(a, b, "x", limits, r)
+  ELSIF i = 4 THEN status := Algebra.DiscriminantWithin(a, "x", limits, r)
+  ELSIF i = 5 THEN status := Factors.SquareFreeWithin(a, limits, parts); same := Factors.Count(parts) = 0
+  ELSIF i = 6 THEN status := Factors.FactorWithin(a, limits, parts); same := Factors.Count(parts) = 0
+  ELSIF i = 7 THEN status := Groebner.BasisWithin(list, "x", Groebner.Lexicographic, limits, basis); same := Algebra.Count(basis) = 0
+  ELSIF i = 8 THEN status := Roots.IsolateWithin(a, limits, roots); same := Roots.Count(roots) = 0
+  ELSIF i = 9 THEN status := Roots.CountBetweenWithin(a, low, high, limits, count); same := count = 77
+  ELSIF i = 10 THEN status := Expression.SimplifyWithin(e, limits, f)
+  ELSIF i = 11 THEN status := Expression.ExpandWithin(e, limits, f)
+  ELSE status := Expression.DifferentiateWithin(e, "x", limits, f)
+  END;
+  same := same & Algebra.Equal(r, c) & Algebra.Equal(s, c) & Algebra.Equal(t, c) & (Expression.Format(f) = "7"); IF ~same & (status # Algebra.Ok) THEN INC(status, 100) END
+RETURN status
+END Call;
+
+PROCEDURE main(): INTEGER;
+VAR i, j, k: INTEGER; limits, few: Algebra.Limits; low: ARRAY 3 OF INTEGER;
+BEGIN
+  ASSERT((Algebra.MaxVariables = 4096) & (Algebra.MaxPower = 1000000000));      (* as their comments say *)
+  low[0] := 0; low[1] := -1; low[2] := Least; Algebra.Defaults(limits);
+  FOR i := 0 TO Calls - 1 DO
+    ASSERT(Call(i, limits) = Algebra.Ok);
+    FOR j := 0 TO 2 DO
+      few := limits; few.terms := low[j]; ASSERT(Call(i, few) = Algebra.Unfinished);                                       (* no memory *)
+      few := limits; few.steps := low[j]; ASSERT(Call(i, few) = Algebra.Unfinished);                                       (* no work *)
+      FOR k := 0 TO 2 DO few.steps := low[j]; few.terms := low[k]; ASSERT(Call(i, few) = Algebra.Unfinished) END
+    END;
+    few := limits; few.terms := 1; ASSERT(Call(i, few) = Algebra.Unfinished)                                               (* one term is not enough either *)
+  END
+RETURN 0
+END main;
+END Main.

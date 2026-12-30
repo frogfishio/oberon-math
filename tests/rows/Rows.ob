@@ -1,0 +1,99 @@
+MODULE Rows;
+(* Compares functions with exact values that stand in a table, one row per value:
+
+     near f x y z high low bound    the value is within bound units in the last place of high + low
+     same f x y z value             the value is this one, to the sign of a zero; any NaN is a NaN
+     small f x y z limit            the size of the value is at most limit
+     first x0 x1 ...                the list that a function reads
+     second x0 x1 ...               its second list
+     more x ...                     further values of the same list
+     Name                           the group that follows, for the messages
+
+   f is the number of the function in Eval of the test, in decimal, and so is the bound. All
+   others are the 64 bits of a REAL or an INTEGER in hexadecimal, without zeros in front, so
+   that nothing depends on how a decimal number is read. The table is text and not calls,
+   since the optimizer needed minutes for thousands of calls.
+
+   The exact values come from tests/tools/reference, in 45 digits or more, by a method other
+   than the library's. To add one, write the row with =1.5 for a REAL, without the value, and
+   let that program fill it in. *)
+IMPORT N := Numbers, SYSTEM, IO, C := IO.Console, T := Text;
+
+CONST Shown = 20;      (* this many wrong values are printed *)
+
+TYPE
+  List* = ARRAY 4096 OF REAL;
+  Eval* = PROCEDURE(f, x, y, z: INTEGER): INTEGER;
+
+VAR first*, second*: List;
+
+PROCEDURE Real*(w: INTEGER): REAL;
+BEGIN RETURN SYSTEM.VAL(REAL, SYSTEM.VAL(UINT64, w)) END Real;
+
+PROCEDURE Word*(x: REAL): INTEGER;
+BEGIN RETURN SYSTEM.VAL(INTEGER, SYSTEM.VAL(UINT64, x)) END Word;
+
+(* The error of got in units in the last place of hi + lo. *)
+PROCEDURE Error(got, hi, lo: REAL): REAL;
+VAR e, unit: REAL;
+BEGIN
+  IF hi = 0.0 THEN unit := N.MinReal ELSE unit := N.Ulp(hi) END;
+  IF N.IsInfinite(got) THEN e := (0.25 * hi - (0.25 * N.MaxReal + 0.25 * unit)) / (0.25 * unit)
+  ELSE e := ((got - hi) - lo) / unit
+  END
+RETURN ABS(e)
+END Error;
+
+(* Text.FromReal takes finite numbers only. *)
+PROCEDURE Show(x: REAL): STRING;
+VAR s: STRING;
+BEGIN IF x # x THEN s := "NaN" ELSIF ABS(x) > N.MaxReal THEN s := "infinity"; IF x < 0.0 THEN s := "-infinity" END ELSE s := T.FromReal(x) END RETURN s END Show;
+
+PROCEDURE Say(s: STRING);
+BEGIN ASSERT(C.PrintLine(s) = IO.Ok) END Say;
+
+(* The next word of a row, or "". *)
+PROCEDURE Next(VAR row: STRING): STRING;
+VAR word, more: STRING;
+BEGIN IF T.Cut(row, " ", word, more) THEN row := more ELSE word := row; row := "" END RETURN word END Next;
+
+PROCEDURE Bits(VAR row: STRING): INTEGER;
+VAR w: UINT64; at: INTEGER;
+BEGIN ASSERT(T.ParseUIntBase(Next(row), 16, w, at) = IO.Ok) RETURN SYSTEM.VAL(INTEGER, w) END Bits;
+
+PROCEDURE Fill(VAR row: STRING; VAR list: List; VAR n: INTEGER);
+BEGIN WHILE row # "" DO list[n] := Real(Bits(row)); INC(n) END END Fill;
+
+(* Compares each row, prints those that are wrong, and stops with a trap if there is one or if
+   the table does not hold count values. *)
+PROCEDURE Check*(table: STRING; eval: Eval; count: INTEGER);
+VAR lines: T.LineScanner; row, whole, word, group, want: STRING; f, x, y, z, n, at, rows, wrong: INTEGER; got, hi, lo, bound: REAL; ok, isFirst: BOOLEAN;
+BEGIN
+  T.Lines(table, lines); n := 0; rows := 0; wrong := 0; group := ""; isFirst := TRUE;
+  WHILE T.NextLine(lines, row) DO
+    whole := row; word := Next(row);
+    IF (word = "first") OR (word = "second") OR (word = "more") THEN
+      IF word # "more" THEN n := 0; isFirst := word = "first" END;
+      IF isFirst THEN Fill(row, first, n) ELSE Fill(row, second, n) END
+    ELSIF (word = "near") OR (word = "same") OR (word = "small") THEN
+      ASSERT(T.ParseInt(Next(row), f, at) = IO.Ok); x := Bits(row); y := Bits(row); z := Bits(row); hi := Real(Bits(row));
+      got := Real(eval(f, x, y, z)); INC(rows);
+      IF word = "near" THEN
+        lo := Real(Bits(row)); ASSERT(T.ParseReal(Next(row), bound, at) = IO.Ok);
+        ok := Error(got, hi, lo) <= bound; want := " within " + Show(bound) + " units in the last place"
+      ELSIF word = "same" THEN ok := (Word(got) = Word(hi)) OR (got # got) & (hi # hi); want := " exactly"
+      ELSE ok := ABS(got) <= hi; want := " as the largest size"
+      END;
+      IF ~ok THEN
+        INC(wrong);
+        IF wrong <= Shown THEN Say(group + ": " + whole); Say("  gives " + Show(got) + ", expected is " + Show(hi) + want) END
+      END
+    ELSIF word # "" THEN group := whole; row := ""
+    END;
+    ASSERT(row = "")      (* the whole row has been read *)
+  END;
+  Say(T.FromInt(rows) + " values, " + T.FromInt(wrong) + " wrong"); ASSERT(rows = count);
+  ASSERT(wrong = 0)
+END Check;
+
+END Rows.

@@ -1,0 +1,458 @@
+MODULE Numbers.Internal.Splitting;
+(* Internal to @oberon/math: factors of polynomials with whole coefficients.
+   Clients use Numbers.Factors.
+
+   In one variable: factors by a prime (Cantor, Zassenhaus), raised to a power
+   of the prime above twice the largest coefficient that a factor can have
+   (Hensel, Mignotte), and put together until they divide (Zassenhaus). In
+   several variables: numbers are put for all but one, the value is factored,
+   and its factors are raised to powers of the other variables. What is found
+   always divides; that it cannot be split further rests on this program. *)
+IMPORT Cell := Numbers.Internal.Cell, Numbers.Internal.Modular, Numbers.Internal.Single, Numbers.Internal.Terms;
+
+CONST
+  PrimeTries = 6; ImageTries = 4;  (* LIMITS.md#tries-that-only-cost-time *)
+  Page = 512; Pages = Single.MaxParts DIV Page;  (* LIMITS.md#pages-of-a-table *)
+
+TYPE
+  Term = Terms.Term;
+  Parts* = Single.Parts;
+
+  (* Factors by a number m, each with first coefficient 1 by the first variable, and helpers:
+     s[i] times all other factors is 1 by factor i. *)
+  Entry = POINTER TO RECORD g, s: Term; last, second: Cell.Number; pick, left: INTEGER END;       (* the last four are for Combine *)
+  Lifted = RECORD
+    count: INTEGER; m: Cell.Number;
+    page: ARRAY Pages OF POINTER TO RECORD at: ARRAY Page OF Entry END
+  END;
+
+PROCEDURE Clear*(VAR r: Terms.Run; VAR parts: Parts);
+BEGIN Single.Clear(r, parts)
+END Clear;
+
+PROCEDURE At(VAR w: Lifted; i: INTEGER): Entry;
+RETURN w.page[i DIV Page].at[i MOD Page]
+END At;
+
+(* One more factor. *)
+PROCEDURE Include(VAR r: Terms.Run; VAR w: Lifted; g: Term);
+VAR i: INTEGER; e: Entry;
+BEGIN
+  i := w.count DIV Page; e := NIL;
+  IF i = Pages THEN r.stop := Modular.OutOfTerms ELSIF r.stop = 0 THEN IF w.page[i] = NIL THEN NEW(w.page[i]) END; IF w.page[i] # NIL THEN NEW(e) END; IF e = NIL THEN r.stop := Modular.OutOfMemory END END;
+  IF e = NIL THEN Terms.Free(r, g) ELSE e.g := g; w.page[i].at[w.count MOD Page] := e; INC(w.count) END
+END Include;
+
+PROCEDURE Drop(VAR r: Terms.Run; VAR w: Lifted);
+VAR i: INTEGER; e: Entry;
+BEGIN
+  WHILE w.count > 0 DO DEC(w.count); e := At(w, w.count); Terms.Free(r, e.g); Terms.Free(r, e.s); FREE(e) END;
+  i := 0; WHILE (i < Pages) & (w.page[ORD(i < Pages) * i] # NIL) DO FREE(w.page[i]); w.page[i] := NIL; INC(i) END
+END Drop;
+
+(* ---- Square-free parts ---- *)
+
+PROCEDURE Swap(VAR r: Terms.Run; VAR a: Term; u, v: INTEGER);
+VAR t: Term; power: INTEGER;
+BEGIN IF u # v THEN t := a; WHILE t # NIL DO power := Terms.PowerAt(t, u); Terms.SetPower(r, t, u, Terms.PowerAt(t, v)); Terms.SetPower(r, t, v, power); t := t.next END; Terms.Sort(r, a) END
+END Swap;
+
+(* The greatest common divisor of the coefficients by v. *)
+PROCEDURE Content(VAR r: Terms.Run; a: Term; v: INTEGER): Term;
+VAR g, c, new: Term; power: INTEGER;
+BEGIN
+  g := NIL; power := Terms.NextPower(a, v, Terms.MaxPower + 1);
+  WHILE (power >= 0) & (r.stop = 0) DO c := Terms.Coefficient(r, a, v, power); new := Terms.GCD(r, g, c); Terms.Free(r, c); Terms.Free(r, g); g := new; power := Terms.NextPower(a, v, power) END
+RETURN g
+END Content;
+
+(* Yun's algorithm, by one variable after the other. A # 0 has no whole number
+   as a factor. Every power gets at most one part, whose first coefficient is
+   above 0. *)
+PROCEDURE SquareFree*(VAR r: Terms.Run; a: Term; VAR parts: Parts);
+VAR rest, content, w, y, z, g, t: Term; v, k, u, used: INTEGER;
+
+  PROCEDURE Put(t: Term; power: INTEGER);
+  VAR i: INTEGER; old: Term;
+  BEGIN
+    IF Terms.IsConstant(r, t) THEN Terms.Free(r, t)
+    ELSE
+      i := 0; WHILE (i < parts.count) & (Single.PowerAt(parts, ORD(i < parts.count) * i) # power) DO INC(i) END;
+      IF i < parts.count THEN old := Single.Take(parts, i); Terms.MultiplyBy(r, old, t); Single.Set(parts, i, old, power); Terms.Free(r, t) ELSE Terms.MakePrimitive(r, t); Single.Add(r, parts, t, power) END
+    END
+  END Put;
+
+BEGIN
+  rest := Terms.Copy(r, a); used := 0; u := 0; FOR v := 0 TO r.variables - 1 DO IF Terms.Degree(a, v) > 0 THEN INC(used); u := v END END;
+  IF (used = 1) & (r.stop = 0) THEN                    (* most often there is no square, and a prime proves it *)
+    Swap(r, rest, 0, u); IF Single.HasNoSquare(r, rest) THEN t := rest; rest := Terms.FromInteger(r, 1); Swap(r, t, 0, u); Put(t, 1) ELSE Swap(r, rest, 0, u) END
+  END;
+  FOR v := 0 TO r.variables - 1 DO
+    IF (r.stop = 0) & (Terms.Degree(rest, v) > 0) THEN
+      content := Content(r, rest, v); Terms.DivideBy(r, rest, content);
+      t := Terms.Derivative(r, rest, v); g := Terms.GCD(r, rest, t); w := rest; rest := content; Terms.DivideBy(r, w, g); Terms.DivideBy(r, t, g); Terms.Free(r, g); y := t; k := 1;
+      WHILE (r.stop = 0) & (Terms.Degree(w, v) > 0) DO
+        z := Terms.Derivative(r, w, v); Terms.AddTimes(r, y, z, -1); Terms.Free(r, z); z := y;                     (* z = y - w' *)
+        g := Terms.GCD(r, w, z); Terms.DivideBy(r, w, g); y := z; Terms.DivideBy(r, y, g); IF r.stop = 0 THEN Put(g, k) ELSE Terms.Free(r, g) END; INC(k)
+      END;
+      Terms.Free(r, w); Terms.Free(r, y)
+    END
+  END;
+  Terms.Free(r, rest)
+END SquareFree;
+
+(* ---- Arithmetic by a number, and by powers of the other variables ---- *)
+
+(* Bring every coefficient between -m/2 and m/2. *)
+PROCEDURE Mod(VAR r: Terms.Run; VAR a: Term; m: Cell.Number);
+VAR t, next, last: Term; q, half, two: Cell.Number;
+BEGIN
+  Cell.FromInteger(2, two); Cell.DivMod(m, two, half, q); t := a; last := NIL;
+  WHILE t # NIL DO
+    Cell.DivMod(t.c, m, q, t.c); IF Cell.Order(t.c, half) > 0 THEN Cell.Subtract(t.c, m, t.c) END; next := t.next; Modular.Spend(r, Cell.Weight(m));
+    IF Cell.Sign(t.c) = 0 THEN IF last = NIL THEN a := next ELSE last.next := next END; t.next := NIL; Terms.Free(r, t) ELSE last := t END; t := next
+  END
+END Mod;
+
+(* The powers of all variables but the first, together. *)
+PROCEDURE Height(VAR r: Terms.Run; t: Term): INTEGER;
+VAR height: INTEGER;
+BEGIN height := 0; IF r.variables > 1 THEN height := Terms.Total(t) - t.power[0] END
+RETURN height
+END Height;
+
+(* Keep the terms with heights from low to high. *)
+PROCEDURE Keep(VAR r: Terms.Run; VAR a: Term; low, high: INTEGER);
+VAR t, next, last: Term; height: INTEGER;
+BEGIN
+  t := a; last := NIL;
+  WHILE t # NIL DO
+    next := t.next; height := Height(r, t); IF (height < low) OR (height > high) THEN IF last = NIL THEN a := next ELSE last.next := next END; t.next := NIL; Terms.Free(r, t) ELSE last := t END; t := next
+  END
+END Keep;
+
+(* a := a * b by m, up to this height. *)
+PROCEDURE Times(VAR r: Terms.Run; VAR a: Term; b: Term; m: Cell.Number; high: INTEGER);
+BEGIN Terms.MultiplyBy(r, a, b); IF r.variables > 1 THEN Keep(r, a, 0, high) END; Mod(r, a, m)
+END Times;
+
+(* a := a MOD g by m, and the quotient, where g has only the first variable and
+   the first coefficient 1. *)
+PROCEDURE Divide(VAR r: Terms.Run; VAR a: Term; g: Term; m: Cell.Number; VAR quotient: Term);
+VAR t, top: Term; degree, by, i: INTEGER;
+BEGIN
+  quotient := NIL; by := 0; IF g # NIL THEN by := g.power[0] ELSE ASSERT(r.stop # 0) END;
+  WHILE (r.stop = 0) & (a # NIL) & (a.power[0] >= by) DO
+    degree := a.power[0]; top := Terms.Coefficient(r, a, 0, degree); t := top; WHILE t # NIL DO t.power[0] := degree - by; t := t.next END;
+    t := Terms.Multiply(r, top, g); Terms.AddTimes(r, a, t, -1); Terms.Free(r, t); Mod(r, a, m); Terms.Join(r, quotient, top)
+  END
+END Divide;
+
+PROCEDURE Rest(VAR r: Terms.Run; VAR a: Term; g: Term; m: Cell.Number);
+VAR quotient: Term;
+BEGIN Divide(r, a, g, m, quotient); Terms.Free(r, quotient)
+END Rest;
+
+(* The product of all g but one, or of all for except = -1. *)
+PROCEDURE Product(VAR r: Terms.Run; VAR w: Lifted; except, high: INTEGER; m: Cell.Number): Term;
+VAR i: INTEGER; t: Term; e: Entry;
+BEGIN t := Terms.FromInteger(r, 1); FOR i := 0 TO w.count - 1 DO IF i # except THEN e := At(w, i); Times(r, t, e.g, m, high) END END
+RETURN t
+END Product;
+
+(* ---- From a prime to a power of it ---- *)
+
+PROCEDURE FromModular(VAR r: Terms.Run; a: Modular.Poly): Term;  (* LIMITS.md#counts-of-the-method *)
+VAR i, c: INTEGER; first, t: Term;
+BEGIN
+  first := NIL;
+  IF r.stop = 0 THEN
+    FOR i := 0 TO a.degree DO
+      c := Modular.Get(a, i); IF 2 * c > r.p THEN c := c - r.p END; t := Terms.FromInteger(r, c); IF t # NIL THEN t.power[0] := i; t.next := first; first := t END
+    END
+  END
+RETURN first
+END FromModular;
+
+PROCEDURE Image(VAR r: Terms.Run; a: Term): Modular.Poly;
+VAR x: Terms.Places;                                   (* zeros *)
+BEGIN IF Terms.Degree(a, 0) > Modular.MaxDegree THEN r.stop := Modular.OutOfSteps END
+RETURN Terms.Image(r, a, 0, x)
+END Image;
+
+(* W.g are the factors by the prime r.p of f, which has only the first variable,
+   but for its first coefficient. No two have a common divisor. Raise them to a
+   power of r.p with more than this number of bits, and the helpers too if they
+   are wanted. *)
+PROCEDURE Lift(VAR r: Terms.Run; f: Term; bits: INTEGER; helpers: BOOLEAN; VAR w: Lifted);
+VAR i: INTEGER; one: Entry; a, b, s, t: Modular.Poly; e, total, others, x, target: Term; m, inverse, two, next: Cell.Number;
+
+  (* s := s (2 - others s) by g *)
+  PROCEDURE Improve(one: Entry);
+  VAR x, two: Term;
+  BEGIN
+    x := Terms.Multiply(r, others, one.s); Terms.Negate(x); two := Terms.FromInteger(r, 2); Terms.Join(r, x, two); Mod(r, x, m); Rest(r, x, one.g, m); Times(r, one.s, x, m, 0); Rest(r, one.s, one.g, m); Terms.Free(r, x)
+  END Improve;
+
+BEGIN
+  Cell.FromInteger(r.p, m); Cell.FromInteger(2, two); Cell.FromInteger(Modular.Inverse(Cell.Residue(f.c, r.p), r.p), inverse);
+  FOR i := 0 TO w.count - 1 DO
+    one := At(w, i); others := Product(r, w, i, 0, m); a := Image(r, others); b := Image(r, one.g); s := NIL; t := NIL; IF r.stop = 0 THEN Modular.Reduce(r, a, b, NIL) END;
+    IF r.stop = 0 THEN Modular.Bezout(r, a, b, s, t) END; one.s := FromModular(r, s); Modular.Free(a); Modular.Free(b); Modular.Free(s); Modular.Free(t); Terms.Free(r, others)
+  END;
+  WHILE (r.stop = 0) & (Cell.Bits(m) <= bits) DO
+    Cell.Multiply(m, m, m); Cell.Multiply(f.c, inverse, next); Cell.Subtract(two, next, next); Cell.Multiply(inverse, next, inverse); Cell.DivMod(inverse, m, next, inverse);
+    target := Terms.Copy(r, f); Terms.Grow(r, target, inverse); Mod(r, target, m);
+    total := Product(r, w, -1, 0, m); e := target; Terms.AddTimes(r, e, total, -1); Mod(r, e, m); Terms.Free(r, total);
+    FOR i := 0 TO w.count - 1 DO one := At(w, i); x := Terms.Multiply(r, e, one.s); Mod(r, x, m); Rest(r, x, one.g, m); Terms.Join(r, one.g, x) END; Terms.Free(r, e);
+    IF helpers OR (Cell.Bits(m) <= bits) THEN FOR i := 0 TO w.count - 1 DO others := Product(r, w, i, 0, m); Improve(At(w, i)); Terms.Free(r, others) END END
+  END;
+  w.m := m
+END Lift;
+
+(* ---- Putting parts together ---- *)
+
+(* More bits than any coefficient of a divisor of f has, if it is times a
+   number so that its first coefficient divides that of f. For Mahler's measure
+   M and the sum d of the degrees, the coefficients of g are at most
+   2^d M(g), and M(g) <= M(f) <= the length of f as a vector. *)
+PROCEDURE DivisorBits(VAR r: Terms.Run; f: Term): INTEGER;
+VAR i, bits, most, count: INTEGER; t: Term;
+BEGIN
+  bits := 2; FOR i := 0 TO r.variables - 1 DO bits := bits + Terms.Degree(f, i) END; most := 0; t := f; WHILE t # NIL DO IF Cell.Bits(t.c) > most THEN most := Cell.Bits(t.c) END; t := t.next END;
+  count := Terms.Count(f); WHILE count > 1 DO INC(bits); count := count DIV 4 END
+RETURN bits + most
+END DivisorBits;
+
+(* Find the products of lifted factors that divide f, the smallest first, and add
+   them and what is left to parts with power 1. F has no square as a factor and
+   is used up. *)
+PROCEDURE Combine(VAR r: Terms.Run; VAR f: Term; VAR w: Lifted; high: INTEGER; VAR parts: Parts);
+VAR size, i, k, count: INTEGER; lead, end, x, q, rest: Cell.Number; most: Cell.Number; candidate, quotient, t: Term; e, other: Entry; found, possible: BOOLEAN;
+
+  PROCEDURE Last(t: Term; VAR c: Cell.Number);         (* what stands without any variable *)
+  BEGIN Cell.FromInteger(0, c); IF t # NIL THEN WHILE t.next # NIL DO t := t.next END; IF Terms.IsConstant(r, t) THEN c := t.c END END
+  END Last;
+
+  (* What stands at the second power of the first variable, alone: minus the sum of the roots. *)
+  PROCEDURE Second(t: Term; VAR c: Cell.Number);
+  VAR power: INTEGER;
+  BEGIN
+    Cell.FromInteger(0, c); power := t.power[0] - 1;
+    WHILE t # NIL DO IF (t.power[0] = power) & (Height(r, t) = 0) THEN c := t.c END; t := t.next END
+  END Second;
+
+  (* A choice is size numbers that grow, in the field pick of the first entries. They count the entries of factors that are left,
+     which the field left of the first of them has. *)
+  PROCEDURE Pick(i: INTEGER): INTEGER;
+  VAR e: Entry;
+  BEGIN e := At(w, i)
+  RETURN e.pick
+  END Pick;
+
+  PROCEDURE Chosen(i: INTEGER): Entry;                 (* the factor that is number i of this choice *)
+  VAR e: Entry;
+  BEGIN e := At(w, Pick(i))
+  RETURN At(w, e.left)
+  END Chosen;
+
+  (* X, which counts by w.m, is between -most and most. *)
+  PROCEDURE Within(x, most: Cell.Number): BOOLEAN;
+  VAR y: Cell.Number;
+  BEGIN Cell.Subtract(w.m, x, y)
+  RETURN (Cell.Order(x, most) <= 0) OR (Cell.Order(y, most) <= 0)
+  END Within;
+
+BEGIN
+  count := w.count; FOR i := 0 TO count - 1 DO e := At(w, i); e.left := i; Last(e.g, e.last); Second(e.g, e.second) END; size := 1;
+  WHILE (r.stop = 0) & (2 * size <= count) DO
+    FOR i := 0 TO size - 1 DO e := At(w, i); e.pick := i END; lead := f.c; Last(f, end); Cell.Multiply(end, lead, end); found := FALSE; k := 0;
+    most := lead; t := f; WHILE t # NIL DO x := t.c; IF Cell.Sign(x) < 0 THEN Cell.Negate(x) END; IF Cell.Order(x, most) > 0 THEN most := x END; t := t.next END;
+    Cell.FromInteger(2 * f.power[0], x); Cell.Multiply(most, x, most);                          (* above lead times the sum of any roots, by Cauchy *)
+    WHILE (r.stop = 0) & ~found & (k >= 0) DO
+      Cell.FromInteger(0, x); FOR i := 0 TO size - 1 DO e := Chosen(i); Cell.Add(x, e.second, x) END; Cell.Multiply(x, lead, x); Cell.DivMod(x, w.m, q, x); possible := Within(x, most); Modular.Spend(r, size + Cell.Weight(w.m));
+      IF possible THEN
+        x := lead; FOR i := 0 TO size - 1 DO e := Chosen(i); Cell.Multiply(x, e.last, x); Cell.DivMod(x, w.m, q, x); Modular.Spend(r, Cell.Weight(w.m)) END;
+        Cell.FromInteger(2, q); Cell.Multiply(q, x, q); IF Cell.Order(q, w.m) > 0 THEN Cell.Subtract(x, w.m, x) END;        (* the last coefficient of the candidate *)
+        possible := Cell.Sign(end) = 0; IF ~possible & (Cell.Sign(x) # 0) THEN Cell.DivMod(end, x, q, rest); possible := Cell.Sign(rest) = 0 END
+      END;
+      IF possible THEN
+        candidate := Terms.FromCell(r, lead); FOR i := 0 TO size - 1 DO e := Chosen(i); Times(r, candidate, e.g, w.m, high) END; Terms.MakePrimitive(r, candidate);
+        IF r.stop = 0 THEN found := Terms.Divide(r, f, candidate, quotient) END;
+        IF found THEN
+          Single.Add(r, parts, candidate, 1); Terms.Free(r, f); f := quotient; k := 0;
+          FOR i := 0 TO count - 1 DO IF (k < size) & (Pick(ORD(k < size) * k) = i) THEN INC(k) ELSE e := At(w, i - k); other := At(w, i); e.left := other.left END END; DEC(count, size)
+        ELSE Terms.Free(r, candidate)
+        END
+      END;
+      IF ~found THEN                                   (* the next choice *)
+        k := size - 1; WHILE (k >= 0) & (Pick(ORD(k > 0) * k) = count - size + k) DO DEC(k) END;
+        IF k >= 0 THEN e := At(w, k); INC(e.pick); FOR i := k + 1 TO size - 1 DO e := At(w, i); e.pick := Pick(i - 1) + 1 END END
+      END
+    END;
+    IF ~found THEN INC(size) END
+  END;
+  t := f; f := NIL; Single.Add(r, parts, t, 1)
+END Combine;
+
+(* ---- One variable ---- *)
+
+(* The irreducible factors of f, which has only the first variable, no square
+   as a factor, coefficients without a common divisor, and a degree
+   above 1. It is used up. *)
+PROCEDURE BySteps*(VAR r: Terms.Run; VAR f: Term; VAR parts: Parts);
+VAR tries, p, best, count, i: INTEGER; w: Lifted; a, b, g, list, chosen: Modular.Poly;
+BEGIN
+  tries := 0; best := Terms.MaxPower; r.p := 2; chosen := NIL; p := 0;
+  WHILE (r.stop = 0) & (tries < PrimeTries) & (best > 1) DO                      (* the prime with the fewest factors *)
+    r.p := Modular.NextPrime(r.p);
+    IF Cell.Residue(f.c, r.p) # 0 THEN
+      a := Image(r, f); b := Modular.Derivative(r, a); g := Modular.GCD(r, a, b); list := NIL;
+      IF r.stop = 0 THEN
+        IF g.degree = 0 THEN
+          list := Modular.Factor(r, a); INC(tries); count := 0; b.next := NIL; Modular.Free(g); g := list; WHILE g # NIL DO INC(count); g := g.next END;
+          IF count < best THEN best := count; p := r.p; Modular.Free(chosen); chosen := list; list := NIL END
+        END
+      END;
+      Modular.Free(a); Modular.Free(b); Modular.Free(g); Modular.Free(list)
+    END
+  END;
+  IF (r.stop = 0) & (p = 0) THEN r.stop := Modular.OutOfTerms END;
+  IF (r.stop # 0) OR (best = 1) THEN IF r.stop = 0 THEN Single.Add(r, parts, f, 1); f := NIL ELSE Terms.Free(r, f) END
+  ELSE
+    r.p := p; g := chosen; FOR i := 1 TO best DO Include(r, w, FromModular(r, g)); g := g.next END;
+    Lift(r, f, DivisorBits(r, f), FALSE, w); Combine(r, f, w, 0, parts); Drop(r, w)
+  END;
+  Modular.Free(chosen)
+END BySteps;
+
+(* As BySteps, quickly for all but very large polynomials. *)
+PROCEDURE One(VAR r: Terms.Run; VAR f: Term; VAR parts: Parts);
+BEGIN
+  IF r.stop # 0 THEN Terms.Free(r, f)
+  ELSIF f.power[0] <= 1 THEN Single.Add(r, parts, f, 1); f := NIL
+  ELSIF ~Single.Factor(r, f, DivisorBits(r, f), parts) THEN BySteps(r, f, parts)          (* that is for very large ones *)
+  END
+END One;
+
+(* ---- Several variables ---- *)
+
+(* Put v + by in place of v. *)
+PROCEDURE Shift(VAR r: Terms.Run; VAR a: Term; v, by: INTEGER);
+VAR result, factor, t, last: Term; power, next: INTEGER;
+BEGIN
+  IF (by # 0) & (r.stop = 0) THEN
+    result := NIL; factor := Terms.FromInteger(r, 1); last := Terms.FromInteger(r, by); IF factor # NIL THEN Terms.SetPower(r, factor, v, 1); factor.next := last END; power := Terms.Degree(a, v);
+    result := Terms.Coefficient(r, a, v, power);
+    WHILE (power > 0) & (r.stop = 0) DO
+      next := Terms.NextPower(a, v, power); IF next < 0 THEN next := 0 END; WHILE power > next DO Terms.MultiplyBy(r, result, factor); DEC(power) END;
+      t := Terms.Coefficient(r, a, v, power); Terms.Join(r, result, t)
+    END;
+    Terms.Free(r, factor); Terms.Free(r, a); a := result
+  END
+END Shift;
+
+(* As One, for f with any number of variables, among them the first. No factor
+   is free of the first variable. *)
+PROCEDURE Several(VAR r: Terms.Run; VAR f: Term; VAR parts: Parts);
+VAR
+  n, k, i, high, try, images, best, tried, seed: INTEGER; lead, monic, power, c, t, e, x, image: Term; w: Lifted; one: Entry; a, b, g: Modular.Poly; new, few, none: Parts;
+  at, chosen: Terms.Places; good: BOOLEAN;
+
+  PROCEDURE Value(): Term;                             (* with the numbers of at for the other variables *)
+  VAR t, next: Term; i: INTEGER; x: Cell.Number;
+  BEGIN
+    t := Terms.Copy(r, monic); FOR i := 1 TO r.variables - 1 DO Cell.FromInteger(Terms.Get(at, i), x); IF Terms.Degree(t, i) > 0 THEN next := Terms.Evaluate(r, t, i, x); Terms.Free(r, t); t := next END END
+  RETURN t
+  END Value;
+
+  (* T is a factor of monic. Make it one of f. *)
+  PROCEDURE Back(VAR t: Term);
+  VAR i, k: INTEGER; result, c, power: Term;
+  BEGIN
+    FOR i := 1 TO r.variables - 1 DO Shift(r, t, i, -Terms.Get(chosen, i)) END; result := NIL;
+    FOR k := 0 TO n DO                                  (* lead times the first variable in its place *)
+      c := Terms.Coefficient(r, t, 0, k); IF c # NIL THEN power := Terms.Power(r, lead, k); Terms.MultiplyBy(r, c, power); Terms.Free(r, power); power := c; WHILE power # NIL DO power.power[0] := k; power := power.next END; Terms.Join(r, result, c) END
+    END;
+    Terms.Free(r, t); c := Content(r, result, 0); Terms.DivideBy(r, result, c); Terms.Free(r, c); Terms.MakePrimitive(r, result); t := result
+  END Back;
+
+BEGIN
+  n := Terms.Degree(f, 0);
+  IF (r.stop # 0) OR (n = 1) THEN Single.Add(r, parts, f, 1); f := NIL
+  ELSE
+    Terms.Reserve(r, at, r.variables); Terms.Reserve(r, chosen, r.variables);
+    lead := Terms.Coefficient(r, f, 0, n); monic := NIL; power := Terms.FromInteger(r, 1);       (* lead^(n - 1) f, by lead times the first variable *)
+    FOR k := n - 1 TO 0 BY -1 DO
+      c := Terms.Coefficient(r, f, 0, k); Terms.MultiplyBy(r, c, power); t := c; WHILE t # NIL DO t.power[0] := k; t := t.next END; Terms.Join(r, monic, c); IF k > 0 THEN Terms.MultiplyBy(r, power, lead) END
+    END;
+    Terms.Free(r, power); t := Terms.FromInteger(r, 1); IF t # NIL THEN t.power[0] := n END; Terms.Join(r, monic, t);
+
+    images := 0; tried := 0; best := Terms.MaxPower; seed := 271828;                              (* numbers for the others, so that the value has no square *)
+    WHILE (r.stop = 0) & (images < ImageTries) & (best > 1) DO
+      FOR i := 1 TO r.variables - 1 DO seed := (seed * 48271 + 11) MOD 2147483647; IF ODD(seed DIV 64) & (tried > 0) THEN Terms.Set(at, i, seed DIV 128 MOD (tried + 3) - (tried + 3) DIV 2) ELSE Terms.Set(at, i, 0) END END;
+      INC(tried); image := Value(); x := Terms.Derivative(r, image, 0); e := Terms.GCD(r, image, x); Terms.Free(r, x); good := (r.stop = 0) & Terms.IsConstant(r, e); Terms.Free(r, e);
+      IF good THEN
+        INC(images); One(r, image, new); IF (r.stop = 0) & (new.count < best) THEN Clear(r, few); best := new.count; few := new; new := none; Terms.CopyPlaces(at, r.variables, chosen) ELSE Clear(r, new) END
+      ELSE Terms.Free(r, image)
+      END
+    END;
+
+    IF (r.stop = 0) & (best > 1) THEN
+      Terms.CopyPlaces(chosen, r.variables, at); image := Value(); FOR i := 1 TO r.variables - 1 DO Shift(r, monic, i, Terms.Get(at, i)) END; high := 0; t := monic; WHILE t # NIL DO IF Height(r, t) > high THEN high := Height(r, t) END; t := t.next END;
+      good := FALSE; r.p := 1000000000;                  (* a prime that keeps the factors of the value apart *)
+      WHILE (r.stop = 0) & ~good DO
+        r.p := Modular.NextPrime(r.p); a := Image(r, image); b := Modular.Derivative(r, a); g := Modular.GCD(r, a, b); IF r.stop = 0 THEN good := g.degree = 0 END; Modular.Free(a); Modular.Free(b); Modular.Free(g)
+      END;
+      FOR i := 0 TO few.count - 1 DO Include(r, w, Single.Take(few, i)) END;
+      IF r.stop = 0 THEN Lift(r, image, DivisorBits(r, monic), TRUE, w) END; Terms.Free(r, image);
+      k := 1;
+      WHILE (r.stop = 0) & (k <= high) DO               (* the terms of height k *)
+        e := Product(r, w, -1, k, w.m); Terms.Negate(e); Keep(r, e, k, k); c := Terms.Copy(r, monic); Keep(r, c, k, k); Terms.Join(r, e, c); Mod(r, e, w.m);
+        IF e # NIL THEN FOR i := 0 TO w.count - 1 DO one := At(w, i); x := Terms.Multiply(r, e, one.s); Mod(r, x, w.m); c := Terms.Copy(r, one.g); Keep(r, c, 0, 0); Rest(r, x, c, w.m); Terms.Free(r, c); Terms.Join(r, one.g, x) END END;
+        Terms.Free(r, e); INC(k)
+      END;
+      IF r.stop = 0 THEN Combine(r, monic, w, high, new); FOR i := 0 TO new.count - 1 DO t := Single.Take(new, i); IF r.stop = 0 THEN Back(t) END; Single.Add(r, parts, t, 1) END END
+    ELSIF r.stop = 0 THEN Single.Add(r, parts, f, 1); f := NIL
+    END;
+    Terms.Release(at); Terms.Release(chosen); Drop(r, w); Clear(r, few); Clear(r, new); Terms.Free(r, lead); Terms.Free(r, monic); Terms.Free(r, f)
+  END
+END Several;
+
+(* The irreducible factors of a # 0, which has no whole number as a factor, with
+   their powers. The product was checked. *)
+PROCEDURE Factor*(VAR r: Terms.Run; a: Term; VAR parts: Parts);
+VAR squares: Parts; i: INTEGER; f, all, rest: Term; low, high: Terms.Places;
+
+  (* The factors of f, which has no square as a factor and is used up. *)
+  PROCEDURE Split(VAR f: Term; power: INTEGER);
+  VAR u, v, best, degree, i, used: INTEGER; found: Parts; content, c: Term; plain: BOOLEAN;
+  BEGIN
+    IF (r.stop # 0) OR Terms.IsConstant(r, f) THEN Terms.Free(r, f)
+    ELSE
+      best := -1; used := 0; plain := FALSE; u := 0;
+      FOR v := 0 TO r.variables - 1 DO                 (* the variable with a number as first coefficient, or with the lowest degree *)
+        degree := Terms.Degree(f, v);
+        IF degree > 0 THEN
+          INC(used); c := Terms.Coefficient(r, f, v, degree); IF (best < 0) OR (Terms.IsConstant(r, c) & ~plain) OR (Terms.IsConstant(r, c) = plain) & (degree < best) THEN best := degree; u := v; plain := Terms.IsConstant(r, c) END; Terms.Free(r, c)
+        END
+      END;
+      Swap(r, f, 0, u);
+      IF used = 1 THEN One(r, f, found)
+      ELSE content := Content(r, f, 0); Terms.DivideBy(r, f, content); Several(r, f, found); Swap(r, content, 0, u); Split(content, power)
+      END;
+      FOR i := 0 TO found.count - 1 DO c := Single.Take(found, i); Swap(r, c, 0, u); Terms.MakePrimitive(r, c); Single.Add(r, parts, c, power) END; Clear(r, found)
+    END
+  END Split;
+
+BEGIN
+  rest := Terms.Copy(r, a); Terms.Span(r, rest, low, high);
+  FOR i := 0 TO r.variables - 1 DO                     (* first the variables that divide everything, which is quick *)
+    IF Terms.Get(low, i) > 0 THEN Terms.ShiftBy(r, rest, i, -Terms.Get(low, i)); f := Terms.FromInteger(r, 1); IF f # NIL THEN Terms.SetPower(r, f, i, 1) END; Single.Add(r, parts, f, Terms.Get(low, i)) END
+  END;
+  Terms.Release(low); Terms.Release(high);
+  IF r.stop = 0 THEN SquareFree(r, rest, squares) END; Terms.Free(r, rest); FOR i := 0 TO squares.count - 1 DO f := Single.Take(squares, i); Split(f, Single.PowerAt(squares, i)) END; Clear(r, squares);
+  all := Terms.FromInteger(r, 1); FOR i := 0 TO parts.count - 1 DO f := Terms.Power(r, Single.Get(parts, i), Single.PowerAt(parts, i)); Terms.MultiplyBy(r, all, f); Terms.Free(r, f) END;
+  IF r.stop = 0 THEN IF Cell.Sign(a.c) < 0 THEN Terms.Negate(all) END; Terms.AddTimes(r, all, a, -1); IF (all # NIL) & (r.stop = 0) THEN r.stop := Terms.Unproved END END; Terms.Free(r, all)
+END Factor;
+END Numbers.Internal.Splitting.

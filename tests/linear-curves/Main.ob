@@ -1,0 +1,106 @@
+MODULE Main;
+(* Curves at many points: how few numbers a search reads, however they are spread, and
+   that AtAll gives the same as At to the last bit. *)
+IMPORT Math, Numbers, M := Numbers.Matrix, Draft := Numbers.Draft, I := Numbers.Interpolation, Search := Numbers.Internal.Search, Text, IO, C := IO.Console;
+
+CONST Most = 2000; Ok = I.Ok;
+
+TYPE List = ARRAY Most OF REAL;
+
+VAR errorAt: INTEGER; seed, reads: INTEGER;
+
+PROCEDURE Random(): REAL;
+BEGIN seed := (seed * 48271) MOD 2147483647
+RETURN FLT(seed) / 2147483647.0
+END Random;
+
+(* What halving alone reads: the number of times n - 1 can be halved, rounded up *)
+PROCEDURE Halvings(n: INTEGER): INTEGER;
+VAR k: INTEGER;
+BEGIN DEC(n); k := 0; WHILE n > 1 DO n := (n + 1) DIV 2; INC(k) END
+RETURN k
+END Halvings;
+
+PROCEDURE Seek(p: List; n: INTEGER; x: REAL);
+VAR s: Search.Search; count, want: INTEGER;
+BEGIN
+  Search.Start(s, n, x, p[0], p[n - 1]); count := 0;
+  WHILE Search.Asks(s) DO INC(count); ASSERT((s.ask > 0) & (s.ask < n - 1)); Search.Tell(s, p[s.ask]) END;
+  want := n - 1; WHILE p[want] > x DO DEC(want) END; ASSERT(s.low = want); ASSERT(s.left = p[want]);
+  IF count > reads THEN reads := count END; ASSERT(count <= Halvings(n) + 2)
+END Seek;
+
+(* Every number, what lies just beside it, and the middle to the next one. The most that was read. *)
+PROCEDURE All(p: List; n: INTEGER): INTEGER;
+VAR i: INTEGER;
+BEGIN
+  reads := 0;
+  FOR i := 0 TO n - 1 DO
+    Seek(p, n, p[i]);
+    IF i < n - 1 THEN Seek(p, n, 0.5 * p[i] + 0.5 * p[i + 1]); Seek(p, n, p[i + 1] - ABS(p[i + 1] - p[i]) * 1.0E-9) END
+  END
+RETURN reads
+END All;
+
+PROCEDURE Few;
+VAR p: List; i, n: INTEGER;
+BEGIN
+  FOR n := 1 TO 40 DO FOR i := 0 TO n - 1 DO p[i] := FLT(i * i + 3 * i) END; ASSERT(All(p, n) <= Halvings(n) + 2) END;
+  FOR i := 0 TO Most - 1 DO p[i] := FLT(i) END; ASSERT(All(p, Most) <= 2);                      (* even steps: the guess and its neighbour *)
+  FOR i := 0 TO Most - 1 DO p[i] := 5.0 + 0.1 * FLT(i) END; ASSERT(All(p, Most) <= 2);
+  p[0] := 1.0; FOR i := 1 TO 60 DO p[i] := 2.0 * p[i - 1] END; ASSERT(All(p, 61) <= 8);         (* 1, 2, 4 ... 2^60 *)
+  FOR i := 0 TO Most - 2 DO p[i] := FLT(i) * 1.0E-12 END; p[Most - 1] := 1.0; ASSERT(All(p, Most) <= 13);       (* all but one crowded at an end *)
+  p[0] := -1.0E12; FOR i := 1 TO Most - 1 DO p[i] := FLT(i) END; ASSERT(All(p, Most) <= 13);
+  p[0] := Random(); FOR i := 1 TO Most - 1 DO p[i] := p[i - 1] + Math.Exp(20.0 * Random()) END; ASSERT(All(p, Most) <= 13);
+  (* ends whose difference is too large, and tiny ones *)
+  FOR i := 0 TO 99 DO p[i] := (FLT(i) / 49.5 - 1.0) * 1.7E308 END; ASSERT(All(p, 100) <= 9);
+  FOR i := 0 TO 2 DO p[i] := FLT(i) * 5.0E-324 END; reads := 0; FOR i := 0 TO 2 DO Seek(p, 3, p[i]) END
+END Few;
+
+PROCEDURE Same(x, y: REAL): BOOLEAN;
+RETURN (x = y) OR (x # x) & (y # y)
+END Same;
+
+PROCEDURE Column(p: List; n: INTEGER; VAR x: M.Matrix);
+VAR d: Draft.Draft;
+BEGIN ASSERT(Draft.Start(n, 1, d) = Ok); Draft.PutRows(d, 0, n, p); ASSERT(Draft.Finish(d, x) = Ok) END Column;
+
+(* kind 0 to 2: Linear, Spline, Monotone *)
+PROCEDURE Compare(kind, n, count, order: INTEGER);
+VAR p, q: List; x, y, at, all: M.Matrix; c: I.Curve; i, status: INTEGER; from, to: REAL;
+BEGIN
+  p[0] := Random(); q[0] := Random(); FOR i := 1 TO n - 1 DO p[i] := p[i - 1] + 0.001 + Math.Exp(6.0 * Random()); q[i] := 10.0 * Random() - 5.0 END;
+  Column(p, n, x); Column(q, n, y);
+  IF kind = 0 THEN status := I.Linear(x, y, c) ELSIF kind = 1 THEN status := I.Spline(x, y, c) ELSE status := I.Monotone(x, y, c) END; ASSERT(status = Ok);
+  from := p[0] - 0.01 * (p[n - 1] - p[0]); to := p[n - 1] + 0.01 * (p[n - 1] - p[0]);
+  FOR i := 0 TO count - 1 DO
+    IF order = 0 THEN q[i] := from + (to - from) * (FLT(i) / FLT(count)) ELSIF order = 1 THEN q[i] := to - (to - from) * (FLT(i) / FLT(count)) ELSE q[i] := from + (to - from) * Random() END;
+    IF (order = 2) & (i MOD 5 = 0) THEN q[i] := p[i MOD n] END            (* the points themselves *)
+  END;
+  Column(q, count, at); ASSERT(I.AtAll(c, at, all) = Ok); ASSERT((M.Rows(all) = count) & (M.Columns(all) = 1));
+  FOR i := 0 TO count - 1 DO ASSERT(Same(M.Item(all, i), I.At(c, q[i]))) END;
+  ASSERT(I.AtAll(c, at, at) = Ok); FOR i := 0 TO count - 1 DO ASSERT(Same(M.Item(at, i), M.Item(all, i))) END           (* one variable for both *)
+END Compare;
+
+PROCEDURE Statuses;
+VAR x, y, at, all: M.Matrix; c, empty: I.Curve;
+BEGIN
+  ASSERT(M.Parse("0; 1; 2", x, errorAt) = Ok); ASSERT(M.Parse("0; 1; 4", y, errorAt) = Ok); ASSERT(I.Linear(x, y, c) = Ok);
+  M.Zero(2, 1, at); M.SetItem(at, 0, 0.5); M.SetItem(at, 1, Numbers.Infinity); all := y; ASSERT(I.AtAll(c, at, all) = I.NotFinite); ASSERT(M.Equal(all, y));
+  M.SetItem(at, 1, Numbers.Infinity - Numbers.Infinity); ASSERT(I.AtAll(c, at, at) = I.NotFinite); ASSERT(M.Item(at, 0) = 0.5);
+  M.Zero(0, 1, at); ASSERT(I.AtAll(c, at, all) = Ok); ASSERT(M.Rows(all) = 0);
+  ASSERT(I.AtAll(empty, x, all) = Ok); ASSERT((M.Rows(all) = 3) & (M.Item(all, 1) # M.Item(all, 1)))                      (* a curve that was only declared *)
+END Statuses;
+
+PROCEDURE main*(): INTEGER;
+VAR kind, order: INTEGER;
+BEGIN
+  seed := 20261228; Few; Statuses;
+  FOR kind := 0 TO 2 DO FOR order := 0 TO 2 DO
+    Compare(kind, 2, 50, order); Compare(kind, 7, 300, order); Compare(kind, 300, 300, order); Compare(kind, 500, 30, order); Compare(kind, 1000, 125, order); Compare(kind, 1000, 126, order)
+  END END;
+  ASSERT(C.PrintLine("curves agree") = IO.Ok)
+RETURN 0
+END main;
+
+END Main.

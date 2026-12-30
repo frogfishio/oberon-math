@@ -1,0 +1,51 @@
+MODULE Numbers.Internal.Search;
+(* Private to this package; it may change in any version. The place of a number among increasing ones, with few of them read.
+
+   The numbers can lie anywhere, since the caller reads them:
+
+     Start(s, count, x, first, last);
+     WHILE Asks(s) DO Tell(s, number s.ask) END;
+
+   Then number s.low is the last one that is <= x, and s.left is its value. One place is
+   guessed from the two ends, and its neighbour is asked for next: for numbers with even
+   steps that is all. If the guess was wrong, what is left is halved again and again. So
+   no more than 2 are read beyond what halving alone takes, however they are spread. *)
+
+TYPE
+  Search* = RECORD
+    low*, ask*: INTEGER; left*: REAL;
+    high, turn: INTEGER;        (* number high is above x. turn: 0 before the guess, 1 for its neighbour, 2 while halving *)
+    x, share: REAL              (* where x lies between the ends, from 0 to 1 *)
+  END;
+
+(* There are count > 0 numbers that increase, and first <= x <= last. The caller sees to that. *)
+PROCEDURE Start*(VAR s: Search; count: INTEGER; x, first, last: REAL);
+BEGIN
+  ASSERT(count > 0);
+  s.x := x; s.low := 0; s.left := first; s.high := count - 1; s.turn := 0; s.ask := 0;
+  IF x = last THEN s.low := count - 1; s.left := last END;
+  s.share := (0.5 * x - 0.5 * first) / (0.5 * last - 0.5 * first);              (* halves, so that no difference is too large *)
+  IF ~((s.share >= 0.0) & (s.share <= 1.0)) THEN s.share := 0.5 END             (* two tiny ends can have the same half *)
+END Start;
+
+(* TRUE if number s.ask is needed *)
+PROCEDURE Asks*(VAR s: Search): BOOLEAN;
+VAR more: BOOLEAN;
+BEGIN
+  more := s.high - s.low > 1;             (* a little is added below, so that x at a point is not taken to lie just before it *)
+  IF more THEN
+    IF s.turn = 0 THEN s.ask := s.low + FLOOR(s.share * FLT(s.high - s.low) + 1.0E-6)
+    ELSIF s.turn = 1 THEN IF s.ask = s.low THEN INC(s.ask) ELSE DEC(s.ask) END
+    ELSE s.ask := (s.low + s.high) DIV 2
+    END;
+    IF s.ask <= s.low THEN s.ask := s.low + 1 ELSIF s.ask >= s.high THEN s.ask := s.high - 1 END;
+    IF s.turn < 2 THEN INC(s.turn) END  (* LIMITS.md#counts-of-the-method *)
+  END
+RETURN more
+END Asks;
+
+(* The value of number s.ask *)
+PROCEDURE Tell*(VAR s: Search; value: REAL);
+BEGIN IF value <= s.x THEN s.low := s.ask; s.left := value ELSE s.high := s.ask END END Tell;
+
+END Numbers.Internal.Search.

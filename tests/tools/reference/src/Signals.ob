@@ -1,0 +1,304 @@
+MODULE Signals;
+(* Filters and what else Numbers.Signal does. The library keeps a filter as sections of order two
+   with 32 digits. Here its response is the product over the poles of the formula, at the point on the
+   axis that belongs to the frequency, and it runs as one long polynomial in 1/z with 400 digits.
+   Correlations, spectra and means are the plain sums of their definitions.
+
+   The recording is Samples.first. A filter is Samples.second: its kind, its order, the low and
+   the high edge, the rate, the ripple in dB. The kinds are 0 to 3 for Butterworth low, high, band and
+   stop, 4 for Chebyshev, and 5 for taps, of which order follow. *)
+IMPORT Math, L := Long, F := Functions, S := Samples;
+
+CONST Most = 64; Taps = 5; Precision = 400;
+
+TYPE
+  Number = L.Number;
+  Complex = RECORD re, im: Number END;
+  Poly = ARRAY Most + 1 OF Number;
+  Line = ARRAY 1024 OF Number;
+  (* The prototype has its edge at 1. *)
+  Design = RECORD
+    kind, order: INTEGER;
+    from, width, middle: Number;      (* the edge, or to - from, and from * to *)
+    pole: ARRAY Most OF Complex;
+    gain: Number                      (* at frequency 0 *)
+  END;
+
+VAR d: Design; top, bottom: Poly; degree: INTEGER;
+
+PROCEDURE Set(a, b: Number; VAR z: Complex);
+BEGIN L.Copy(a, z.re); L.Copy(b, z.im) END Set;
+
+PROCEDURE Real(x: REAL; VAR z: Complex);
+BEGIN L.FromReal(x, z.re); L.FromInt(0, z.im) END Real;
+
+PROCEDURE Plus(a, b: Complex; VAR r: Complex);
+VAR x, y: Number;
+BEGIN L.Add(a.re, b.re, x); L.Add(a.im, b.im, y); Set(x, y, r) END Plus;
+
+PROCEDURE Minus(a, b: Complex; VAR r: Complex);
+VAR x, y: Number;
+BEGIN L.Subtract(a.re, b.re, x); L.Subtract(a.im, b.im, y); Set(x, y, r) END Minus;
+
+PROCEDURE Times(a, b: Complex; VAR r: Complex);
+VAR x, y, t: Number;
+BEGIN
+  L.Multiply(a.re, b.re, x); L.Multiply(a.im, b.im, t); L.Subtract(x, t, x); L.Multiply(a.re, b.im, y); L.Multiply(a.im, b.re, t); L.Add(y, t, y); Set(x, y, r)
+END Times;
+
+PROCEDURE Square(a: Complex; VAR r: Number);
+VAR t: Number;
+BEGIN L.Multiply(a.re, a.re, r); L.Multiply(a.im, a.im, t); L.Add(r, t, r) END Square;
+
+PROCEDURE Over(a, b: Complex; VAR r: Complex);
+VAR size, x, y: Number; c, q: Complex;
+BEGIN Square(b, size); Set(b.re, b.im, c); L.Negate(c.im); Times(a, c, q); L.Divide(q.re, size, x); L.Divide(q.im, size, y); Set(x, y, r) END Over;
+
+(* The root with the real part >= 0. *)
+PROCEDURE Root(a: Complex; VAR r: Complex);
+VAR size, x, y: Number;
+BEGIN
+  Square(a, size); L.Sqrt(size, size); L.Add(size, a.re, x); L.Scale(x, -1, x); L.Subtract(size, a.re, y); L.Scale(y, -1, y);
+  IF L.Sign(x) > 0 THEN L.Sqrt(x, x) END; IF L.Sign(y) > 0 THEN L.Sqrt(y, y) END; IF L.Sign(a.im) < 0 THEN L.Negate(y) END; Set(x, y, r)
+END Root;
+
+(* e^(i pi a) for a from 0 to 2 *)
+PROCEDURE Turn(a: Number; VAR z: Complex);
+VAR pi, t, half: Number;
+BEGIN
+  L.Pi(pi); L.Multiply(a, pi, t); L.Sine(t, z.im); L.FromInt(1, half); L.Scale(half, -1, half); L.Add(a, half, t); L.Multiply(t, pi, t); L.Sine(t, z.re)
+END Turn;
+
+PROCEDURE Tangent(edge, rate: REAL; VAR r: Number);
+VAR a, b: Number; z: Complex;
+BEGIN L.FromReal(edge, a); L.FromReal(rate, b); L.Divide(a, b, a); Turn(a, z); L.Divide(z.im, z.re, r) END Tangent;
+
+(* ---- The prototype ---- *)
+
+PROCEDURE Prepare;
+VAR k: INTEGER; to, e, t, u, sinh, cosh, one: Number; z: Complex;
+BEGIN
+  d.kind := FLOOR(S.second[0]); d.order := FLOOR(S.second[1]); L.FromInt(1, one); L.FromInt(1, d.gain); L.FromInt(1, sinh); L.FromInt(1, cosh);
+  Tangent(S.second[2], S.second[4], d.from);
+  IF (d.kind = 2) OR (d.kind = 3) THEN Tangent(S.second[3], S.second[4], to); L.Subtract(to, d.from, d.width); L.Multiply(to, d.from, d.middle) END;
+  IF d.kind = 4 THEN
+    L.FromInt(10, t); L.FromReal(S.second[5], u); L.Over(u, 10, u); L.Power(t, u, e); L.Subtract(e, one, e);            (* epsilon^2 *)
+    IF ~ODD(d.order) THEN L.Add(e, one, t); L.Sqrt(t, t); L.Divide(one, t, d.gain) END;
+    L.Divide(one, e, t); L.Add(t, one, u); L.Sqrt(t, t); L.Sqrt(u, u); L.Add(t, u, t); L.Ln(t, t); L.Over(t, d.order, t); L.Exp(t, t);
+    L.Divide(one, t, u); L.Subtract(t, u, sinh); L.Scale(sinh, -1, sinh); L.Add(t, u, cosh); L.Scale(cosh, -1, cosh)
+  END;
+  FOR k := 0 TO d.order - 1 DO
+    L.FromInt(2 * k + 1, t); L.Over(t, 2 * d.order, t); Turn(t, z); L.Multiply(z.im, sinh, u); L.Negate(u); L.Multiply(z.re, cosh, t); Set(u, t, d.pole[k])
+  END
+END Prepare;
+
+(* The response at s = i tan(pi * frequency / rate): the product of -p / (x - p), where x is the point of the
+   prototype for s. *)
+PROCEDURE Formula(frequency: REAL; VAR r: Complex);
+VAR s, x, c, t, q: Complex; k: INTEGER; zero: Number; half, none: BOOLEAN;
+BEGIN
+  L.FromInt(0, zero); half := frequency = 0.5 * S.second[4]; IF half THEN L.FromInt(0, t.re) ELSE Tangent(frequency, S.second[4], t.re) END; Set(zero, t.re, s); Set(d.from, zero, c);
+  none := half & (d.kind IN {0, 2, 4}) OR (frequency = 0.0) & (d.kind IN {1, 2});      (* the axis ends in 0 there *)
+  IF none OR half OR (frequency = 0.0) THEN Set(zero, zero, x)                          (* or in the frequency 0 of the prototype *)
+  ELSIF (d.kind = 0) OR (d.kind = 4) THEN Over(s, c, x) ELSIF d.kind = 1 THEN Over(c, s, x)
+  ELSE
+    Times(s, s, x); Set(d.middle, zero, c); Plus(x, c, x); Set(d.width, zero, c); Times(s, c, t); IF d.kind = 2 THEN Over(x, t, x) ELSE Over(t, x, x) END
+  END;
+  Set(d.gain, zero, r);
+  FOR k := 0 TO d.order - 1 DO Set(d.pole[k].re, d.pole[k].im, q); L.Negate(q.re); L.Negate(q.im); Plus(x, q, t); Over(q, t, q); Times(r, q, r) END;
+  IF none THEN Set(zero, zero, r) END
+END Formula;
+
+(* Part 0, 1 or 2: the real part, the imaginary part or the size of the response. *)
+PROCEDURE Response*(part: INTEGER; frequency: REAL; VAR v: F.Value);
+VAR r: Complex; t: Number; old: INTEGER;
+BEGIN
+  old := L.Digits(150); Prepare; Formula(frequency, r); IF part = 0 THEN L.Copy(r.re, t) ELSIF part = 1 THEN L.Copy(r.im, t) ELSE Square(r, t); L.Sqrt(t, t) END; L.Keep(old); F.Give(t, v)
+END Response;
+
+(* ---- One long polynomial ---- *)
+
+(* p := p * (a + b/z), for a real result in the end. re and im are lists of the two parts. *)
+PROCEDURE Grow(VAR re, im: Poly; n: INTEGER; a, b: Complex);
+VAR k: INTEGER; x, y, u: Complex;
+BEGIN
+  L.FromInt(0, re[n + 1]); L.FromInt(0, im[n + 1]);
+  FOR k := n + 1 TO 0 BY -1 DO
+    Set(re[k], im[k], x); Times(x, a, x); IF k > 0 THEN Set(re[k - 1], im[k - 1], y); Times(y, b, u); Plus(x, u, x) END; L.Copy(x.re, re[k]); L.Copy(x.im, im[k])
+  END
+END Grow;
+
+(* top and bottom from the poles: s = (1 - 1/z) / (1 + 1/z) turns s - q into ((1 - q) - (1 + q)/z) / (1 + 1/z). *)
+PROCEDURE Expand;
+VAR im, other: Poly; k, side, n: INTEGER; p, q, t, u, one, a, b: Complex; g, h: Number;
+
+  PROCEDURE Pole(q: Complex);
+  VAR a, b: Complex;
+  BEGIN Minus(one, q, a); Plus(one, q, b); L.Negate(b.re); L.Negate(b.im); Grow(bottom, im, degree, a, b); INC(degree) END Pole;
+
+  PROCEDURE At(p: Poly; n: INTEGER; w: Complex; VAR r: Complex);      (* w = 1/z *)
+  VAR k: INTEGER; c: Complex;
+  BEGIN Real(0.0, r); FOR k := n TO 0 BY -1 DO Times(r, w, r); L.Copy(p[k], c.re); L.FromInt(0, c.im); Plus(r, c, r) END END At;
+
+BEGIN
+  Real(1.0, one); L.FromInt(1, bottom[0]); L.FromInt(0, im[0]); L.FromInt(1, top[0]); L.FromInt(0, other[0]); degree := 0; n := 0;
+  FOR k := 0 TO d.order - 1 DO
+    Set(d.pole[k].re, d.pole[k].im, p); L.FromInt(0, t.im);
+    IF (d.kind = 0) OR (d.kind = 4) THEN L.Copy(d.from, t.re); Times(p, t, q); Pole(q)
+    ELSIF d.kind = 1 THEN L.Copy(d.from, t.re); Over(t, p, q); Pole(q)
+    ELSE                                                                  (* s^2 - p b s + c = 0, or with 1 / p for a stop *)
+      IF d.kind = 3 THEN Over(one, p, p) END; L.Copy(d.width, t.re); Times(p, t, p); L.Scale(p.re, -1, p.re); L.Scale(p.im, -1, p.im);
+      Times(p, p, u); L.Copy(d.middle, t.re); Minus(u, t, u); Root(u, u); FOR side := 0 TO 1 DO IF side = 0 THEN Plus(p, u, q) ELSE Minus(p, u, q) END; Pole(q) END
+    END
+  END;
+  FOR k := 0 TO d.order - 1 DO
+    IF d.kind = 1 THEN Real(-1.0, b); Grow(top, other, n, one, b); INC(n) ELSIF (d.kind = 0) OR (d.kind = 4) THEN Grow(top, other, n, one, one); INC(n)
+    ELSIF d.kind = 2 THEN Real(-1.0, b); Grow(top, other, n, one, b); INC(n); Grow(top, other, n, one, one); INC(n)
+    ELSE                                                                  (* (1 - 1/z)^2 + c (1 + 1/z)^2 is 0 at s = +- i sqrt(c) *)
+      L.Sqrt(d.middle, g); L.FromInt(0, q.re);
+      FOR side := 0 TO 1 DO L.Copy(g, q.im); IF side = 1 THEN L.Negate(q.im) END; Minus(one, q, a); Plus(one, q, b); L.Negate(b.re); L.Negate(b.im); Grow(top, other, n, a, b); INC(n) END
+    END
+  END;
+  (* The gain is known at one point: 1/z = 1, -1, or for a band the middle, where s = i sqrt(c). *)
+  IF d.kind = 1 THEN Real(-1.0, t) ELSIF d.kind = 2 THEN L.Sqrt(d.middle, g); L.FromInt(0, q.re); L.Copy(g, q.im); Minus(one, q, a); Plus(one, q, b); Over(a, b, t) ELSE Real(1.0, t) END;
+  At(top, n, t, a); At(bottom, degree, t, b); Over(b, a, q); L.Multiply(q.re, d.gain, h); FOR k := 0 TO n DO L.Multiply(top[k], h, top[k]) END
+END Expand;
+
+(* The line of n values filtered in place, with 0 before the first. *)
+PROCEDURE Run(VAR x: Line; n: INTEGER);
+VAR y: Line; i, k: INTEGER; s, t: Number;
+BEGIN
+  FOR i := 0 TO n - 1 DO
+    L.FromInt(0, s);
+    IF d.kind = Taps THEN FOR k := 0 TO Math.Min(i, d.order - 1) DO L.FromReal(S.second[6 + k], t); L.Multiply(t, x[i - k], t); L.Add(s, t, s) END
+    ELSE
+      FOR k := 0 TO Math.Min(i, degree) DO L.Multiply(top[k], x[i - k], t); L.Add(s, t, s); IF k > 0 THEN L.Multiply(bottom[k], y[i - k], t); L.Subtract(s, t, s) END END;
+      L.Divide(s, bottom[0], s)
+    END;
+    L.Copy(s, y[i])
+  END;
+  FOR i := 0 TO n - 1 DO L.Copy(y[i], x[i]) END
+END Run;
+
+(* The same, as if the first value had been there for ever: what is constant comes out times the gain at 0. *)
+PROCEDURE RunSettled(VAR x: Line; n: INTEGER);
+VAR first, g, a, b, t: Number; i, k: INTEGER;
+BEGIN
+  L.Copy(x[0], first); L.FromInt(0, a);
+  IF d.kind = Taps THEN FOR k := 0 TO d.order - 1 DO L.FromReal(S.second[6 + k], t); L.Add(a, t, a) END; L.Copy(a, g)
+  ELSE L.FromInt(0, b); FOR k := 0 TO degree DO L.Add(a, top[k], a); L.Add(b, bottom[k], b) END; L.Divide(a, b, g)
+  END;
+  FOR i := 0 TO n - 1 DO L.Subtract(x[i], first, x[i]) END; Run(x, n); L.Multiply(first, g, t); FOR i := 0 TO n - 1 DO L.Add(x[i], t, x[i]) END
+END RunSettled;
+
+(* Sample at of the n of S.first, filtered. Both ways, a recording must be shorter than the time that
+   the filter takes to settle: it is then continued by n - 1 samples. *)
+PROCEDURE Filtered*(both: BOOLEAN; n, at: INTEGER; VAR v: F.Value);
+VAR x, y: Line; i, more, way, old: INTEGER; a, b: Number;
+BEGIN
+  old := L.Digits(Precision); d.kind := FLOOR(S.second[0]); d.order := FLOOR(S.second[1]); IF d.kind # Taps THEN Prepare; Expand END; more := 0;
+  IF both THEN
+    more := n - 1; IF d.kind = Taps THEN more := Math.Min(more, d.order - 1) END;
+    FOR i := 0 TO n + 2 * more - 1 DO
+      IF i < more THEN L.FromReal(S.first[0], a); L.Scale(a, 1, a); L.FromReal(S.first[more - i], b); L.Subtract(a, b, x[i])
+      ELSIF i >= more + n THEN L.FromReal(S.first[n - 1], a); L.Scale(a, 1, a); L.FromReal(S.first[2 * n - 2 + more - i], b); L.Subtract(a, b, x[i])
+      ELSE L.FromReal(S.first[i - more], x[i])
+      END
+    END;
+    FOR way := 0 TO 1 DO RunSettled(x, n + 2 * more); FOR i := 0 TO n + 2 * more - 1 DO L.Copy(x[i], y[n + 2 * more - 1 - i]) END; FOR i := 0 TO n + 2 * more - 1 DO L.Copy(y[i], x[i]) END END
+  ELSE FOR i := 0 TO n - 1 DO L.FromReal(S.first[i], x[i]) END; Run(x, n)
+  END;
+  L.Keep(old); F.Give(x[more + at], v)
+END Filtered;
+
+(* ---- Sums ---- *)
+
+(* The sum of (first[i] - mean) * (second[i + lag] - mean), or without the means. *)
+PROCEDURE Product(m, n, lag: INTEGER; bare: BOOLEAN; VAR r: Number);
+VAR i: INTEGER; a, b, x, y: Number;
+BEGIN
+  L.FromInt(0, x); L.FromInt(0, y); L.FromInt(0, r);
+  IF ~bare THEN
+    FOR i := 0 TO m - 1 DO L.FromReal(S.first[i], a); L.Add(x, a, x) END; L.Over(x, m, x); FOR i := 0 TO n - 1 DO L.FromReal(S.second[i], a); L.Add(y, a, y) END; L.Over(y, n, y)
+  END;
+  FOR i := 0 TO m - 1 DO
+    IF (i + lag >= 0) & (i + lag < n) THEN L.FromReal(S.first[i], a); L.Subtract(a, x, a); L.FromReal(S.second[i + lag], b); L.Subtract(b, y, b); L.Multiply(a, b, a); L.Add(r, a, r) END
+  END
+END Product;
+
+PROCEDURE Lag*(m, n, lag: INTEGER; VAR v: F.Value);
+VAR r: Number; old: INTEGER;
+BEGIN old := L.Exactly(); Product(m, n, lag, TRUE, r); L.Keep(old); F.Give(r, v) END Lag;
+
+PROCEDURE Later*(m, n: INTEGER; rate: REAL; VAR v: F.Value);
+VAR r, best, left, right, t: Number; lag, at, old: INTEGER;
+BEGIN
+  old := L.Digits(100); at := 0; Product(m, n, 0, FALSE, best);
+  FOR lag := 1 - m TO n - 1 DO Product(m, n, lag, FALSE, r); IF L.Compare(r, best) > 0 THEN at := lag; L.Copy(r, best) END END;
+  Product(m, n, at - 1, FALSE, left); Product(m, n, at + 1, FALSE, right); L.Subtract(right, left, r); L.Scale(best, 1, t); L.Subtract(t, left, t); L.Subtract(t, right, t); L.Divide(r, t, r); L.Scale(r, -1, r);
+  IF (at = 1 - m) OR (at = n - 1) THEN L.FromInt(0, r) END;
+  L.FromInt(at, t); L.Add(r, t, r); L.FromReal(rate, t); L.Divide(r, t, r); L.Keep(old); F.Give(r, v)
+END Later;
+
+(* Row k of the density: S.second holds the rate and the length of the parts. *)
+PROCEDURE Density*(window, n, k: INTEGER; VAR v: F.Value);
+VAR length, hop, parts, p, i, old: INTEGER; z, sum: Complex; mean, t, u, w, all, total: Number;
+
+  PROCEDURE Cosine(i: INTEGER; VAR r: Number);
+  VAR z: Complex; t: Number;
+  BEGIN L.FromInt(2 * (i MOD length), t); L.Over(t, length, t); Turn(t, z); L.Copy(z.re, r) END Cosine;
+
+  PROCEDURE Decimal(a, b: INTEGER; VAR r: Number);
+  BEGIN L.FromInt(a, r); L.Over(r, b, r) END Decimal;
+
+BEGIN
+  old := L.Digits(60); length := FLOOR(S.second[1]); hop := length - length DIV 2; parts := (n - length) DIV hop + 1; L.FromInt(0, total); L.FromInt(0, all);
+  FOR p := 0 TO parts - 1 DO
+    L.FromInt(0, mean); FOR i := 0 TO length - 1 DO L.FromReal(S.first[p * hop + i], t); L.Add(mean, t, mean) END; L.Over(mean, length, mean); Real(0.0, sum);
+    FOR i := 0 TO length - 1 DO
+      Cosine(i, u);
+      IF window = 1 THEN Decimal(1, 2, w); L.Scale(u, -1, t); L.Subtract(w, t, w) ELSIF window = 2 THEN L.FromInt(1, w)
+      ELSIF window = 3 THEN Decimal(54, 100, w); Decimal(46, 100, t); L.Multiply(t, u, t); L.Subtract(w, t, w)
+      ELSE Decimal(42, 100, w); L.Scale(u, -1, t); L.Subtract(w, t, w); Cosine(2 * i, u); Decimal(8, 100, t); L.Multiply(t, u, t); L.Add(w, t, w)
+      END;
+      IF p = 0 THEN L.Multiply(w, w, t); L.Add(all, t, all) END;
+      L.FromInt(2 * (i * k MOD length), t); L.Over(t, length, t); Turn(t, z); L.FromReal(S.first[p * hop + i], t); L.Subtract(t, mean, t); L.Multiply(t, w, t);
+      L.Multiply(z.re, t, u); L.Add(sum.re, u, sum.re); L.Multiply(z.im, t, u); L.Add(sum.im, u, sum.im)
+    END;
+    Square(sum, t); L.Add(total, t, total)
+  END;
+  L.Divide(total, all, total); L.Over(total, parts, total); L.FromReal(S.second[0], t); L.Divide(total, t, total); IF (k > 0) & (2 * k # length) THEN L.Scale(total, 1, total) END;
+  L.Keep(old); F.Give(total, v)
+END Density;
+
+(* Sample k at a new rate. S.second holds both rates, the old one first. *)
+PROCEDURE Sampled*(n, k: INTEGER; VAR v: F.Value);
+VAR low, place, t, d, x, w, sum, all, beta, pi, one: Number; i, first, turns, j, old: INTEGER;
+
+  PROCEDURE Bessel(q: Number; VAR s: Number);      (* I0 for q = its argument squared over 4 *)
+  VAR t: Number; k: INTEGER;
+  BEGIN L.FromInt(1, t); L.FromInt(1, s); k := 1; REPEAT L.Multiply(t, q, t); L.Over(t, k * k, t); L.Add(s, t, s); INC(k) UNTIL (L.Sign(t) = 0) OR (L.Exponent(t) < L.Exponent(s) - 200) END Bessel;
+
+BEGIN
+  old := L.Digits(60); L.FromInt(1, one); L.Pi(pi); L.FromReal(S.second[1], low); L.FromReal(S.second[0], t); L.FromInt(k, place); L.Multiply(place, t, place); L.Divide(place, low, place);
+  L.Divide(low, t, low); IF L.Compare(low, one) > 0 THEN L.Copy(one, low) END;
+  L.FromInt(1102 * 1133, beta); L.Over(beta, 100000, beta);                  (* Kaiser for 122 dB: 0.1102 (122 - 8.7) *)
+  L.FromInt(84, t); L.Divide(t, low, t); L.Subtract(place, t, d); first := L.Floor(d); L.Add(place, t, d); L.FromInt(0, sum); L.FromInt(0, all);
+  FOR i := first TO L.Floor(d) + 1 DO
+    L.FromInt(i, t); L.Subtract(t, place, t); L.Multiply(t, low, t); L.Over(t, 84, w); L.Multiply(w, w, w); L.Subtract(one, w, w);      (* 1 - (d / 84)^2 *)
+    IF L.Sign(w) > 0 THEN
+      L.Multiply(beta, beta, x); L.Multiply(w, x, w); L.Scale(w, -2, w); Bessel(w, x); L.Copy(x, w); L.Times(t, 80, t); L.Over(t, 84, t);
+      IF L.Sign(t) # 0 THEN                                                (* sin(pi t) / (pi t), after whole turns are taken off *)
+        L.Copy(t, x); L.Scale(x, -1, x); turns := L.Floor(x); L.FromInt(2 * turns, x); L.Subtract(t, x, x); L.Multiply(x, pi, x); L.Sine(x, x); L.Multiply(w, x, w); L.Multiply(t, pi, x); L.Divide(w, x, w)
+      END;
+      L.Add(all, w, all); j := i; L.FromInt(0, x); turns := 0;
+      WHILE j < 0 DO INC(j, 2 * (n - 1)); DEC(turns) END; WHILE j >= 2 * (n - 1) DO DEC(j, 2 * (n - 1)); INC(turns) END;
+      L.FromReal(S.first[n - 1], x); L.FromReal(S.first[0], t); L.Subtract(x, t, t); L.Times(t, 2 * turns, t);
+      IF j < n THEN L.FromReal(S.first[j], x) ELSE L.Scale(x, 1, x); L.Add(x, t, x); L.FromReal(S.first[2 * (n - 1) - j], t); L.Negate(t) END;
+      L.Add(x, t, x); L.Multiply(w, x, w); L.Add(sum, w, sum)
+    END
+  END;
+  L.Divide(sum, all, sum); L.Keep(old); F.Give(sum, v)
+END Sampled;
+
+END Signals.

@@ -1,0 +1,40 @@
+(* A long search that keeps its record in a file, and goes on from it when it is started again. Only one program at a time may use the file. *)
+MODULE Search;
+IMPORT Formula := Numbers.Formula, Cases := Numbers.Cases, SAT := Numbers.SAT, List := Numbers.List, Files := IO.Files, Bytes, IO;
+
+CONST
+  FileFailed* = 100;                                   (* the file could not be read or written *)
+  Longest = 2000000000;                                (* bytes in a record *)
+
+PROCEDURE Append(path, text: STRING): BOOLEAN;
+VAR file: Files.File; block: ARRAY 4096 OF BYTE; part: Bytes.Range; at, sent: INTEGER; good: BOOLEAN;
+BEGIN
+  good := Files.OpenAppend(file, path) = IO.Ok; at := 0; part.start := 0;
+  WHILE good & (at < LEN(text)) DO
+    part.count := 0;
+    WHILE (part.count < LEN(block)) & (at < LEN(text)) DO block[part.count] := ORD(text[at]); INC(part.count); INC(at) END;    (* a record is ASCII *)
+    good := Files.WriteAllRange(file, block, part, sent) = IO.Ok
+  END;
+  IF Files.Close(file) # IO.Ok THEN good := FALSE END  (* some failures show only here *)
+RETURN good
+END Append;
+
+(* The answer of Cases.Step, or of Cases.Resume if that is why it stopped, or FileFailed. *)
+PROCEDURE Solve*(f: Formula.Formula; variables: List.List; path: STRING; limits: SAT.Limits; most: INTEGER; VAR run: Cases.Run): INTEGER;
+VAR allowed: SAT.Limits; record: STRING; report: Files.Report; status, at: INTEGER;
+BEGIN
+  allowed := limits; record := ""; Cases.Start(f, variables, run);  (* a case for every way to give the variables a value *)
+  IF (Files.ReadText(path, Longest, record, report) # IO.Ok) & (report.reason # Files.Missing) THEN status := FileFailed
+  ELSE status := Cases.Resume(run, record, at)         (* checks every proof again. Without a file the text is empty, and that is Truncated *)
+  END;
+  IF (status = Cases.Ok) OR (status = Cases.Truncated) THEN      (* else the file stays as it is *)
+    status := Cases.Ok;
+    IF Files.WriteText(path, Cases.Record(run), report) # IO.Ok THEN status := FileFailed END      (* only what is complete, in one step *)
+  END;
+  WHILE status = Cases.Ok DO
+    status := Cases.Step(run, allowed, most);
+    IF ~Append(path, Cases.Unsaved(run)) THEN status := FileFailed END
+  END
+RETURN status
+END Solve;
+END Search.

@@ -1,0 +1,59 @@
+MODULE Main;
+(* The bin of a value is the last one whose lower edge, low + k (high - low) / n without rounding, is
+   not above it. That settles the answer, so it is asked here with the accumulator of Numbers.Sums,
+   which holds every REAL, for values at, just below and just above the edges. *)
+IMPORT N := Numbers, U := Numbers.Statistics, Order := Numbers.Internal.Order, Sums := Numbers.Sums, Random;
+
+CONST Most = 3003;
+
+VAR values: ARRAY Most OF REAL; count: INTEGER; bins, expected: ARRAY 1000 OF INTEGER; g: Random.State;
+
+PROCEDURE Reaches(x, low, high: REAL; i, n: INTEGER): BOOLEAN;
+VAR s: Sums.Sum;
+BEGIN
+  Sums.AddProduct(s, FLT(n), x); Sums.AddProduct(s, -FLT(n - i), low); Sums.AddProduct(s, -FLT(i), high)
+RETURN Sums.Value(s) >= 0.0
+END Reaches;
+
+PROCEDURE Check(x, low, high: REAL; n: INTEGER);
+VAR k: INTEGER;
+BEGIN
+  k := Order.Bin(x, low, high, n);
+  IF (x < low) OR (x > high) THEN ASSERT(k = -1)
+  ELSE
+    ASSERT((k >= 0) & (k < n)); ASSERT(Reaches(x, low, high, k, n)); IF k < n - 1 THEN ASSERT(~Reaches(x, low, high, k + 1, n)) END;
+    IF n <= LEN(expected) THEN INC(expected[k]) END
+  END;
+  IF (count < Most) & (ABS(x) <= N.MaxReal) THEN values[count] := x; INC(count) END
+END Check;
+
+PROCEDURE Unit(): REAL;      (* from 0 to 1 *)
+VAR k: INTEGER;
+BEGIN ASSERT(Random.Below(g, 1000000007, k)) RETURN FLT(k) / 1000000007.0 END Unit;
+
+(* Every step-th edge, and as many values anywhere *)
+PROCEDURE Range(low, high: REAL; n, step: INTEGER);
+VAR i, k: INTEGER; x: REAL;
+BEGIN
+  count := 0; FOR k := 0 TO LEN(expected) - 1 DO expected[k] := 0 END; i := 0;
+  WHILE i <= n DO x := U.BinEdge(low, high, n, i); Check(x, low, high, n); Check(N.NextDown(x), low, high, n); Check(N.NextUp(x), low, high, n); INC(i, step) END;
+  IF n <= LEN(bins) THEN      (* the same through the public call: bins of an array of 1000 *)
+    IF n = LEN(bins) THEN ASSERT(U.Histogram(values, count, low, high, bins) = N.Ok); FOR k := 0 TO n - 1 DO ASSERT(bins[k] = expected[k]) END END;
+    FOR k := 1 TO 200 DO x := low + (high * 0.5 - low * 0.5) * 2.0 * Unit(); IF (x >= low) & (x <= high) THEN Check(x, low, high, n) END END
+  END
+END Range;
+
+PROCEDURE Ranges(low, high: REAL);
+BEGIN Range(low, high, 1, 1); Range(low, high, 7, 1); Range(low, high, 10, 1); Range(low, high, 100, 1); Range(low, high, 1000, 1); Range(low, high, 100000, 997) END Ranges;
+
+PROCEDURE main(): INTEGER;
+BEGIN
+  Random.Seed(g, 4711);
+  Ranges(0.0, 1.0); Ranges(-1.0, 1.5); Ranges(0.1, 0.7); Ranges(-0.3, 0.1); Ranges(1.0E+15, 1.0E+15 + 3.0); Ranges(-1.0E-3, 1.0E+9);
+  Ranges(1.0, 1.0 + 1.0E-13);                                     (* fewer REALs than bins *)
+  Ranges(-N.MaxReal, N.MaxReal); Ranges(0.0, N.MaxReal); Ranges(1.0E+279, 3.0E+280);      (* products beyond the REALs *)
+  Ranges(0.0, 1.0E-320); Ranges(-3.0E-308, 1.0E-307); Ranges(1.0E-271, 4.0E-270);         (* and below them *)
+  Ranges(-1.0E+300, 1.0E-300)
+RETURN 0
+END main;
+END Main.

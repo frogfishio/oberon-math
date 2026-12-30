@@ -1,0 +1,34 @@
+(** How the numerical modules take a function.
+
+   The plain way is a procedure from REAL to REAL, such as
+     PROCEDURE F(x: REAL): REAL;
+   A function with parameters of its own takes a context as well. Extend
+   Context with the parameters, and pass a variable of that type:
+     TYPE Wave = RECORD (Functions.Context) speed: REAL END;
+     PROCEDURE G(x: REAL; VAR c: Functions.Context): REAL;
+     VAR y: REAL;
+     BEGIN y := Math.Sin(c(Wave).speed * x) RETURN y END G;
+   Each call that takes a plain function has a second form, with a name that ends
+   in With, that takes the function and its context. The function may also change
+   the context, for example to count its calls. *)
+MODULE Numbers.Functions;
+
+TYPE
+  (** What a function of your own needs beside its argument. Extend it: TYPE Wave = RECORD (Functions.Context) speed: REAL END. *)
+  Context* = RECORD END;
+  (** A function without a context. *)
+  Function* = PROCEDURE(x: REAL): REAL;
+  (** A function that finds its parameters in c, as c(Wave).speed. It may also change them. *)
+  FunctionWith* = PROCEDURE(x: REAL; VAR c: Context): REAL;
+
+  (** A plain function as a context, for modules that work with the second form. *)
+  Plain* = RECORD (Context) f*: Function END;
+
+(** The function in a Plain, at x. For modules that take functions in both forms. *)
+PROCEDURE Call*(x: REAL; VAR c: Context): REAL;
+VAR y: REAL;
+BEGIN y := c(Plain).f(x)
+RETURN y
+END Call;
+
+END Numbers.Functions.

@@ -1,0 +1,198 @@
+MODULE Main;
+(* The matrix as a value: every storage size, sharing, parts, products, text. *)
+IMPORT SYSTEM, Words := Numbers.Text, F := Numbers.Functions, M := Numbers.Matrix, D := Numbers.Draft, Math, Text;
+
+CONST Infinity = SYSTEM.VAL(REAL, SYSTEM.VAL(UINT64, 7FF0000000000000H));
+
+TYPE Counter = RECORD (F.Context) calls, columns: INTEGER END;
+
+VAR errorAt: INTEGER; seed: INTEGER;
+
+PROCEDURE Random(limit: INTEGER): INTEGER;
+BEGIN seed := (seed * 1103515245 + 12345) MOD 2147483648
+RETURN seed DIV 65536 MOD limit
+END Random;
+
+(* Different for every place of a matrix with fewer than 2^20 columns. *)
+PROCEDURE Value(i, j: INTEGER): REAL;
+RETURN FLT(i) * 1048576.0 + FLT(j) + 0.25
+END Value;
+
+PROCEDURE Fill(rows, columns: INTEGER; VAR a: M.Matrix);
+VAR i, j: INTEGER;
+BEGIN
+  M.Zero(rows, columns, a);
+  FOR i := 0 TO rows - 1 DO FOR j := 0 TO columns - 1 DO M.Set(a, i, j, Value(i, j)) END END
+END Fill;
+
+PROCEDURE Same(a, b: M.Matrix);
+VAR i, j: INTEGER;
+BEGIN
+  ASSERT((M.Rows(a) = M.Rows(b)) & (M.Columns(a) = M.Columns(b)));
+  FOR i := 0 TO M.Rows(a) - 1 DO
+    FOR j := 0 TO M.Columns(a) - 1 DO ASSERT(M.Get(a, i, j) = M.Get(b, i, j)) END
+  END;
+  ASSERT(M.Equal(a, b))
+END Same;
+
+(* Everything that moves elements without changing them. *)
+PROCEDURE Moves(rows, columns: INTEGER);
+VAR a, t, u, v: M.Matrix; i, j, cut: INTEGER;
+BEGIN
+  Fill(rows, columns, a);
+  FOR i := 0 TO rows - 1 DO FOR j := 0 TO columns - 1 DO ASSERT(M.Get(a, i, j) = Value(i, j)) END END;
+  M.Transpose(a, t); ASSERT((M.Rows(t) = columns) & (M.Columns(t) = rows));
+  FOR i := 0 TO rows - 1 DO FOR j := 0 TO columns - 1 DO ASSERT(M.Get(t, j, i) = Value(i, j)) END END;
+  M.Transpose(t, t); Same(a, t);
+  cut := rows DIV 2; M.TakeRows(a, 0, cut, u); M.TakeRows(a, cut, rows - cut, v);
+  ASSERT((M.Rows(u) = cut) & (M.Rows(v) = rows - cut)); M.Stack(u, v, u); Same(a, u);
+  cut := columns DIV 3; M.TakeColumns(a, 0, cut, u); M.TakeColumns(a, cut, columns - cut, v);
+  M.Beside(u, v, u); Same(a, u);
+  IF rows * columns > 0 THEN
+    M.Row(a, rows - 1, u); ASSERT((M.Rows(u) = 1) & (M.Columns(u) = columns));
+    FOR j := 0 TO columns - 1 DO ASSERT(M.Item(u, j) = Value(rows - 1, j)) END;
+    M.Column(a, columns - 1, v); ASSERT((M.Rows(v) = rows) & (M.Columns(v) = 1));
+    FOR i := 0 TO rows - 1 DO ASSERT(M.Item(v, i) = Value(i, columns - 1)) END;
+    t := a; M.SetRow(t, 0, u); ASSERT(M.Get(t, 0, columns - 1) = Value(rows - 1, columns - 1));
+    M.SetColumn(t, 0, v); ASSERT(M.Get(t, rows DIV 2, 0) = Value(rows DIV 2, columns - 1));
+    ASSERT(M.Get(a, 0, 0) = Value(0, 0))
+  END;
+  ASSERT(M.Parse(M.Format(a), u, errorAt) = M.Ok); IF rows * columns > 0 THEN Same(a, u) END
+END Moves;
+
+(* Rows of zeros are not stored. They must still count. *)
+PROCEDURE Sparse(rows, columns: INTEGER);
+VAR a, t: M.Matrix; i, k: INTEGER; at: ARRAY 5 OF INTEGER;
+BEGIN
+  M.Zero(rows, columns, a);
+  at[0] := 0; at[1] := rows * columns - 1; at[2] := rows * columns DIV 2; at[3] := rows * columns DIV 3; at[4] := rows * columns DIV 7 * 5;
+  FOR i := 0 TO 4 DO k := at[i]; M.Set(a, k DIV columns, k MOD columns, FLT(k + 1)) END;
+  M.Transpose(a, t);
+  FOR i := 0 TO 4 DO
+    k := at[i]; ASSERT(M.Get(a, k DIV columns, k MOD columns) = FLT(k + 1)); ASSERT(M.Get(t, k MOD columns, k DIV columns) = FLT(k + 1));
+    IF k + 1 < rows * columns THEN ASSERT(M.Get(t, (k + 1) MOD columns, (k + 1) DIV columns) = 0.0) END
+  END;
+  ASSERT(M.Largest(t) = FLT(rows * columns)); M.Transpose(t, t); ASSERT(M.Equal(a, t))
+END Sparse;
+
+(* Against the definition, in whole numbers so that every sum is exact. *)
+PROCEDURE Arithmetic(m, n, p: INTEGER);
+VAR a, b, c, d: M.Matrix; i, j, k: INTEGER; sum, dot: REAL;
+BEGIN
+  M.Zero(m, n, a); M.Zero(n, p, b); M.Zero(m, n, d);
+  FOR i := 0 TO m - 1 DO FOR j := 0 TO n - 1 DO M.Set(a, i, j, FLT(Random(2001) - 1000)); M.Set(d, i, j, FLT(Random(2001) - 1000)) END END;
+  FOR i := 0 TO n - 1 DO FOR j := 0 TO p - 1 DO M.Set(b, i, j, FLT(Random(2001) - 1000)) END END;
+  M.Multiply(a, b, c); ASSERT((M.Rows(c) = m) & (M.Columns(c) = p));
+  FOR i := 0 TO m - 1 DO
+    FOR j := 0 TO p - 1 DO
+      sum := 0.0; FOR k := 0 TO n - 1 DO sum := sum + M.Get(a, i, k) * M.Get(b, k, j) END;
+      ASSERT(M.Get(c, i, j) = sum)
+    END
+  END;
+  dot := 0.0; M.AddScaled(a, -3.0, d, c);
+  FOR i := 0 TO m - 1 DO
+    FOR j := 0 TO n - 1 DO
+      ASSERT(M.Get(c, i, j) = M.Get(a, i, j) - 3.0 * M.Get(d, i, j)); dot := dot + M.Get(a, i, j) * M.Get(d, i, j)
+    END
+  END;
+  ASSERT(M.Dot(a, d) = dot);
+  M.Add(a, d, c); M.Subtract(c, d, c); Same(a, c); M.Scale(-1.0, a, c); M.Add(a, c, c); ASSERT(M.Largest(c) = 0.0);
+  M.Multiply(b, a, b)                           (* the result may be an operand, here p = m *)
+END Arithmetic;
+
+PROCEDURE Values;
+VAR a, b, c, v: M.Matrix; table: ARRAY 2, 3 OF REAL; list: ARRAY 3 OF REAL; i, j: INTEGER; many: ARRAY 4 OF M.Matrix;
+BEGIN
+  ASSERT((M.Rows(a) = 0) & (M.Columns(a) = 0) & (M.Format(a) = "") & (M.Layout(a, 1) = "")); ASSERT(M.Equal(a, b));
+  M.Multiply(a, b, a); M.Transpose(a, a); ASSERT((M.Norm(a) = 0.0) & (M.Largest(a) = 0.0) & M.IsFinite(a) & (M.Dot(a, b) = 0.0));
+  FOR i := 0 TO 1 DO FOR j := 0 TO 2 DO table[i, j] := FLT(3 * i + j) END END;
+  M.FromRows(table, a); ASSERT(M.Format(a) = "0.0 1.0 2.0; 3.0 4.0 5.0");
+  (* Assignment copies. *)
+  b := a; M.Set(b, 1, 2, -7.5); ASSERT((M.Get(a, 1, 2) = 5.0) & (M.Get(b, 1, 2) = -7.5)); ASSERT(~M.Equal(a, b));
+  many[2] := b; M.Set(b, 0, 0, 9.0); ASSERT(M.Format(many[2]) = "0.0 1.0 2.0; 3.0 4.0 -7.5");
+  list[0] := 3.0; list[1] := 4.0; list[2] := 12.0; M.FromArray(list, v);
+  ASSERT((M.Rows(v) = 3) & (M.Columns(v) = 1) & (M.Norm(v) = 13.0)); M.SetItem(v, 1, 0.5); ASSERT(M.Item(v, 1) = 0.5);
+  M.FromDiagonal(v, c); ASSERT(M.Format(c) = "3.0 0.0 0.0; 0.0 0.5 0.0; 0.0 0.0 12.0"); M.Diagonal(c, c); ASSERT(M.Equal(c, v));
+  M.Diagonal(a, c); ASSERT(M.Format(c) = "0.0; 4.0");
+  M.Identity(3, c); M.Multiply(c, v, c); ASSERT(M.Equal(c, v)); M.Map(v, Math.Sqrt, c); ASSERT(M.Item(c, 0) = Math.Sqrt(3.0));
+  M.FromArray(list, v); M.Multiply(a, v, c); ASSERT(M.Format(c) = "28.0; 85.0");
+  ASSERT(M.Parse("1 -2; -3 4", a, errorAt) = M.Ok); ASSERT((M.ColumnNorm(a) = 6.0) & (M.RowNorm(a) = 7.0) & (M.Largest(a) = 4.0));
+  ASSERT(~M.IsSymmetric(a)); M.Transpose(a, b); M.Multiply(a, b, b); ASSERT(M.IsSymmetric(b));
+  M.Zero(2, 3, a); ASSERT(~M.IsSymmetric(a))
+END Values;
+
+(* The extremes of REAL. *)
+PROCEDURE Extremes;
+VAR a, b: M.Matrix; x: REAL;
+BEGIN
+  ASSERT(M.Parse("3e200 4e200", a, errorAt) = M.Ok); x := M.Norm(a); ASSERT(ABS(x / 5.0E+200 - 1.0) < 1.0E-15);
+  ASSERT(M.Parse("3e-310 4e-310", a, errorAt) = M.Ok); x := M.Norm(a); ASSERT(ABS(x / 1.0E-300 - 5.0E-10) < 1.0E-20);
+  ASSERT(M.Parse("1e20 1 -1e20", a, errorAt) = M.Ok); ASSERT(M.Parse("1 1 1", b, errorAt) = M.Ok); ASSERT(M.Dot(a, b) = 1.0);
+  ASSERT(M.Parse("1e200 1", a, errorAt) = M.Ok); ASSERT(M.Dot(a, a) = Infinity);
+  M.Set(a, 0, 0, Infinity); ASSERT(~M.IsFinite(a) & (M.Norm(a) = Infinity) & (M.Format(a) = "Infinity 1.0"));
+  M.Subtract(a, a, b); x := M.Get(b, 0, 0); ASSERT((x # x) & ~M.IsFinite(b) & (M.Format(b) = "NaN 0.0")); ASSERT(~M.Equal(b, b));
+  x := M.Norm(b); ASSERT(x # x); ASSERT(M.Layout(a, 1) = "Infinity       1.0");
+  (* 0 times infinity is not skipped. *)
+  M.Zero(1, 1, b); M.Row(a, 0, a); M.Multiply(b, a, a); x := M.Item(a, 0); ASSERT(x # x); ASSERT(M.Item(a, 1) = 0.0);
+  ASSERT(M.Parse("-0.0", a, errorAt) = M.Ok); ASSERT(M.Format(a) = "-0.0")
+END Extremes;
+
+PROCEDURE Reads(text, want: STRING);
+VAR a: M.Matrix; at: INTEGER;
+BEGIN ASSERT(M.Parse(text, a, at) = M.Ok); ASSERT(at = -1); ASSERT(M.Format(a) = want) END Reads;
+
+PROCEDURE Refuses(text: STRING; want, place: INTEGER);
+VAR a: M.Matrix; at: INTEGER;
+BEGIN
+  M.Identity(2, a); ASSERT(M.Parse(text, a, at) = want); ASSERT(at = place);
+  ASSERT(M.Format(a) = "1.0 0.0; 0.0 1.0"); ASSERT(M.Parse(text, a, errorAt) = want)
+END Refuses;
+
+PROCEDURE Texts;
+VAR a: M.Matrix; status: INTEGER;
+BEGIN
+  Reads("", ""); Reads(" \t\n ;; ", ""); Reads("1", "1.0"); Reads("1,2,3", "1.0 2.0 3.0"); Reads("1 , 2;3\t4;", "1.0 2.0; 3.0 4.0");
+  Reads("\r\n1 2\r\n\r\n3 -4.5e-3\r\n", "1.0 2.0; 3.0 -0.0045"); Reads("0.1 1e22", "0.1 1e22");
+  Refuses("1 2; 3", M.Syntax, 6); Refuses("1 2; 3 4 5; 6 7", M.Syntax, 10); Refuses("1 x", M.Syntax, 2); Refuses("1 2..5", M.Syntax, 4);
+  Refuses("1,,2", M.Syntax, 2); Refuses(",1", M.Syntax, 0); Refuses("1,;2", M.Syntax, 2); Refuses("1,", M.Syntax, 2);
+  Refuses("1 é", M.Syntax, 2); Refuses("1 1e999", M.TooLarge, 2); Refuses("NaN", M.Syntax, 0); Refuses("-", M.Syntax, 1);
+  ASSERT(M.Parse("1 -22.55; 3 4", a, errorAt) = M.Ok); ASSERT(M.Layout(a, 1) = "  1.0  -22.6\n  3.0    4.0");
+  FOR status := 0 TO 40 DO
+    ASSERT((Words.Describe(status) = "Unknown status.") = ~(status IN {0 .. 13, 21 .. 28}))
+  END
+END Texts;
+
+(* Filled in one pass, and by numbers that arrive one by one. *)
+PROCEDURE Number(row, column: INTEGER; VAR c: F.Context): REAL;
+VAR x: REAL;
+BEGIN ASSERT((c(Counter).calls = row * c(Counter).columns + column)); INC(c(Counter).calls); x := FLT(1000 * row) + FLT(column)
+RETURN x
+END Number;
+
+PROCEDURE Plain(row, column: INTEGER): REAL;
+RETURN FLT(1000 * row) + FLT(column)
+END Plain;
+
+PROCEDURE Large(rows, columns: INTEGER);
+VAR a, b: M.Matrix; c: Counter; one: D.Draft; i, j: INTEGER;
+BEGIN
+  c.columns := columns; M.FillWith(rows, columns, Number, c, a); ASSERT(c.calls = rows * columns); M.Fill(rows, columns, Plain, b); ASSERT(M.Equal(a, b));
+  ASSERT((M.Rows(a) = rows) & (M.Columns(a) = columns)); IF rows * columns > 0 THEN ASSERT(M.Get(a, rows - 1, columns - 1) = Plain(rows - 1, columns - 1)); ASSERT(M.Get(a, rows DIV 2, 0) = Plain(rows DIV 2, 0)) END;
+  ASSERT(D.Start(0, columns, one) = D.Ok); FOR i := 0 TO rows - 1 DO FOR j := 0 TO columns - 1 DO D.Append(one, Plain(i, j)) END END;
+  ASSERT(D.Finish(one, b) = M.Ok); IF columns > 0 THEN ASSERT(M.Equal(a, b)) END;
+  IF rows * columns > 0 THEN ASSERT(D.Edit(a, one) = D.Ok); D.Put(one, 0, 0, Infinity); ASSERT(D.Finish(one, b) = D.Ok); ASSERT(~M.IsFinite(b)); ASSERT(M.IsFinite(a)) END
+END Large;
+
+PROCEDURE main(): INTEGER;
+BEGIN
+  ASSERT(M.MaxElements = 34359738368);      (* as its comment says *)
+  seed := 1;
+  Values; Extremes; Texts;
+  Large(0, 0); Large(0, 3); Large(3, 0); Large(1, 1); Large(2, 2); Large(7, 5); Large(32, 32); Large(3, 1024); Large(5, 1500); Large(300, 11);
+  Moves(0, 0); Moves(0, 5); Moves(5, 0); Moves(1, 1); Moves(4, 4); Moves(17, 1); Moves(1, 17); Moves(3, 6); Moves(32, 32); Moves(33, 32);
+  Moves(3, 1025); Moves(1025, 2);
+  Sparse(4, 4); Sparse(20, 9); Sparse(300, 7); Sparse(37, 100); Sparse(5, 2100); Sparse(260, 260); Sparse(3, 200000); Sparse(1, 524289);
+  Arithmetic(1, 1, 1); Arithmetic(2, 3, 2); Arithmetic(7, 5, 7); Arithmetic(2, 1030, 2); Arithmetic(40, 3, 40)
+RETURN 0
+END main;
+END Main.

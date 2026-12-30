@@ -1,0 +1,724 @@
+(** Polynomials in named variables with fractions of any size as coefficients.
+    Nothing is ever rounded. They are plain values: assignment copies them, and
+    there is nothing to give back. A new Polynomial is 0.
+
+      VAR p, q, g: Algebra.Polynomial; at: INTEGER;
+      ASSERT(Algebra.Parse("(x - y)^2 (x + 1/2)", p, at) = Algebra.Ok);
+      ASSERT(Algebra.Parse("x^2 - y^2", q, at) = Algebra.Ok);
+      ASSERT(Algebra.GCD(p, q, g) = Algebra.Ok);         (* x - y *)
+
+    Every operation that computes a polynomial returns a status. Results come
+    last, may be operands, and stay as they were unless the status is Ok.
+
+    For REAL coefficients, complex roots or speed use Numbers.Polynomial.
+
+    Where `oberon doc` shows Polynomial = Packed.Polynomial, Packed and Sparse are private modules
+    of this package. Use the name on the left. *)
+MODULE Numbers.Algebra;
+IMPORT Notation := Numbers.Internal.Notation, Sentences := Numbers.Text, B := BigNum, Cell := Numbers.Internal.Cell, Lists := Numbers.List, Numbers.Internal.Modular, Packed := Numbers.Internal.Packed, Rational := Numbers.Rational, Sparse := Numbers.Internal.Terms, Text;
+
+CONST
+  (** The call did what it says. With any other status its results are unchanged, unless their description says more. *)
+  Ok* = Packed.Ok;
+  (** The text is not a polynomial, or not a name. *)
+  Syntax* = Packed.Syntax;
+  (** More than MaxVariables variables, a power above MaxPower, or parentheses too deep. *)
+  TooLarge* = Packed.TooLarge;
+  (** The polynomial to divide by is 0. *)
+  DivideByZero* = Packed.DivideByZero;
+  (** No polynomial times the second one gives the first. *)
+  NotDivisible* = Packed.NotDivisible;
+  (** The operation needs polynomials in one variable, or with the variable that was named, or without any. *)
+  WrongVariables* = Packed.WrongVariables;
+  (** A limit was reached first. *)
+  Unfinished* = Packed.Unfinished;
+  (** The computer has not enough memory for this. *)
+  NoMemory* = Packed.NoMemory;
+  (** A result did not pass its own check: please report it. *)
+  Internal* = Packed.Internal;
+
+  (** So many variables can occur in one computation: 4096. *)
+  MaxVariables* = Sparse.MaxVariables;
+  (** The highest power that a variable can have: 1000000000. *)
+  MaxPower* = Sparse.MaxPower;
+
+TYPE
+  (** A polynomial in any variables, with exact fractions as coefficients. A plain value: a new one is 0, and assignment copies. *)
+  Polynomial* = Packed.Polynomial;
+  (** Polynomials in a row, at positions from 0. A plain value: a new list is empty. *)
+  List* = Packed.List;                      (* of polynomials; a new one is empty *)
+
+  (** How much one call may do: steps of arithmetic, and terms in memory at a
+      time, about 100 bytes each. Start with Defaults. Nothing above 0 allows
+      nothing. *)
+  Limits* = Packed.Limits;
+
+  Work = RECORD r: Sparse.Run; ring: Packed.Ring; x, y: Sparse.Term; bx, by: Cell.Number; status: INTEGER END;
+
+  Value = RECORD t: Sparse.Term; below: Cell.Number END;       (* t over below *)
+
+  (* Parse: a part of a sum, made from count products. The last two parts of a sum become one when the last has as many products
+     as the one before it. So a long sum takes n log n steps and not n * n, in whatever order its terms are written. *)
+  Part = RECORD sum: Value; count: INTEGER END;
+
+  (* Parse: what was read since a parenthesis was opened. Plus is the sign before the product, and times the character
+     before its last factor, which began at start; 0X if it is the first. Minus is the sign of an operand in parentheses.
+     Last is the last part of the sum, with count = 0 if there is none, and so many older ones are on the stack of parts. *)
+  Frame = RECORD last: Part; older: INTEGER; product: Value; plus, times: CHAR; start: INTEGER; minus: BOOLEAN END;
+  (* 8 at a time, for giving back memory is slow if each frame lies between two nodes. *)
+  Frames = POINTER TO RECORD up, above: Frames; at: ARRAY 8 OF Frame END;  (* LIMITS.md#pages-of-a-table *)
+  Parts = POINTER TO RECORD up, above: Parts; at: ARRAY 8 OF Part END;  (* LIMITS.md#pages-of-a-table *)
+
+(** What a status of this module means, in a sentence for a person. *)
+PROCEDURE Describe*(status: INTEGER): STRING;
+VAR text: STRING;
+BEGIN
+  IF status = Syntax THEN text := "The text is not a polynomial. A number such as 1e5, 3e-5 or 3e+5 is refused: write it out, as 100000, or with spaces if e is a variable, as 3 * e - 5."
+  ELSIF status = TooLarge THEN text := "Too many variables, or a power that is too high."
+  ELSIF status = NotDivisible THEN text := "The quotient is not a polynomial."
+  ELSIF status = WrongVariables THEN text := "The polynomial does not have the variables that this operation needs."
+  ELSE text := Sentences.Describe(status)
+  END
+RETURN text
+END Describe;
+
+(** A hundred million steps, which take less than a minute on a computer of 2026,
+    and a million terms, which take 100 MB. *)
+PROCEDURE Defaults*(VAR limits: Limits);
+BEGIN Packed.Defaults(limits)
+END Defaults;
+
+(* ---- The frame of every operation ---- *)
+
+(* Both operands as lists. A name that is not empty becomes the highest variable. *)
+PROCEDURE Begin(VAR w: Work; a, b: Polynomial; name: STRING; limits: Limits): BOOLEAN;
+VAR good: BOOLEAN;
+BEGIN
+  good := Packed.IncludeAll(w.ring, a); good := Packed.IncludeAll(w.ring, b) & good; IF LEN(name) > 0 THEN good := Packed.Include(w.ring, name) & good END;
+  IF ~good THEN w.status := TooLarge
+  ELSE
+    IF LEN(name) > 0 THEN Packed.PutFirst(w.ring, Packed.Find(w.ring, name)) END;
+    Packed.Start(w.ring, limits, w.r); w.x := Packed.Load(w.r, a, w.ring); w.y := Packed.Load(w.r, b, w.ring); Packed.Below(a, w.bx); Packed.Below(b, w.by)
+  END
+RETURN good & (w.r.stop = 0)
+END Begin;
+
+PROCEDURE Store(VAR w: Work; VAR t: Sparse.Term; below: Cell.Number; VAR p: Polynomial);
+BEGIN IF w.status = Ok THEN Packed.Store(w.r, t, below, w.ring, p) ELSE Sparse.Free(w.r, t) END
+END Store;
+
+PROCEDURE End(VAR w: Work): INTEGER;
+BEGIN Sparse.Free(w.r, w.x); Sparse.Free(w.r, w.y); IF w.status = Ok THEN w.status := Packed.Status(w.r) END
+RETURN w.status
+END End;
+
+(* ---- Questions ---- *)
+
+(** It is the polynomial 0. *)
+PROCEDURE IsZero*(a: Polynomial): BOOLEAN;
+RETURN a.terms = 0
+END IsZero;
+
+(** They are the same polynomial. *)
+PROCEDURE Equal*(a, b: Polynomial): BOOLEAN;
+RETURN Packed.Equal(a, b)
+END Equal;
+
+(** How many products of powers occur. *)
+PROCEDURE Terms*(a: Polynomial): INTEGER;
+RETURN a.terms
+END Terms;
+
+(** How many different variables occur. *)
+PROCEDURE Variables*(a: Polynomial): INTEGER;
+RETURN a.variables
+END Variables;
+
+(** The name of a variable. The index goes from 0 to Variables - 1, in alphabetic order of the names. *)
+PROCEDURE VariableName*(a: Polynomial; index: INTEGER): STRING;
+RETURN Packed.Name(a, index)
+END VariableName;
+
+(** The highest power of the variable, 0 if it does not occur, and -1 for 0. *)
+PROCEDURE Degree*(a: Polynomial; name: STRING): INTEGER;
+VAR reader: Packed.Reader; degree, v, i, power: INTEGER;
+BEGIN
+  degree := -1; v := 0; WHILE (v < a.variables) & (Packed.Name(a, ORD(v < a.variables) * v) # name) DO INC(v) END; Packed.Open(a, reader);
+  WHILE Packed.Next(reader) DO IF degree < 0 THEN degree := 0 END; WHILE Packed.NextPower(reader, i, power) DO IF (i = v) & (power > degree) THEN degree := power END END END
+RETURN degree
+END Degree;
+
+(** The highest sum of the powers in a term, and -1 for 0. *)
+PROCEDURE TotalDegree*(a: Polynomial): INTEGER;
+VAR reader: Packed.Reader; degree, sum, i, power: INTEGER;
+BEGIN
+  degree := -1; Packed.Open(a, reader);
+  WHILE Packed.Next(reader) DO sum := 0; WHILE Packed.NextPower(reader, i, power) DO sum := sum + power END; IF sum > degree THEN degree := sum END END
+RETURN degree
+END TotalDegree;
+
+(* ---- Making polynomials ---- *)
+
+(** The polynomial that is this number. *)
+PROCEDURE FromNumber*(value: Rational.Number; VAR p: Polynomial);
+VAR r: Sparse.Run; t: Sparse.Term; over, under: Cell.Number; x: B.Integer; ring: Packed.Ring; new: Polynomial;
+BEGIN
+  Rational.Numerator(value, x); Cell.FromBig(x, over); Rational.Denominator(value, x); Cell.FromBig(x, under);
+  Sparse.Start(0, Sparse.Lexicographic, r); t := Sparse.FromCell(r, over); Packed.Store(r, t, under, ring, new); ASSERT(r.stop = 0); p := new
+END FromNumber;
+
+(** The number that a is, or WrongVariables if a has a variable. *)
+PROCEDURE ToNumber*(a: Polynomial; VAR value: Rational.Number): INTEGER;
+VAR status: INTEGER; reader: Packed.Reader; over, under: B.Integer; below: Cell.Number;
+BEGIN
+  status := WrongVariables;
+  IF a.variables = 0 THEN
+    Packed.Open(a, reader); IF Packed.Next(reader) THEN Cell.ToBig(reader.c, over) END; Packed.Below(a, below); Cell.ToBig(below, under);
+    ASSERT(Rational.FromFraction(over, under, value) = Rational.Ok); status := Ok
+  END
+RETURN status
+END ToNumber;
+
+(** The polynomial that is this variable. A name is a letter and then letters,
+    digits or underscores; anything else is Syntax. *)
+PROCEDURE Variable*(name: STRING; VAR p: Polynomial): INTEGER;
+VAR w: Work; zero: Polynomial; t: Sparse.Term; limits: Limits;
+BEGIN
+  IF ~Packed.IsName(name) THEN w.status := Syntax
+  ELSE Defaults(limits); IF Begin(w, zero, zero, name, limits) THEN t := Sparse.FromInteger(w.r, 1); IF t # NIL THEN t.power[0] := 1 END; Store(w, t, w.bx, p) END
+  END
+RETURN End(w)
+END Variable;
+
+(* ---- Arithmetic ---- *)
+
+PROCEDURE Combine(a, b: Polynomial; sign: INTEGER; VAR result: Polynomial): INTEGER;
+VAR w: Work; limits: Limits;
+BEGIN
+  Defaults(limits);
+  IF Begin(w, a, b, "", limits) THEN
+    Sparse.Grow(w.r, w.x, w.by); IF sign < 0 THEN Sparse.Negate(w.y) END; Sparse.Grow(w.r, w.y, w.bx); Sparse.Join(w.r, w.x, w.y); w.y := NIL; Cell.Multiply(w.bx, w.by, w.bx); Store(w, w.x, w.bx, result)
+  END
+RETURN End(w)
+END Combine;
+
+(** sum = a + b. In all calls here a result may be the same variable as an operand, and it is unchanged unless the status is Ok. *)
+PROCEDURE Add*(a, b: Polynomial; VAR sum: Polynomial): INTEGER;
+RETURN Combine(a, b, 1, sum)
+END Add;
+
+(** difference = a - b. *)
+PROCEDURE Subtract*(a, b: Polynomial; VAR difference: Polynomial): INTEGER;
+RETURN Combine(a, b, -1, difference)
+END Subtract;
+
+(** result = -a. *)
+PROCEDURE Negate*(a: Polynomial; VAR result: Polynomial): INTEGER;
+VAR zero: Polynomial;
+BEGIN
+RETURN Combine(zero, a, -1, result)
+END Negate;
+
+(** product = a * b. *)
+PROCEDURE Multiply*(a, b: Polynomial; VAR product: Polynomial): INTEGER;
+VAR w: Work; t: Sparse.Term; limits: Limits;
+BEGIN Defaults(limits); IF Begin(w, a, b, "", limits) THEN t := Sparse.Multiply(w.r, w.x, w.y); Cell.Multiply(w.bx, w.by, w.bx); Store(w, t, w.bx, product) END
+RETURN End(w)
+END Multiply;
+
+(** a to the power of exponent, which must not be below 0. The power 0 gives 1. *)
+PROCEDURE Power*(a: Polynomial; exponent: INTEGER; VAR result: Polynomial): INTEGER;
+VAR w: Work; t: Sparse.Term; zero: Polynomial; limits: Limits;
+BEGIN
+  ASSERT(exponent >= 0); Defaults(limits);
+  IF Begin(w, a, zero, "", limits) THEN t := Sparse.Power(w.r, w.x, exponent); Sparse.PowerOf(w.r, w.bx, exponent, w.bx); Store(w, t, w.bx, result) END
+RETURN End(w)
+END Power;
+
+(* The content of t with the sign of its first coefficient, and t without it. *)
+PROCEDURE TakeContent(VAR w: Work; t: Sparse.Term; VAR content: Cell.Number);
+BEGIN Sparse.Content(w.r, t, content); IF Cell.Sign(t.c) < 0 THEN Cell.Negate(content) END; Sparse.Shrink(t, content)
+END TakeContent;
+
+(** The polynomial that times b is a, for any number of variables. NotDivisible if there is none, DivideByZero if b is 0. *)
+PROCEDURE Divide*(a, b: Polynomial; VAR quotient: Polynomial): INTEGER;
+VAR w: Work; t: Sparse.Term; limits: Limits; content: Cell.Number;
+BEGIN
+  Defaults(limits);
+  IF b.terms = 0 THEN w.status := DivideByZero
+  ELSIF Begin(w, a, b, "", limits) THEN
+    TakeContent(w, w.y, content);                      (* then the quotient has whole coefficients, if there is one *)
+    IF Sparse.Divide(w.r, w.x, w.y, t) THEN Sparse.Grow(w.r, t, w.by); Cell.Multiply(w.bx, content, w.bx); Store(w, t, w.bx, quotient)
+    ELSIF w.r.stop = 0 THEN w.status := NotDivisible
+    END
+  END
+RETURN End(w)
+END Divide;
+
+(* scale * a = quotient * b + a', with the degree of a' below that of b. All
+   have at most the first variable, and b is not 0. *)
+PROCEDURE DivideWithRest(VAR r: Sparse.Run; VAR a: Sparse.Term; b: Sparse.Term; VAR quotient: Sparse.Term; VAR scale: Cell.Number);
+VAR t: Sparse.Term; g, m, minus: Cell.Number; degree: INTEGER;
+BEGIN
+  quotient := NIL; Cell.FromInteger(1, scale); degree := Sparse.Degree(b, 0);
+  WHILE (r.stop = 0) & (a # NIL) & (Sparse.Degree(a, 0) >= degree) DO
+    Cell.GCD(a.c, b.c, g); Cell.Divide(b.c, g, m); Sparse.Grow(r, a, m); Sparse.Grow(r, quotient, m); Cell.Multiply(scale, m, scale); t := Sparse.New(r);
+    IF t # NIL THEN Cell.Divide(a.c, b.c, t.c); t.power[0] := a.power[0] - degree; minus := t.c; Cell.Negate(minus); Sparse.AddScaled(r, a, b, minus, t); Sparse.Join(r, quotient, t) END
+  END
+END DivideWithRest;
+
+(** a = quotient * b + remainder, where the degree of the remainder is below that
+    of b. Both together may have only one variable. *)
+PROCEDURE DivMod*(a, b: Polynomial; VAR quotient, remainder: Polynomial): INTEGER;
+VAR w: Work; t: Sparse.Term; limits: Limits; scale: Cell.Number; q, rest: Polynomial; status: INTEGER;
+BEGIN
+  Defaults(limits);
+  IF b.terms = 0 THEN w.status := DivideByZero
+  ELSIF Begin(w, a, b, "", limits) THEN
+    IF w.ring.count > 1 THEN w.status := WrongVariables
+    ELSE
+      DivideWithRest(w.r, w.x, w.y, t, scale); Cell.Multiply(scale, w.bx, scale); Sparse.Grow(w.r, t, w.by);
+      Store(w, t, scale, q); Store(w, w.x, scale, rest)
+    END
+  END;
+  status := End(w); IF status = Ok THEN quotient := q; remainder := rest END
+RETURN status
+END DivMod;
+
+(* ---- Common divisors ---- *)
+
+(** The same as GCD, within limits. *)
+PROCEDURE GCDWithin*(a, b: Polynomial; limits: Limits; VAR result: Polynomial): INTEGER;
+VAR w: Work; t: Sparse.Term;
+BEGIN
+  IF Begin(w, a, b, "", limits) THEN
+    Sparse.Grow(w.r, w.x, w.by); Sparse.Grow(w.r, w.y, w.bx); t := Sparse.GCD(w.r, w.x, w.y); IF ~(Cell.IsOne(w.bx) & Cell.IsOne(w.by)) THEN Sparse.MakePrimitive(w.r, t); Cell.FromInteger(1, w.bx) END; Store(w, t, w.bx, result)
+  END
+RETURN End(w)
+END GCDWithin;
+
+(** The greatest common divisor, for any number of variables. Its first
+    coefficient is above 0. For whole coefficients it has the greatest common
+    divisor of all of them as a factor: 2 x for 4 x and 6 x. If there is a
+    fraction among them, numbers do not count, and the coefficients of the result
+    are whole without a common divisor: x for 4 x and 1/6 x. The result is 0
+    only if a and b are. It was checked: it divides both, and what is left has no
+    common divisor with a variable.
+    The limits are those of Defaults. *)
+PROCEDURE GCD*(a, b: Polynomial; VAR result: Polynomial): INTEGER;
+VAR limits: Limits;
+BEGIN Defaults(limits)
+RETURN GCDWithin(a, b, limits, result)
+END GCD;
+
+(* The number that is the first coefficient of a, which is not 0. *)
+PROCEDURE FromFirst(a: Polynomial; VAR result: Polynomial);
+VAR reader: Packed.Reader; r: Sparse.Run; t: Sparse.Term; ring: Packed.Ring;
+BEGIN Packed.Open(a, reader); ASSERT(Packed.Next(reader)); Sparse.Start(0, Sparse.Lexicographic, r); t := Sparse.FromCell(r, reader.c); Packed.Store(r, t, a.below, ring, result); ASSERT(r.stop = 0)
+END FromFirst;
+
+(** The same as ExtendedGCD, within limits. *)
+PROCEDURE ExtendedGCDWithin*(a, b: Polynomial; limits: Limits; VAR s, t, g: Polynomial): INTEGER;
+VAR w: Work; u, v, q, su, sv, next: Sparse.Term; du, dv, scale, c, d: Cell.Number; news, newt, newg, rest: Polynomial; status: INTEGER;
+BEGIN
+  status := GCDWithin(a, b, limits, newg);
+  IF (status = Ok) & Begin(w, a, b, "", limits) THEN
+    IF w.ring.count > 1 THEN w.status := WrongVariables
+    ELSIF w.y = NIL THEN Cell.FromInteger(1, scale); IF w.x # NIL THEN next := Sparse.FromInteger(w.r, 1); IF Cell.Sign(w.x.c) < 0 THEN Sparse.Negate(next) END; Store(w, next, scale, news) END
+    ELSE                                               (* s a = d u, but for multiples of b *)
+      u := Sparse.Copy(w.r, w.x); v := Sparse.Copy(w.r, w.y); su := Sparse.FromInteger(w.r, 1); sv := NIL; Cell.FromInteger(1, du); dv := du;
+      WHILE (w.r.stop = 0) & (v # NIL) DO
+        DivideWithRest(w.r, u, v, q, scale);           (* scale u = q v + rest, so scale dv du u - ... *)
+        Cell.Multiply(scale, dv, c); Sparse.Grow(w.r, su, c); Sparse.MultiplyBy(w.r, q, sv); d := du; Cell.Negate(d); Sparse.AddScaled(w.r, su, q, d, NIL); Sparse.Free(w.r, q); Cell.Multiply(du, dv, d);
+        IF u # NIL THEN Sparse.Content(w.r, u, c); Sparse.Shrink(u, c); Cell.Multiply(d, c, d) END;
+        Sparse.Content(w.r, su, c); Cell.GCD(c, d, c); IF Cell.Sign(c) # 0 THEN Sparse.Shrink(su, c); Cell.Divide(d, c, d) END;
+        next := u; u := v; v := next; next := su; su := sv; sv := next; du := dv; dv := d
+      END;
+      Sparse.Free(w.r, sv); Sparse.Free(w.r, v);
+      IF w.r.stop = 0 THEN Cell.Multiply(du, u.c, du) END; Sparse.Free(w.r, u); Sparse.Grow(w.r, su, w.bx); Store(w, su, du, news)      (* now s a has the first coefficient 1 *)
+    END
+  END;
+  IF status = Ok THEN status := End(w) END;
+  IF (status = Ok) & (b.terms > 0) THEN
+    FromFirst(newg, rest); status := Multiply(news, rest, news)
+  END;
+  IF status = Ok THEN status := Multiply(news, a, rest) END; IF status = Ok THEN status := Subtract(newg, rest, rest) END;
+  IF (status = Ok) & (b.terms > 0) THEN status := Divide(rest, b, newt); IF status = NotDivisible THEN status := Internal END END;
+  IF status = Ok THEN s := news; t := newt; g := newg END
+RETURN status
+END ExtendedGCDWithin;
+
+(** g = s a + t b, the greatest common divisor as GCD gives it. The degree of s
+    is below that of b / g, and the degree of t below that of a / g, unless one of
+    them is a number. Both together may have only one variable.
+    The limits are those of Defaults. *)
+PROCEDURE ExtendedGCD*(a, b: Polynomial; VAR s, t, g: Polynomial): INTEGER;
+VAR limits: Limits;
+BEGIN Defaults(limits)
+RETURN ExtendedGCDWithin(a, b, limits, s, t, g)
+END ExtendedGCD;
+
+(* ---- By one variable ---- *)
+
+(** The same as Resultant, within limits. *)
+PROCEDURE ResultantWithin*(a, b: Polynomial; name: STRING; limits: Limits; VAR result: Polynomial): INTEGER;
+VAR w: Work; t: Sparse.Term; c, d: Cell.Number;
+BEGIN
+  IF ~Packed.IsName(name) THEN w.status := Syntax
+  ELSIF Begin(w, a, b, name, limits) THEN
+    t := Sparse.Resultant(w.r, w.x, w.y, 0); Sparse.PowerOf(w.r, w.bx, Sparse.Degree(w.y, 0), c); Sparse.PowerOf(w.r, w.by, Sparse.Degree(w.x, 0), d); Cell.Multiply(c, d, c); Store(w, t, c, result)
+  END
+RETURN End(w)
+END ResultantWithin;
+
+(** The resultant by the variable: the determinant of Sylvester's matrix, which
+    is 0 only if a and b have a common divisor with the variable, or one is 0.
+    The limits are those of Defaults. *)
+PROCEDURE Resultant*(a, b: Polynomial; name: STRING; VAR result: Polynomial): INTEGER;
+VAR limits: Limits;
+BEGIN Defaults(limits)
+RETURN ResultantWithin(a, b, name, limits, result)
+END Resultant;
+
+(** The derivative by the variable. It is 0 if the variable does not occur. *)
+PROCEDURE Derivative*(a: Polynomial; name: STRING; VAR result: Polynomial): INTEGER;
+VAR w: Work; zero: Polynomial; t: Sparse.Term; limits: Limits;
+BEGIN
+  Defaults(limits);
+  IF ~Packed.IsName(name) THEN w.status := Syntax
+  ELSIF Begin(w, a, zero, name, limits) THEN t := Sparse.Derivative(w.r, w.x, 0); Store(w, t, w.bx, result)
+  END
+RETURN End(w)
+END Derivative;
+
+(** What stands at this power of the variable: a polynomial in the other variables. *)
+PROCEDURE Coefficient*(a: Polynomial; name: STRING; power: INTEGER; VAR result: Polynomial): INTEGER;
+VAR w: Work; zero: Polynomial; t: Sparse.Term; limits: Limits;
+BEGIN
+  Defaults(limits);
+  IF ~Packed.IsName(name) THEN w.status := Syntax
+  ELSIF Begin(w, a, zero, name, limits) THEN t := Sparse.Coefficient(w.r, w.x, 0, power); Store(w, t, w.bx, result)
+  END
+RETURN End(w)
+END Coefficient;
+
+(** The same as Discriminant, within limits. *)
+PROCEDURE DiscriminantWithin*(a: Polynomial; name: STRING; limits: Limits; VAR result: Polynomial): INTEGER;
+VAR first, prime, new: Polynomial; status, n: INTEGER;
+BEGIN
+  n := Degree(a, name); status := WrongVariables;
+  IF n > 0 THEN
+    status := Coefficient(a, name, n, first); IF status = Ok THEN status := Derivative(a, name, prime) END;
+    IF status = Ok THEN status := ResultantWithin(a, prime, name, limits, new) END; IF status = Ok THEN status := Divide(new, first, new) END;
+    IF (status = Ok) & (n MOD 4 >= 2) THEN status := Negate(new, new) END; IF status = Ok THEN result := new END  (* LIMITS.md#facts-of-mathematics *)
+  END
+RETURN status
+END DiscriminantWithin;
+
+(** (-1)^(n (n - 1) / 2) resultant(a, a') / c for the first coefficient c and the
+    degree n by the variable, which must occur: b^2 - 4 a c for a x^2 + b x + c.
+    It is 0 only if a has a square with the variable as a factor.
+    The limits are those of Defaults. *)
+PROCEDURE Discriminant*(a: Polynomial; name: STRING; VAR result: Polynomial): INTEGER;
+VAR limits: Limits;
+BEGIN Defaults(limits)
+RETURN DiscriminantWithin(a, name, limits, result)
+END Discriminant;
+
+(** Put the polynomial b in place of the variable. *)
+PROCEDURE Substitute*(a: Polynomial; name: STRING; b: Polynomial; VAR result: Polynomial): INTEGER;
+VAR w: Work; t, c, d: Sparse.Term; limits: Limits; scale: Cell.Number; degree, power, next: INTEGER;
+BEGIN
+  Defaults(limits);
+  IF ~Packed.IsName(name) THEN w.status := Syntax
+  ELSIF Begin(w, a, b, name, limits) THEN              (* Horner's rule, times the powers of the number below b *)
+    degree := Sparse.Degree(w.x, 0); power := degree; t := Sparse.Coefficient(w.r, w.x, 0, power);
+    WHILE (power > 0) & (w.r.stop = 0) DO
+      next := Sparse.NextPower(w.x, 0, power); IF next < 0 THEN next := 0 END;
+      d := Sparse.Power(w.r, w.y, power - next); Sparse.MultiplyBy(w.r, t, d); Sparse.Free(w.r, d); power := next;
+      c := Sparse.Coefficient(w.r, w.x, 0, power); Sparse.PowerOf(w.r, w.by, degree - power, scale); Sparse.Grow(w.r, c, scale); Sparse.Join(w.r, t, c)
+    END;
+    Sparse.PowerOf(w.r, w.by, degree, scale); Cell.Multiply(scale, w.bx, scale); Store(w, t, scale, result)
+  END
+RETURN End(w)
+END Substitute;
+
+(* ---- Lists of polynomials ---- *)
+
+(** No polynomials any more. *)
+PROCEDURE Clear*(VAR list: List);
+VAR empty: List;
+BEGIN list := empty
+END Clear;
+
+(** One more polynomial at the end. *)
+PROCEDURE AddTo*(VAR list: List; p: Polynomial);
+BEGIN Packed.AddTo(list, p)
+END AddTo;
+
+(** The number of polynomials. *)
+PROCEDURE Count*(list: List): INTEGER;
+RETURN Lists.Count(list.starts)
+END Count;
+
+(** The polynomial at this position, from 0 to Count - 1. Another one stops the program. *)
+PROCEDURE Get*(list: List; index: INTEGER; VAR p: Polynomial);
+BEGIN Packed.Get(list, index, p)
+END Get;
+
+(* ---- Text ---- *)
+
+PROCEDURE Give(VAR text: STRING): STRING;              (* the only reference, so + can extend it in place *)
+VAR result: STRING;
+BEGIN result := text; text := ""
+RETURN result
+END Give;
+
+(** As "x^2 y - 2/3 x + 1", the highest powers of the first variable first. Parse
+    makes an equal polynomial of it. *)
+PROCEDURE Format*(p: Polynomial): STRING;
+VAR reader: Packed.Reader; text, part, bar: STRING; names: ARRAY Sparse.Near OF STRING; more: POINTER TO RECORD at: ARRAY MaxVariables OF STRING END; i, power, start: INTEGER; name: STRING; minus, first: BOOLEAN; x, y: Rational.Number; over, under: B.Integer; below: Cell.Number;
+BEGIN
+  text := ""; first := TRUE; more := NIL; IF p.variables > LEN(names) THEN NEW(more); ASSERT(more # NIL) END; start := 0;
+  FOR i := 0 TO p.variables - 1 DO name := Packed.NameFrom(p.names, start); IF more = NIL THEN names[i] := name ELSE more.at[i] := name END END; Packed.Below(p, below); Cell.ToBig(below, under); Packed.Open(p, reader); Rational.FromInteger(1, y);
+  WHILE Packed.Next(reader) DO
+    Cell.ToBig(reader.c, over); minus := B.Sign(over) < 0; B.Abs(over, over); ASSERT(Rational.FromFraction(over, under, x) = Rational.Ok);
+    IF first THEN IF minus THEN text := "-" END ELSIF minus THEN text := Give(text) + " - " ELSE text := Give(text) + " + " END; first := FALSE;
+    part := ""; bar := ""; IF ~Rational.Equal(x, y) THEN part := Rational.Format(x); bar := " " END;
+    WHILE Packed.NextPower(reader, i, power) DO
+      IF more = NIL THEN name := names[i] ELSE name := more.at[i] END; part := part + (bar + name); bar := " "; IF power > 1 THEN part := part + ("^" + Text.FromInt(power)) END
+    END;
+    IF LEN(part) = 0 THEN part := "1" END; text := Give(text) + part
+  END;
+  IF first THEN text := "0" END; IF more # NIL THEN FREE(more) END
+RETURN text
+END Format;
+
+(** The same as Parse, within limits. *)
+PROCEDURE ParseWithin*(text: STRING; limits: Limits; VAR p: Polynomial; VAR errorAt: INTEGER): INTEGER;  (* LIMITS.md#pages-of-a-table *)
+VAR w: Work; at, i, here, depth: INTEGER; top: Frames;               (* the last of depth frames is top.at[here] *) c: CHAR; all: Value; name: STRING;
+    stack: Parts; held: INTEGER;                       (* the older parts of all sums that are open. The last is stack.at[held]. *)
+
+  PROCEDURE IsDigit(c: CHAR): BOOLEAN;
+  RETURN (c >= "0") & (c <= "9")
+  END IsDigit;
+
+  PROCEDURE IsLetter(c: CHAR): BOOLEAN;
+  RETURN (c >= "a") & (c <= "z") OR (c >= "A") & (c <= "Z")
+  END IsLetter;
+
+  PROCEDURE Look;                                      (* c := the next character that is not a space *)
+  BEGIN
+    c := 0X; WHILE (at < LEN(text)) & (c = 0X) DO c := text[at]; IF (c = " ") OR (c = 09X) OR (c = 0AX) OR (c = 0DX) THEN c := 0X; INC(at) ELSIF c = 0X THEN c := 1X END END
+  END Look;
+
+  PROCEDURE Fail(status: INTEGER);
+  BEGIN IF w.status = Ok THEN w.status := status; errorAt := at END
+  END Fail;
+
+  PROCEDURE Good(): BOOLEAN;
+  BEGIN IF (w.status = Ok) & (w.r.stop # 0) THEN Fail(Packed.Status(w.r)) END
+  RETURN w.status = Ok
+  END Good;
+
+  PROCEDURE ReadName(VAR name: STRING);
+  VAR start: INTEGER;
+  BEGIN start := at; WHILE (at < LEN(text)) & (IsLetter(text[at]) OR IsDigit(text[at]) OR (text[at] = "_")) DO INC(at) END; ASSERT(Text.Substr(text, start, at - start, name))
+  END ReadName;
+
+  (* Append the digits to the number. *)
+  PROCEDURE Digits(VAR value: Cell.Number; VAR count: INTEGER);
+  VAR start: INTEGER; part: STRING; x: B.Integer; next, ten: Cell.Number;
+  BEGIN
+    start := at; WHILE (at < LEN(text)) & IsDigit(text[ORD(at < LEN(text)) * at]) DO INC(at) END; count := at - start; Modular.Spend(w.r, count); IF Notation.IsPowerOfTen(text, at) THEN Fail(Syntax) END;
+    IF Good() THEN
+      ASSERT(Text.Substr(text, start, count, part)); ASSERT(B.Parse(part, x) = B.Ok); Cell.FromBig(x, next); Modular.Spend(w.r, Cell.Weight(next));
+      IF Cell.Sign(value) # 0 THEN Cell.FromInteger(10, ten); Sparse.PowerOf(w.r, ten, count, ten); Cell.Multiply(value, ten, value); Cell.Add(value, next, next); Modular.Spend(w.r, Cell.Weight(next)) END;
+      value := next
+    END
+  END Digits;
+
+    PROCEDURE Push;                                      (* the frames count as terms, so limits.terms bounds them too *)
+  VAR new: Frames;
+  BEGIN
+    Modular.Spend(w.r, 10); INC(depth); INC(here);
+    IF here = 8 THEN
+      IF top.above = NIL THEN
+        IF w.r.stop = 0 THEN IF w.r.terms < 8 THEN w.r.stop := Modular.OutOfTerms ELSE NEW(new); IF new = NIL THEN w.r.stop := Modular.OutOfMemory ELSE DEC(w.r.terms, 8); new.up := top; top.above := new END END END
+      END;
+      IF top.above = NIL THEN DEC(here); DEC(depth) ELSE top := top.above; here := 0 END
+    END;
+    IF Good() THEN top.at[here].start := at; top.at[here].plus := 0X; top.at[here].times := 0X END
+  END Push;
+
+  (* The last part goes onto the stack. *)
+  PROCEDURE Keep(VAR f: Frame);
+  VAR new: Parts;
+  BEGIN
+    new := stack;
+    IF (stack = NIL) OR (held = 7) THEN
+      IF stack # NIL THEN new := stack.above END;
+      IF new = NIL THEN
+        IF w.r.terms < 8 THEN w.r.stop := Modular.OutOfTerms
+        ELSE NEW(new); IF new = NIL THEN w.r.stop := Modular.OutOfMemory ELSE DEC(w.r.terms, 8); new.up := stack; new.above := NIL; IF stack # NIL THEN stack.above := new END END
+        END
+      END;
+      IF new # NIL THEN stack := new; held := -1 END
+    END;
+    IF new # NIL THEN INC(held); stack.at[held] := f.last; f.last.sum.t := NIL; f.last.count := 0; INC(f.older) END
+  END Keep;
+
+  (* Sum := sum + other, which is used up. *)
+  PROCEDURE Unite(VAR sum, other: Value);
+  VAR common, own, factor: Cell.Number;
+  BEGIN
+    IF Cell.Order(sum.below, other.below) # 0 THEN                     (* over the least common multiple *)
+      Modular.Spend(w.r, Cell.CommonWeight(sum.below, other.below)); Cell.GCD(sum.below, other.below, common); Cell.Divide(other.below, common, own); Cell.Divide(sum.below, common, factor);
+      Sparse.Grow(w.r, sum.t, own); Sparse.Grow(w.r, other.t, factor); Cell.Multiply(sum.below, own, sum.below)
+    END;
+    Sparse.Join(w.r, sum.t, other.t); other.t := NIL
+  END Unite;
+
+  (* The last part and the one before it become one. *)
+  PROCEDURE Fold(VAR f: Frame);
+  BEGIN
+    Unite(f.last.sum, stack.at[held].sum); INC(f.last.count, stack.at[held].count); DEC(f.older);
+    DEC(held); IF (held < 0) & (stack.up # NIL) THEN stack := stack.up; held := 7 END
+  END Fold;
+
+  (* The whole sum, which leaves none. *)
+  PROCEDURE Collect(VAR f: Frame; VAR sum: Value);
+  BEGIN WHILE f.older > 0 DO Fold(f) END; sum := f.last.sum; f.last.sum.t := NIL; f.last.count := 0
+  END Collect;
+
+  PROCEDURE Pop;
+  VAR value: Value;
+  BEGIN Collect(top.at[here], value); Sparse.Free(w.r, value.t); Sparse.Free(w.r, top.at[here].product.t); DEC(depth); DEC(here); IF (here < 0) & (depth > 0) THEN top := top.up; here := 7 END
+  END Pop;
+
+  (* A number or a variable. *)
+  PROCEDURE Atom(VAR value: Value);
+  VAR number: Cell.Number; count: INTEGER; name: STRING;
+  BEGIN
+    Cell.FromInteger(1, value.below);
+    IF IsDigit(c) THEN
+      Cell.FromInteger(0, number); Digits(number, count);
+      IF (at + 1 < LEN(text)) & (text[ORD(at < LEN(text)) * at] = ".") THEN
+        INC(at); IF IsDigit(text[at]) THEN Digits(number, count); Cell.FromInteger(10, value.below); Sparse.PowerOf(w.r, value.below, count, value.below) ELSE Fail(Syntax) END
+      END;
+      value.t := Sparse.FromCell(w.r, number)
+    ELSIF IsLetter(c) THEN ReadName(name); value.t := Sparse.FromInteger(w.r, 1); IF value.t # NIL THEN Sparse.SetPower(w.r, value.t, Packed.Find(w.ring, name), 1) END
+    ELSE Fail(Syntax)
+    END
+  END Atom;
+
+  (* What may stand behind an operand: ^ and a number. *)
+  PROCEDURE Raise(VAR value: Value);
+  VAR number: Cell.Number; exponent, count: INTEGER; t: Sparse.Term;
+  BEGIN
+    Look;
+    IF c = "^" THEN
+      INC(at); Look;
+      IF IsDigit(c) THEN
+          Cell.FromInteger(0, number); Digits(number, count);
+          IF ~Cell.ToInteger(number, exponent) THEN Fail(TooLarge) ELSIF exponent > MaxPower THEN Fail(TooLarge)
+          ELSE t := Sparse.Power(w.r, value.t, exponent); Sparse.Free(w.r, value.t); value.t := t; Sparse.PowerOf(w.r, value.below, exponent, value.below)
+          END;
+          Look; IF c = "^" THEN Fail(Syntax) END
+      ELSE Fail(Syntax)
+      END
+    END
+  END Raise;
+
+  (* The product read so far, and one factor more. *)
+  PROCEDURE Multiply(VAR product, next: Value);
+  VAR content: Cell.Number; t: Sparse.Term;
+  BEGIN
+    IF top.at[here].times = 0X THEN product := next; next.t := NIL
+    ELSIF top.at[here].times # "/" THEN Sparse.MultiplyBy(w.r, product.t, next.t); Cell.Multiply(product.below, next.below, product.below)
+    ELSIF next.t = NIL THEN at := top.at[here].start; Fail(DivideByZero)
+    ELSE
+      TakeContent(w, next.t, content);
+      IF Sparse.Divide(w.r, product.t, next.t, t) THEN Sparse.Free(w.r, product.t); product.t := t; Sparse.Grow(w.r, t, next.below); Cell.Multiply(product.below, content, product.below)
+      ELSIF Good() THEN at := top.at[here].start; Fail(NotDivisible)
+      END
+    END;
+    Sparse.Free(w.r, next.t)
+  END Multiply;
+
+  PROCEDURE IsLarger(f: Frame): BOOLEAN;               (* the part before the last has more products *)
+  RETURN stack.at[held].count > f.last.count
+  END IsLarger;
+
+  (* The product read so far goes into the sum. *)
+  PROCEDURE AddUp(VAR f: Frame);
+  BEGIN
+    IF f.plus = "-" THEN Sparse.Negate(f.product.t) END;
+    IF f.last.count = 1 THEN Unite(f.last.sum, f.product); f.last.count := 2; WHILE (f.older > 0) & (w.r.stop = 0) & ~IsLarger(f) DO Fold(f) END  (* LIMITS.md#counts-of-the-method *)
+    ELSE
+      IF f.last.count > 0 THEN Keep(f) END;
+      IF f.last.count = 0 THEN f.last.sum := f.product; f.last.count := 1; f.product.t := NIL ELSE Sparse.Free(w.r, f.product.t) END
+    END
+  END AddUp;
+
+  (* Each open parenthesis has a frame on the heap, so there can be as many inside each other as limits.terms allows. *)
+  PROCEDURE Sum(VAR value: Value);
+  VAR x: Value; minus, complete, done: BOOLEAN; above: Frames; up: Parts;
+  BEGIN
+    x.t := NIL; done := FALSE; NEW(top); here := -1; depth := 0; IF top = NIL THEN w.r.stop := Modular.OutOfMemory ELSE Push END;
+    WHILE ~done & Good() DO                            (* an operand begins here *)
+      minus := FALSE; Look; WHILE (c = "-") OR (c = "+") DO minus := minus # (c = "-"); INC(at); Look END; top.at[here].minus := minus; complete := FALSE;
+      IF c = "(" THEN INC(at); Push ELSE Atom(x); complete := TRUE END;
+      WHILE complete & Good() DO                       (* and x is all of it, but for a power *)
+        Raise(x); IF top.at[here].minus THEN Sparse.Negate(x.t) END; complete := FALSE;
+        IF Good() THEN Multiply(top.at[here].product, x) END;
+        IF Good() THEN
+          Look;
+          IF (c = "*") OR (c = "/") OR (c = "(") OR IsLetter(c) OR IsDigit(c) THEN top.at[here].times := c; IF (c = "*") OR (c = "/") THEN INC(at) END; top.at[here].start := at
+          ELSE
+            AddUp(top.at[here]);
+            IF Good() THEN
+              IF (c = "+") OR (c = "-") THEN top.at[here].plus := c; top.at[here].times := 0X; INC(at)
+              ELSIF depth = 1 THEN done := TRUE
+              ELSIF c = ")" THEN INC(at); Collect(top.at[here], x); Pop; complete := TRUE
+              ELSE Fail(Syntax)
+              END
+            END
+          END
+        END
+      END
+    END;
+    IF done THEN Collect(top.at[here], value) END; Sparse.Free(w.r, x.t);
+    WHILE depth > 0 DO Pop END;
+    WHILE top # NIL DO above := top.above; FREE(top); IF above # NIL THEN INC(w.r.terms, 8) END; top := above END;
+    IF stack # NIL THEN WHILE stack.above # NIL DO stack := stack.above END END;
+    WHILE stack # NIL DO up := stack.up; FREE(stack); INC(w.r.terms, 8); stack := up END
+  END Sum;
+
+BEGIN
+  errorAt := -1; at := 0; top := NIL; stack := NIL; held := -1; all.t := NIL;
+  WHILE (at < LEN(text)) & (w.status = Ok) DO          (* first the names *)
+    IF IsLetter(text[at]) THEN i := at; ReadName(name); IF ~Packed.Include(w.ring, name) THEN at := i; Fail(TooLarge) END
+    ELSIF IsDigit(text[at]) THEN INC(at)
+    ELSE INC(at)
+    END
+  END;
+  IF w.status = Ok THEN
+    at := 0; Packed.Start(w.ring, limits, w.r); Sum(all); Look; IF Good() & (at < LEN(text)) THEN Fail(Syntax) END;
+    Store(w, all.t, all.below, p); IF Good() THEN END
+  END
+RETURN End(w)
+END ParseWithin;
+
+(** Read a polynomial. It is written with + - * / ^ and parentheses. Factors may
+    also just stand side by side, as in 2 x (y + 1), so xy is one variable and
+    x y are two. / binds as *, so 1/2 x is half of x, and what is above it must
+    be divisible by what is below it. A power is a whole number. When the status
+    is not Ok, errorAt is the position in the text where reading stopped.
+    The limits are those of Defaults. *)
+PROCEDURE Parse*(text: STRING; VAR p: Polynomial; VAR errorAt: INTEGER): INTEGER;
+VAR limits: Limits;
+BEGIN Defaults(limits)
+RETURN ParseWithin(text, limits, p, errorAt)
+END Parse;
+END Numbers.Algebra.

@@ -1,0 +1,155 @@
+MODULE Numbers.Internal.Words;
+(* Internal to @oberon/math: 64-bit words kept in a BYTES value, and the bits
+   of one word. Words past the end of the value read as zero. *)
+IMPORT Managed := Bytes.Managed;
+
+CONST
+  Odd = 5555555555555555H; Pairs = 3333333333333333H; Nibbles = 0F0F0F0F0F0F0F0FH;
+
+TYPE
+  (* Collects words, first word first. *)
+  Builder* = RECORD data: BYTES; block: ARRAY 512 OF BYTE; used: INTEGER END;  (* LIMITS.md#blocks-of-text-and-bytes *)
+
+(* ---- One word ---- *)
+
+PROCEDURE Ones(half: INTEGER): INTEGER;          (* 0 <= half < 2 to the 32nd *)
+BEGIN
+  half := half - ORD(BITS(ASR(half, 1)) * BITS(Odd));
+  half := ORD(BITS(half) * BITS(Pairs)) + ORD(BITS(ASR(half, 2)) * BITS(Pairs));
+  half := ORD(BITS(half + ASR(half, 4)) * BITS(Nibbles));
+  half := half + ASR(half, 8); half := half + ASR(half, 16)
+RETURN half MOD 64
+END Ones;
+
+PROCEDURE Members*(s: SET): INTEGER;
+VAR x: INTEGER;
+BEGIN x := ORD(s)
+RETURN Ones(ORD(BITS(x) * {0..31})) + Ones(ORD(BITS(ASR(x, 32)) * {0..31}))
+END Members;
+
+(* The least member. The set must not be empty. *)
+PROCEDURE Lowest*(s: SET): INTEGER;
+VAR at: INTEGER;
+BEGIN
+  ASSERT(s # {}); at := 0;
+  IF s * {0..31} = {} THEN at := 32 END;
+  IF s * {at..at + 15} = {} THEN INC(at, 16) END;
+  IF s * {at..at + 7} = {} THEN INC(at, 8) END;
+  WHILE ~(at IN s) DO INC(at) END
+RETURN at
+END Lowest;
+
+(* The greatest member. The set must not be empty. *)
+PROCEDURE Highest*(s: SET): INTEGER;
+VAR at: INTEGER;
+BEGIN
+  ASSERT(s # {}); at := 63;
+  IF s * {32..63} = {} THEN at := 31 END;
+  IF s * {at - 15..at} = {} THEN DEC(at, 16) END;
+  IF s * {at - 7..at} = {} THEN DEC(at, 8) END;
+  WHILE ~(at IN s) DO DEC(at) END
+RETURN at
+END Highest;
+
+(* ---- Words in arrays and values, least significant byte first ---- *)
+
+PROCEDURE Encode*(VAR a: ARRAY OF BYTE; at, value: INTEGER);
+VAR i: INTEGER;
+BEGIN FOR i := at TO at + 7 DO a[i] := value MOD 256; value := ASR(value, 8) END
+END Encode;
+
+PROCEDURE Decode*(a: ARRAY OF BYTE; at: INTEGER): INTEGER;
+VAR i, value: INTEGER;
+BEGIN
+  value := 0;
+  FOR i := at + 7 TO at BY -1 DO value := ORD(BITS(LSL(value, 8)) + BITS(a[i])) END
+RETURN value
+END Decode;
+
+PROCEDURE Count*(data: BYTES): INTEGER;
+RETURN LEN(data) DIV 8
+END Count;
+
+PROCEDURE Get*(data: BYTES; i: INTEGER): INTEGER;
+VAR k, value: INTEGER;
+BEGIN
+  value := 0; i := 8 * i;
+  IF i < LEN(data) THEN
+    FOR k := i + 7 TO i BY -1 DO value := ORD(BITS(LSL(value, 8)) + BITS(data[k])) END
+  END
+RETURN value
+END Get;
+
+(* Give up the only reference, so + can extend the value in place. *)
+PROCEDURE Give(VAR data: BYTES): BYTES;
+VAR result, empty: BYTES;
+BEGIN result := data; data := empty
+RETURN result
+END Give;
+
+PROCEDURE Spill(VAR b: Builder);
+VAR part: BYTES;
+BEGIN IF b.used = LEN(b.block) THEN part := BYTES(b.block) ELSE ASSERT(Managed.Freeze(b.block, b.used, part) = Managed.Ok) END; b.data := Give(b.data) + part; b.used := 0
+END Spill;
+
+PROCEDURE Put*(VAR b: Builder; value: INTEGER);
+BEGIN
+  IF b.used + 8 > LEN(b.block) THEN Spill(b) END;  (* LIMITS.md#whole-numbers-in-64-bits *)
+  Encode(b.block, b.used, value); INC(b.used, 8)
+END Put;
+
+(* The last so many bytes of value. Finish then counts bytes and not words. *)
+PROCEDURE PutDigits*(VAR b: Builder; value, digits: INTEGER);
+BEGIN
+  IF b.used + digits > LEN(b.block) THEN Spill(b) END;
+  WHILE digits > 0 DO b.block[b.used] := value MOD 256; value := value DIV 256; INC(b.used); DEC(digits) END
+END PutDigits;
+
+(* The words collected so far. The builder is empty afterwards. *)
+PROCEDURE Finish*(VAR b: Builder): BYTES;
+VAR rest: BYTES;
+BEGIN ASSERT(Managed.Freeze(b.block, b.used, rest) = Managed.Ok); b.used := 0
+RETURN Give(b.data) + rest
+END Finish;
+
+(* The array must be new, so that it is zero past the data. *)
+PROCEDURE Patched(VAR new: ARRAY OF BYTE; data: BYTES; at, value: INTEGER): BYTES;
+BEGIN new := data; Encode(new, at, value)
+RETURN BYTES(new)
+END Patched;
+
+PROCEDURE Small(data: BYTES; at, value: INTEGER): BYTES;
+VAR new: ARRAY 64 OF BYTE;  (* LIMITS.md#sizes-of-working-arrays *)
+RETURN Patched(new, data, at, value)
+END Small;
+
+PROCEDURE Medium(data: BYTES; at, value: INTEGER): BYTES;
+VAR new: ARRAY 512 OF BYTE;  (* LIMITS.md#sizes-of-working-arrays *)
+RETURN Patched(new, data, at, value)
+END Medium;
+
+PROCEDURE Page(data: BYTES; at, value: INTEGER): BYTES;
+VAR new: ARRAY 4096 OF BYTE;  (* LIMITS.md#sizes-of-working-arrays *)
+RETURN Patched(new, data, at, value)
+END Page;
+
+PROCEDURE Large(data: BYTES; at, value: INTEGER): BYTES;
+VAR new: ARRAY 32768 OF BYTE;  (* LIMITS.md#sizes-of-working-arrays *)
+RETURN Patched(new, data, at, value)
+END Large;
+
+(* Replace word i, below 4096. The value grows when it has to, to 64, 512, 4096
+   or 32768 bytes. The time is proportional to the size, because
+   a BYTES cannot change in place. *)
+PROCEDURE Replace*(VAR data: BYTES; i, value: INTEGER);
+VAR size: INTEGER;
+BEGIN
+  size := LEN(data); IF size < 8 * (i + 1) THEN size := 8 * (i + 1) END;  (* LIMITS.md#whole-numbers-in-64-bits *)
+  IF Get(data, i) = value THEN                              (* nothing to do *)
+  ELSIF size <= 64 THEN data := Small(data, 8 * i, value)
+  ELSIF size <= 512 THEN data := Medium(data, 8 * i, value)
+  ELSIF size <= 4096 THEN data := Page(data, 8 * i, value)
+  ELSE ASSERT(size <= 32768); data := Large(data, 8 * i, value)  (* LIMITS.md#sizes-of-working-arrays *)
+  END
+END Replace;
+END Numbers.Internal.Words.

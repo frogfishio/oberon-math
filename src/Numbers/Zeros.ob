@@ -1,0 +1,243 @@
+(** Zeros of a function of one variable.
+
+   The function must have different signs at the two ends of a range. The range
+   is then made smaller until its ends are neighbouring REALs, with the sign
+   change still between them. So there is no tolerance to choose, and the error
+   of a zero is the distance of two neighbours.
+
+   What is proved is a change of sign in the numbers that the function returned.
+   That is a zero if the function is continuous and its rounding small. *)
+MODULE Numbers.Zeros;
+IMPORT SYSTEM, Math, M := Numbers.Matrix, F := Numbers.Functions;
+
+CONST
+  (** The zero lies between two neighbouring REALs, with the sign change between them. *)
+  Ok* = M.Ok;
+  (** Widen: the two ends are equal. *)
+  InvalidRange* = M.InvalidRange;
+  (** The function returned a NaN, or an end is not finite. *)
+  NotFinite* = M.NotFinite;
+  (** The sign changes at a jump or a pole, or on a slope too steep for REALs to show a zero. *)
+  NotSettled* = M.NotSettled;
+  (** The function has the same sign at both ends. There may be no zero between them, or an even number, or one where it only touches 0.
+      `Widen` can look for a longer range. *)
+  SameSign* = M.SameSign;
+
+  Top = -9223372036854775807 - 1;       (* the place of -0.0 before it is turned *)
+  Far = 17592186044416;                 (* 2^44 *)  (* LIMITS.md#jump-or-zero *)
+
+TYPE
+  (** A zero lies within error of value, and there the function has the value rest. calls counts the calls of the function. *)
+  Zero* = RECORD value*, error*, rest*: REAL; calls*: INTEGER END;
+
+  (** A function with its derivative: set y to the value and slope to the derivative at x. *)
+  Slope* = PROCEDURE(x: REAL; VAR y, slope: REAL);
+  (** The same with a context. Numbers.Functions shows how one is made. *)
+  SlopeWith* = PROCEDURE(x: REAL; VAR y, slope: REAL; VAR c: F.Context);
+  PlainSlope = RECORD (F.Context) f: Slope END;
+
+  (* The ends of a range, with the values there. a is the end with the smaller one. *)
+  Range = RECORD a, b, fa, fb: REAL; calls: INTEGER END;
+
+(* The number of a REAL if all are counted in order. *)
+PROCEDURE Place(x: REAL): INTEGER;
+VAR n: INTEGER;
+BEGIN n := SYSTEM.VAL(INTEGER, SYSTEM.VAL(UINT64, x)); IF n < 0 THEN n := Top - n END
+RETURN n
+END Place;
+
+PROCEDURE FromPlace(n: INTEGER): REAL;
+BEGIN IF n < 0 THEN n := Top - n END
+RETURN SYSTEM.VAL(REAL, SYSTEM.VAL(UINT64, n))
+END FromPlace;
+
+(* Put y = f(x), for x inside of the range, in the place of the end with the same sign. *)
+PROCEDURE Narrow(VAR r: Range; x, y: REAL);
+VAR t: REAL;
+BEGIN
+  IF (y < 0.0) = (r.fa < 0.0) THEN r.a := x; r.fa := y ELSE r.b := x; r.fb := y END;
+  IF ABS(r.fb) < ABS(r.fa) THEN t := r.a; r.a := r.b; r.b := t; t := r.fa; r.fa := r.fb; r.fb := t END
+END Narrow;
+
+(* The place where the straight line, or the inverse parabola through a third
+   point, crosses zero. *)
+PROCEDURE Cross(r: Range; c, fc: REAL): REAL;
+VAR p, q, s: REAL;
+BEGIN
+  IF (fc # r.fa) & (fc # r.fb) THEN
+    s := r.a * r.fb * fc / ((r.fa - r.fb) * (r.fa - fc)); p := r.b * r.fa * fc / ((r.fb - r.fa) * (r.fb - fc));
+    q := c * r.fa * r.fb / ((fc - r.fa) * (fc - r.fb)); s := s + p + q
+  ELSE s := r.a - r.fa * (r.b - r.a) / (r.fb - r.fa)
+  END
+RETURN s
+END Cross;
+
+PROCEDURE Search(f: F.FunctionWith; g: SlopeWith; newton: BOOLEAN; VAR context: F.Context; from, to: REAL; VAR zero: Zero): INTEGER;
+VAR r: Range; z: Zero; status, k, low, high, way, width, goal, wait: INTEGER; c, fc, slope, slopeAtA, x, y: REAL; middle: BOOLEAN;
+
+  PROCEDURE Value(x: REAL): REAL;
+  VAR y: REAL;
+  BEGIN INC(r.calls); IF newton THEN g(x, y, slope, context) ELSE y := f(x, context) END; IF y # y THEN status := NotFinite END
+  RETURN y
+  END Value;
+
+  PROCEDURE Enter(x, y: REAL);
+  BEGIN
+    c := r.a; fc := r.fa; IF (y < 0.0) # (r.fa < 0.0) THEN c := r.b; fc := r.fb END;                  (* the point that is replaced *)
+    Narrow(r, x, y); IF r.a = x THEN slopeAtA := slope END
+  END Enter;
+
+  (* How far the function stays 0 from x towards an end, in twice as long steps.
+     x and the end are not on different sides of 0. y is its value there. *)
+  PROCEDURE Leg(x, end: REAL; VAR y: REAL): REAL;
+  VAR step, k, stop: INTEGER; reach: REAL;
+  BEGIN
+    k := Place(x); stop := Place(end); step := 1; reach := x; y := 0.0;
+    WHILE (y = 0.0) & (k # stop) & (status = Ok) DO
+      IF step >= ABS(stop - k) THEN k := stop ELSIF stop > k THEN INC(k, step) ELSE DEC(k, step) END;
+      step := 2 * step; reach := FromPlace(k); y := Value(reach)
+    END
+  RETURN ABS(reach - x)
+  END Leg;
+
+  PROCEDURE Flat(x, end: REAL): REAL;
+  VAR y, d: REAL;
+  BEGIN
+    IF (x < 0.0) & (end > 0.0) OR (x > 0.0) & (end < 0.0) THEN d := Leg(x, 0.0, y); IF y = 0.0 THEN d := d + Leg(0.0, end, y) END
+    ELSE d := Leg(x, end, y)
+    END
+  RETURN d
+  END Flat;
+
+  (* Next to a jump or a pole the function is not much smaller than a good way
+     off, here 2^44 places or x / 256. *)
+  PROCEDURE Jumps(x, y, end: REAL): BOOLEAN;
+  VAR k, stop: INTEGER; v: REAL; jump: BOOLEAN;
+  BEGIN
+    k := Place(x); stop := Place(end); jump := FALSE; IF (k < 0) & (stop > 0) OR (k > 0) & (stop < 0) THEN stop := 0 END;
+    IF k # stop THEN
+      IF stop - k > Far THEN stop := k + Far ELSIF k - stop > Far THEN stop := k - Far END;
+      v := Value(FromPlace(stop)); jump := ((v < 0.0) = (y < 0.0)) & (ABS(y) >= ABS(v) / 1024.0)  (* LIMITS.md#jump-or-zero *)
+    END
+  RETURN jump
+  END Jumps;
+
+BEGIN
+  status := Ok; r.calls := 0;
+  IF ~Math.IsFinite(from) OR ~Math.IsFinite(to) THEN status := NotFinite
+  ELSE
+    r.a := from; r.b := to; r.fb := Value(to); r.fa := Value(from); slopeAtA := slope; c := to; fc := r.fb;
+    IF status = Ok THEN
+      IF (r.fa # 0.0) & (r.fb # 0.0) & ((r.fa < 0.0) = (r.fb < 0.0)) THEN status := SameSign
+      ELSIF r.fb = 0.0 THEN r.a := to; r.fa := 0.0; r.b := from
+      ELSIF (r.fa # 0.0) & ((from < 0.0) # (to < 0.0)) & (from # 0.0) & (to # 0.0) THEN                (* keep to one side of 0 *)
+        y := Value(0.0); IF y = 0.0 THEN r.a := 0.0; r.fa := 0.0 ELSIF status = Ok THEN Enter(0.0, y) END
+      END
+    END;
+    low := Place(r.a); high := Place(r.b); wait := 0; middle := FALSE; width := 2; goal := 0;  (* LIMITS.md#counts-of-the-method *)
+    WHILE (status = Ok) & (r.fa # 0.0) & (width > 1) DO
+      low := Place(r.a); high := Place(r.b); width := ABS(high - low); way := 1; IF high < low THEN way := -1 END;
+      IF width > 1 THEN
+        IF newton THEN x := r.a - r.fa / slopeAtA ELSE x := Cross(r, c, fc) END;
+        (* A little beyond the zero, so that the other end comes near as well *)
+        k := low; IF Math.IsFinite(x) & ((x < 0.0) = (r.a + r.b < 0.0)) THEN k := Place(x); k := k + way * (1 + ABS(k - low) DIV 1024) END;
+        IF wait = 0 THEN goal := width DIV 2 END; INC(wait);
+        IF (wait > 3) & (width > goal) OR ((k - low) * way <= 0) OR ((high - k) * way <= 0) THEN  (* LIMITS.md#turns-before-a-range-is-halved *)
+          (* Halve the range, by numbers and by places in turn *)
+          middle := ~middle; k := low + (high - low) DIV 2; x := 0.5 * r.a + 0.5 * r.b;
+          IF middle & ((Place(x) - low) * way > 0) & ((high - Place(x)) * way > 0) THEN k := Place(x) END
+        END;
+        IF wait > 3 THEN wait := 0 END;  (* LIMITS.md#turns-before-a-range-is-halved *)
+        x := FromPlace(k); y := Value(x);
+        IF status # Ok THEN (* over *) ELSIF y = 0.0 THEN r.a := x; r.fa := 0.0 ELSE Enter(x, y) END
+      END
+    END;
+    IF status = Ok THEN
+      z.value := r.a; z.rest := r.fa;
+      IF r.fa = 0.0 THEN z.error := Flat(r.a, from); x := Flat(r.a, to); IF x > z.error THEN z.error := x END
+      ELSE
+        z.error := ABS(r.b - r.a);
+        x := from; y := to; IF (Place(from) < Place(to)) # (low < high) THEN x := to; y := from END;    (* the ends on the sides of a and b *)
+        IF Jumps(r.a, r.fa, x) OR Jumps(r.b, r.fb, y) THEN status := NotSettled END
+      END;
+      z.calls := r.calls; IF status = Ok THEN zero := z END
+    END
+  END
+RETURN status
+END Search;
+
+PROCEDURE NoSlope(x: REAL; VAR y, slope: REAL; VAR c: F.Context);
+BEGIN y := x; slope := 1.0 END NoSlope;
+
+PROCEDURE NoFunction(x: REAL; VAR c: F.Context): REAL;
+RETURN x
+END NoFunction;
+
+PROCEDURE CallSlope(x: REAL; VAR y, slope: REAL; VAR c: F.Context);
+BEGIN c(PlainSlope).f(x, y, slope) END CallSlope;
+
+(** As `Find`, for a function with a context. *)
+PROCEDURE FindWith*(f: F.FunctionWith; VAR c: F.Context; a, b: REAL; VAR zero: Zero): INTEGER;
+RETURN Search(f, NoSlope, FALSE, c, a, b, zero)
+END FindWith;
+
+(** A zero of f between a and b, in any order. f must have different signs there. There is no tolerance to choose: the range is made smaller
+    until its ends are neighbouring REALs. If there are several zeros, this is any one of them.
+
+    SameSign if f has the same sign at both ends. NotFinite if f returns a NaN or an end is not finite. NotSettled if the sign changes at a jump
+    or a pole, or on a slope too steep for REALs to show a zero. On failure zero stays as it was. *)
+PROCEDURE Find*(f: F.Function; a, b: REAL; VAR zero: Zero): INTEGER;
+VAR c: F.Plain;
+BEGIN c.f := f
+RETURN Search(F.Call, NoSlope, FALSE, c, a, b, zero)
+END Find;
+
+(** As `Newton`, for a function with a context. *)
+PROCEDURE NewtonWith*(f: SlopeWith; VAR c: F.Context; a, b: REAL; VAR zero: Zero): INTEGER;
+RETURN Search(NoFunction, f, TRUE, c, a, b, zero)
+END NewtonWith;
+
+(** As `Find`, with the derivative, by Newton's method kept inside of the range. A wrong derivative costs time but does not change the answer. *)
+PROCEDURE Newton*(f: Slope; a, b: REAL; VAR zero: Zero): INTEGER;
+VAR c: PlainSlope;
+BEGIN c.f := f
+RETURN Search(NoFunction, CallSlope, TRUE, c, a, b, zero)
+END Newton;
+
+(** As `Widen`, for a function with a context. *)
+PROCEDURE WidenWith*(VAR a, b: REAL; f: F.FunctionWith; VAR c: F.Context): INTEGER;
+VAR x, y, fx, fy, step: REAL; k, status: INTEGER;
+BEGIN
+  x := a; y := b; status := SameSign; k := 0;
+  IF ~Math.IsFinite(x) OR ~Math.IsFinite(y) THEN status := NotFinite
+  ELSIF x = y THEN status := InvalidRange
+  ELSE
+    fx := f(x, c); fy := f(y, c);
+    WHILE (status = SameSign) & (k <= 100) DO  (* LIMITS.md#widening-a-range *)
+      IF (fx # fx) OR (fy # fy) THEN status := NotFinite
+      ELSIF (fx = 0.0) OR (fy = 0.0) OR ((fx < 0.0) # (fy < 0.0)) THEN status := Ok
+      ELSE
+        step := 1.6 * (y - x); INC(k);
+        IF ABS(fx) < ABS(fy) THEN x := x - step ELSE y := y + step END;
+        IF ~Math.IsFinite(x) OR ~Math.IsFinite(y) THEN status := NotFinite                    (* f is never asked at an infinity *)
+        ELSIF ABS(fx) < ABS(fy) THEN fx := f(x, c) ELSE fy := f(y, c)
+        END
+      END
+    END
+  END;
+  IF status = Ok THEN a := x; b := y END
+RETURN status
+END WidenWith;
+
+(** Make the range from a to b longer, at the end where f is smaller, until f changes sign on it. Then call `Find`. SameSign, with a and b as
+    they were, if it does not within 100 steps. InvalidRange if a = b, NotFinite if an end is not finite or f returns a NaN.
+
+    Ok says only that f returned different signs at the two ends, or 0 at one. exp(-x) is never 0, but its REAL is from about x = 746 on, and
+    Widen stops there with Ok. The ends move in long strides, so two zeros close together, where the sign changes twice, can be passed over. *)
+PROCEDURE Widen*(VAR a, b: REAL; f: F.Function): INTEGER;
+VAR c: F.Plain;
+BEGIN c.f := f
+RETURN WidenWith(a, b, F.Call, c)
+END Widen;
+
+END Numbers.Zeros.

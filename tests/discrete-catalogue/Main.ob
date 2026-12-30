@@ -1,0 +1,206 @@
+(* All graphs without a clique of size s and an independent set of size t, up
+   to isomorphism: against trying every graph for up to 7 vertices, and against published numbers. *)
+MODULE Main;
+IMPORT Catalogue := Numbers.Catalogue, Symmetry := Numbers.Symmetry, Clique := Numbers.Clique, Graph := Numbers.Graph, Graph6 := Numbers.Graph6,
+  Bits := Numbers.BitSet, List := Numbers.List, Text;
+
+CONST Cases = (* generated *) """
+  0 1 1 1
+  0 1 2 1
+  0 1 3 1
+  0 1 4 1
+  0 1 5 1
+  0 2 2 1
+  0 2 3 1
+  0 2 4 1
+  0 2 5 1
+  0 3 3 1
+  0 3 4 1
+  0 3 5 1
+  0 4 4 1
+  0 4 5 1
+  0 5 5 1
+  1 1 1 0
+  1 1 2 0
+  1 1 3 0
+  1 1 4 0
+  1 1 5 0
+  1 2 2 1
+  1 2 3 1
+  1 2 4 1
+  1 2 5 1
+  1 3 3 1
+  1 3 4 1
+  1 3 5 1
+  1 4 4 1
+  1 4 5 1
+  1 5 5 1
+  2 1 1 0
+  2 1 2 0
+  2 1 3 0
+  2 1 4 0
+  2 1 5 0
+  2 2 2 0
+  2 2 3 1
+  2 2 4 1
+  2 2 5 1
+  2 3 3 2
+  2 3 4 2
+  2 3 5 2
+  2 4 4 2
+  2 4 5 2
+  2 5 5 2
+  3 1 1 0
+  3 1 2 0
+  3 1 3 0
+  3 1 4 0
+  3 1 5 0
+  3 2 2 0
+  3 2 3 0
+  3 2 4 1
+  3 2 5 1
+  3 3 3 2
+  3 3 4 3
+  3 3 5 3
+  3 4 4 4
+  3 4 5 4
+  3 5 5 4
+  4 1 1 0
+  4 1 2 0
+  4 1 3 0
+  4 1 4 0
+  4 1 5 0
+  4 2 2 0
+  4 2 3 0
+  4 2 4 0
+  4 2 5 1
+  4 3 3 3
+  4 3 4 6
+  4 3 5 7
+  4 4 4 9
+  4 4 5 10
+  4 5 5 11
+  5 1 1 0
+  5 1 2 0
+  5 1 3 0
+  5 1 4 0
+  5 1 5 0
+  5 2 2 0
+  5 2 3 0
+  5 2 4 0
+  5 2 5 0
+  5 3 3 1
+  5 3 4 9
+  5 3 5 13
+  5 4 4 24
+  5 4 5 28
+  5 5 5 32
+  6 1 1 0
+  6 1 2 0
+  6 1 3 0
+  6 1 4 0
+  6 1 5 0
+  6 2 2 0
+  6 2 3 0
+  6 2 4 0
+  6 2 5 0
+  6 3 3 0
+  6 3 4 15
+  6 3 5 32
+  6 4 4 84
+  6 4 5 114
+  6 5 5 144
+  7 1 1 0
+  7 1 2 0
+  7 1 3 0
+  7 1 4 0
+  7 1 5 0
+  7 2 2 0
+  7 2 3 0
+  7 2 4 0
+  7 2 5 0
+  7 3 3 0
+  7 3 4 13842
+  7 3 5 113949
+  7 4 4 923012
+  7 4 5 1452289
+  7 5 5 2028536
+  """;
+
+PROCEDURE Next(VAR scan: Text.Scanner): INTEGER;
+VAR item: STRING; value, at: INTEGER;
+BEGIN ASSERT(Text.NextField(scan, item)); ASSERT(Text.ParseInt(item, value, at) = 0)
+RETURN value
+END Next;
+
+(* Each graph keeps the conditions and is in canonical form, and no two are
+   equal. The result is the number of these graphs with names. *)
+PROCEDURE CheckAll(c: Catalogue.Catalogue; s, t: INTEGER): INTEGER;
+VAR lines: Text.LineScanner; line: STRING; g, h: Graph.Graph; a: Symmetry.Analysis; best: Bits.Set; i, k, at, size, factorial, named: INTEGER;
+BEGIN
+  Text.Lines(Catalogue.Format(c), lines); factorial := 1; FOR i := 2 TO Catalogue.Order(c) DO factorial := factorial * i END;
+  FOR i := 0 TO Catalogue.Count(c) - 1 DO
+    Catalogue.Get(c, i, g); ASSERT(Graph.Order(g) = Catalogue.Order(c));
+    ASSERT(Text.NextLine(lines, line)); ASSERT(Graph6.Parse(line, h, at) = Graph6.Ok); ASSERT(Graph.Equal(g, h));
+    ASSERT(Clique.Maximum(g, best) = Clique.Ok); ASSERT((s = Catalogue.Any) OR (Bits.Count(best) < s));
+    ASSERT(Clique.MaximumIndependent(g, best) = Clique.Ok); ASSERT((t = Catalogue.Any) OR (Bits.Count(best) < t));
+    ASSERT(Symmetry.Analyse(g, a) = Symmetry.Ok); ASSERT(Graph.Equal(a.form, g));
+    ASSERT(Text.ParseInt(Symmetry.GroupOrder(a), size, at) = 0); named := named + factorial DIV size;
+    IF Catalogue.Count(c) < 400 THEN FOR k := 0 TO i - 1 DO Catalogue.Get(c, k, h); ASSERT(~Graph.Equal(g, h)) END END
+  END;
+  ASSERT(~Text.NextLine(lines, line))
+RETURN named
+END CheckAll;
+
+PROCEDURE Oracle;
+VAR lines: Text.LineScanner; scan: Text.Scanner; line: STRING; c: ARRAY 6 OF ARRAY 6 OF Catalogue.Catalogue; n, s, t, want, count: INTEGER;
+BEGIN
+  Text.Lines(Cases, lines);
+  WHILE Text.NextLine(lines, line) DO
+    ASSERT(Text.Fields(line, " ", scan)); n := Next(scan); s := Next(scan); t := Next(scan); want := Next(scan); INC(count);
+    IF n = 0 THEN Catalogue.Start(s, t, c[s][t]); Catalogue.Start(t, s, c[t][s])
+    ELSE ASSERT(Catalogue.Extend(c[s][t]) = Catalogue.Ok); IF s # t THEN ASSERT(Catalogue.Extend(c[t][s]) = Catalogue.Ok) END
+    END;
+    IF n < 7 THEN ASSERT(Catalogue.Count(c[s][t]) = want); ASSERT(CheckAll(c[s][t], s, t) >= want)
+    ELSE ASSERT(CheckAll(c[s][t], s, t) = want)
+    END;
+    ASSERT(Catalogue.Count(c[t][s]) = Catalogue.Count(c[s][t]))          (* the complements *)
+  END;
+  ASSERT(count = 120)
+END Oracle;
+
+(* The numbers of graphs for orders 1, 2, ... *)
+PROCEDURE Published(s, t: INTEGER; numbers: STRING);
+VAR scan: Text.Scanner; item: STRING; c: Catalogue.Catalogue; want, at, named: INTEGER;
+BEGIN
+  ASSERT(Text.Fields(numbers, " ", scan)); Catalogue.Start(s, t, c);
+  WHILE Text.NextField(scan, item) DO
+    ASSERT(Text.ParseInt(item, want, at) = 0); ASSERT(Catalogue.Extend(c) = Catalogue.Ok); ASSERT(Catalogue.Count(c) = want);
+    named := CheckAll(c, s, t)
+  END;
+  IF want = 0 THEN ASSERT(Catalogue.Extend(c) = Catalogue.Ok); ASSERT(Catalogue.Count(c) = 0); ASSERT(Catalogue.Order(c) = 10 + 5 * ORD(t = 5)) END
+END Published;
+
+PROCEDURE Limit;
+VAR c, before: Catalogue.Catalogue; limits: Catalogue.Limits; g, circle: Graph.Graph; set: Bits.Set; map: List.List; i, steps, status: INTEGER;
+BEGIN
+  Catalogue.Start(3, 5, c); ASSERT(Catalogue.Count(c) = 1); ASSERT(Catalogue.Format(c) = "?" + STR(0AX));
+  FOR i := 1 TO 4 DO ASSERT(Catalogue.Extend(c) = Catalogue.Ok) END; before := c; status := Catalogue.Unfinished; steps := 0;
+  WHILE status = Catalogue.Unfinished DO
+    ASSERT(Catalogue.Format(c) = Catalogue.Format(before)); limits.steps := steps; status := Catalogue.ExtendWithin(c, limits);
+    INC(steps, 41); ASSERT(steps < 1000000)
+  END;
+  ASSERT(steps > 1000); ASSERT(status = Catalogue.Ok); ASSERT(Catalogue.Count(c) = 13);
+  (* The one graph for R(3,5) > 13 joins numbers that differ by 1, 5, 8 or 12 MOD 13. *)
+  FOR i := 6 TO 13 DO ASSERT(Catalogue.Extend(c) = Catalogue.Ok) END; ASSERT(Catalogue.Count(c) = 1); Catalogue.Get(c, 0, g);
+  Bits.Include(set, 1); Bits.Include(set, 5); Graph.Circulant(13, set, circle); ASSERT(Symmetry.Isomorphic(g, circle, map) = Symmetry.Ok)
+END Limit;
+
+PROCEDURE main(): INTEGER;
+BEGIN
+  Oracle; Limit;
+  Published(3, 4, "1 2 3 6 9 15 9 3 0"); Published(3, 5, "1 2 3 7 13 32 71 179 290 313 105 12 1 0");
+  Published(4, 4, "1 2 4 9 24 84 362 2079"); Published(3, Catalogue.Any, "1 2 3 7 14 38 107 410 1897")   (* OEIS A006785 *)
+RETURN 0
+END main;
+END Main.

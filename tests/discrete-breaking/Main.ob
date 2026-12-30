@@ -1,0 +1,259 @@
+(* Symmetry breaking: random formulas about interchangeable objects against
+   trying all values, the proof for the original formula, claims of symmetry
+   that are wrong, two orders in a row, cases, and how much shorter the search
+   gets. *)
+MODULE Main;
+IMPORT Breaking := Numbers.Breaking, Cases := Numbers.Cases, F := Numbers.Formula, SAT := Numbers.SAT, Proof := Numbers.Proof,
+  Bits := Numbers.BitSet, List := Numbers.List, Text;
+
+VAR seed: INTEGER;
+
+PROCEDURE Random(below: INTEGER): INTEGER;
+BEGIN seed := (seed * 16807) MOD 2147483647
+RETURN seed DIV 8 MOD below
+END Random;
+
+(* The clauses with bit v of values for variable v. *)
+PROCEDURE Holds(f: F.Formula; values: INTEGER): BOOLEAN;
+VAR i, x: INTEGER; clause, all: BOOLEAN;
+BEGIN
+  i := 0; all := TRUE; clause := FALSE;
+  WHILE all & (i < F.Length(f)) DO
+    x := F.Literal(f, i); INC(i);
+    IF x = 0 THEN all := clause; clause := FALSE ELSIF ODD(ASR(values, ABS(x))) = (x > 0) THEN clause := TRUE END
+  END
+RETURN all
+END Holds;
+
+PROCEDURE HasModel(f: F.Formula): BOOLEAN;
+VAR values, end: INTEGER;
+BEGIN end := LSL(2, F.Variables(f)); values := 0; WHILE (values < end) & ~Holds(f, values) DO INC(values, 2) END
+RETURN values < end
+END HasModel;
+
+PROCEDURE LinesIn(text: STRING): INTEGER;
+VAR i, count: INTEGER;
+BEGIN count := 0; FOR i := 0 TO LEN(text) - 1 DO count := count + ORD(text[i] = 0AX) END
+RETURN count
+END LinesIn;
+
+(* ---- Random formulas ---- *)
+
+(* Objects 0 to count - 1 have the variables of their rows. With "graph" they
+   are vertices: vertex count is left out of the sort, and the row of a vertex
+   has its edges, with 0 for the edge to itself. *)
+PROCEDURE Rows(count, width: INTEGER; graph: BOOLEAN; VAR table: List.List);
+VAR i, j, u, v: INTEGER;
+BEGIN
+  List.Clear(table);
+  FOR i := 0 TO count - 1 DO
+    FOR j := 0 TO width - 1 DO
+      IF ~graph THEN List.Add(table, i * width + j + 1)
+      ELSIF i = j THEN List.Add(table, 0)
+      ELSE u := i; v := j; IF u > v THEN u := j; v := i END; List.Add(table, v * (v - 1) DIV 2 + u + 1)
+      END
+    END
+  END
+END Rows;
+
+(* Swapping rows i and i + 1 of the table, for one literal. *)
+PROCEDURE Swapped(table: List.List; count, i, literal: INTEGER): INTEGER;
+VAR j, x, y, width, new: INTEGER;
+BEGIN
+  width := List.Count(table) DIV count; new := literal;
+  FOR j := 0 TO width - 1 DO
+    x := List.Get(table, i * width + j); y := List.Get(table, (i + 1) * width + j);
+    IF (x # 0) & (y # 0) THEN IF ABS(literal) = x THEN new := y ELSIF ABS(literal) = y THEN new := x END END
+  END;
+  IF (new > 0) & (literal < 0) THEN new := -new END
+RETURN new
+END Swapped;
+
+(* Every literal of clause a, from position a on, is in clause b. *)
+PROCEDURE Within(f: F.Formula; a, b: INTEGER; table: List.List; count, i: INTEGER; swapA: BOOLEAN): BOOLEAN;
+VAR all, found: BOOLEAN; x, y, k: INTEGER;
+BEGIN
+  all := TRUE;
+  WHILE all & (F.Literal(f, a) # 0) DO
+    x := F.Literal(f, a); IF swapA THEN x := Swapped(table, count, i, x) END; k := b; found := FALSE;
+    WHILE ~found & (F.Literal(f, k) # 0) DO y := F.Literal(f, k); IF ~swapA THEN y := Swapped(table, count, i, y) END; found := x = y; INC(k) END;
+    all := found; INC(a)
+  END
+RETURN all
+END Within;
+
+PROCEDURE After(f: F.Formula; at: INTEGER): INTEGER;
+BEGIN WHILE F.Literal(f, at) # 0 DO INC(at) END
+RETURN at + 1
+END After;
+
+(* The first swap that makes a clause that is not there, or -1. If "close" is
+   set, such clauses are added instead. *)
+PROCEDURE FirstWrong(VAR f: F.Formula; table: List.List; count: INTEGER; close: BOOLEAN): INTEGER;
+VAR i, a, b, k, wrong: INTEGER; found: BOOLEAN; clause: List.List;
+BEGIN
+  wrong := -1; a := 0;
+  WHILE a < F.Length(f) DO
+    FOR i := count - 2 TO 0 BY -1 DO
+      b := 0; found := FALSE;
+      WHILE ~found & (b < F.Length(f)) DO found := Within(f, a, b, table, count, i, TRUE) & Within(f, b, a, table, count, i, FALSE); b := After(f, b) END;
+      IF ~found THEN
+        IF close THEN List.Clear(clause); k := a; WHILE F.Literal(f, k) # 0 DO List.Add(clause, Swapped(table, count, i, F.Literal(f, k))); INC(k) END; F.Clause(f, clause)
+        ELSIF (wrong = -1) OR (i < wrong) THEN wrong := i
+        END
+      END
+    END;
+    a := After(f, a)
+  END
+RETURN wrong
+END FirstWrong;
+
+PROCEDURE AddRandom(VAR f: F.Formula; variables, least: INTEGER);
+VAR clause: List.List; k: INTEGER;
+BEGIN FOR k := 1 TO least + Random(3) DO List.Add(clause, (1 + Random(variables)) * (1 - 2 * Random(2))) END; F.Clause(f, clause)
+END AddRandom;
+
+PROCEDURE Settle(b: Breaking.Order; f: F.Formula; satisfiable: BOOLEAN);
+VAR answer: SAT.Answer; v, values, at: INTEGER;
+BEGIN
+  IF satisfiable THEN
+    ASSERT(Breaking.Solve(b, answer) = SAT.Satisfiable); values := 0;
+    FOR v := 1 TO F.Variables(f) DO IF Bits.Contains(answer.model, v) THEN values := values + LSL(1, v) END END; ASSERT(Holds(f, values));
+    ASSERT(Proof.Check(f, Breaking.FullProof(b, "0\n"), at) # Proof.Ok)
+  ELSE ASSERT(Breaking.Solve(b, answer) = SAT.Unsatisfiable); ASSERT(Proof.Check(f, answer.proof, at) = Proof.Ok)
+  END
+END Settle;
+
+PROCEDURE Small;
+VAR f, g, none: F.Formula; b: Breaking.Order; table: List.List; round, count, width, key, variables, i, at, wrong, yes, no, refused: INTEGER; graph, want: BOOLEAN;
+BEGIN
+  FOR round := 1 TO 200 DO
+    graph := Random(3) = 0; count := 2 + Random(3); width := 1 + Random(5 - count + 1); key := Random(width); variables := count * width + Random(3);
+    IF graph THEN width := count + 1; key := count; variables := (count + 1) * count DIV 2 END;
+    Rows(count, width, graph, table); f := none; F.Declare(f, variables); FOR i := 0 TO Random(4) * (1 + Random(4)) DO AddRandom(f, variables, 1) END;
+    wrong := FirstWrong(f, table, count, FALSE); Breaking.Start(f, b);
+    IF wrong >= 0 THEN                                 (* as it is, it is not symmetric *)
+      ASSERT(Breaking.Sort(b, table, count, key, at) = Breaking.NotInterchangeable); ASSERT((at = wrong) & (Breaking.Lines(b) = 0)); INC(refused);
+      Breaking.Formula(b, g); ASSERT(F.Length(g) = F.Length(f));
+      wrong := FirstWrong(f, table, count, TRUE)
+    END;
+    IF ODD(round) THEN                                 (* add clauses until there is no model *)
+      WHILE HasModel(f) DO FOR i := 1 TO 3 DO AddRandom(f, variables, 2) END; wrong := FirstWrong(f, table, count, TRUE) END
+    END;
+    Breaking.Start(f, b);
+    ASSERT(Breaking.Sort(b, table, count, key, at) = Breaking.Ok); ASSERT(at = -1);
+    Breaking.Formula(b, g); ASSERT(F.Extends(g, f) & (F.Clauses(g) = F.Clauses(f) + count - 1));
+    ASSERT(LinesIn(Breaking.FullProof(b, "")) = Breaking.Lines(b));
+    want := HasModel(f); IF want THEN INC(yes) ELSE INC(no) END; ASSERT(HasModel(g) = want); Settle(b, f, want)
+  END;
+  ASSERT((yes > 70) & (no > 90) & (refused > 100))
+END Small;
+
+(* ---- Known formulas ---- *)
+
+(* One pigeon more than there are holes. *)
+PROCEDURE Pigeons(pigeons, holes: INTEGER; VAR f: F.Formula);
+VAR i, j, k: INTEGER; group, none: List.List; new: F.Formula;
+BEGIN
+  FOR i := 0 TO pigeons - 1 DO group := none; FOR j := 1 TO holes DO List.Add(group, i * holes + j) END; F.Clause(new, group) END;
+  FOR j := 1 TO holes DO FOR i := 0 TO pigeons - 1 DO FOR k := 0 TO i - 1 DO F.Either(new, -(i * holes + j), -(k * holes + j)) END END END;
+  f := new
+END Pigeons;
+
+(* Pigeons by the first hole, then the other holes by the first pigeon. *)
+PROCEDURE SortBoth(VAR b: Breaking.Order; pigeons, holes: INTEGER);
+VAR table: List.List; i, j, at: INTEGER;
+BEGIN
+  FOR i := 0 TO pigeons - 1 DO FOR j := 1 TO holes DO List.Add(table, i * holes + j) END END; ASSERT(Breaking.Sort(b, table, pigeons, 0, at) = Breaking.Ok);
+  List.Clear(table); FOR j := 2 TO holes DO FOR i := 0 TO pigeons - 1 DO List.Add(table, i * holes + j) END END; ASSERT(Breaking.Sort(b, table, holes - 1, 0, at) = Breaking.Ok)
+END SortBoth;
+
+PROCEDURE Birds;
+VAR f, g: F.Formula; b, c: Breaking.Order; table: List.List; plain, answer: SAT.Answer; limits: SAT.Limits; i, j, at, n, m: INTEGER; proof, own: STRING;
+BEGIN
+  n := 7; m := 6; Pigeons(n, m, f); Breaking.Start(f, b);
+  FOR i := 0 TO n - 1 DO FOR j := 1 TO m DO List.Add(table, i * m + j) END END; ASSERT(Breaking.Sort(b, table, n, 0, at) = Breaking.Ok);
+  (* A swap touches the clauses of two pigeons, and for each hole those with one or both of them: 2 (n - 2) + 1. *)
+  ASSERT(Breaking.Lines(b) = n * (n - 1) DIV 2 * (4 * (2 + m * (2 * (n - 2) + 1)) + 8 * 2 * m + 9) + 9 * (n - 1) * (n - 2) DIV 2);
+  c := b; ASSERT(Breaking.Sort(c, table, n, 1, at) = Breaking.NotInterchangeable); ASSERT(at = 0);         (* no longer the same *)
+  Breaking.Start(f, b); SortBoth(b, n, m);
+  ASSERT(SAT.Solve(f, plain) = SAT.Unsatisfiable); Settle(b, f, FALSE); ASSERT(Breaking.Solve(b, answer) = SAT.Unsatisfiable);
+  ASSERT(answer.conflicts * 5 < plain.conflicts);
+  SAT.Defaults(limits); limits.conflicts := 2; ASSERT(Breaking.SolveWithin(b, limits, answer) = SAT.Undecided); ASSERT(answer.reason = SAT.ConflictLimit);
+  (* A proof that has variables of its own, as many as FullProof makes, a comment and a deletion. *)
+  Breaking.Formula(b, g); ASSERT(SAT.Solve(g, answer) = SAT.Unsatisfiable);
+  proof := "c 7 is not a literal\n";
+  FOR i := 43 TO 500 DO own := Text.FromInt(i); proof := proof + (own + " -1 0\n" + own + " -2 0\n-" + own + " 1 2 0\nd " + own + " -1 0\n") END; proof := proof + answer.proof;
+  ASSERT(Proof.Check(g, proof, at) = Proof.Ok); ASSERT(Proof.Check(f, Breaking.FullProof(b, proof), at) = Proof.Ok);
+  ASSERT(Proof.Check(f, Breaking.FullProof(b, "1 x 0\n"), at) = Proof.Syntax); ASSERT(Proof.Check(f, Breaking.FullProof(b, "17000000 0\n"), at) = Proof.Syntax);
+  (* As many holes as pigeons: there is a way. *)
+  Pigeons(4, 4, f); Breaking.Start(f, b); SortBoth(b, 4, 4); Settle(b, f, TRUE)
+END Birds;
+
+(* R(3, 4) <= 9, with the other vertices in order of their edge to vertex 0. *)
+PROCEDURE Ramsey;
+CONST N = 9;
+VAR f: F.Formula; b: Breaking.Order; table, set: List.List; answer: SAT.Answer; at, i, j, k, l: INTEGER;
+
+  PROCEDURE Edge(u, v: INTEGER): INTEGER;              (* u < v *)
+  RETURN v * (v - 1) DIV 2 + u + 1
+  END Edge;
+
+BEGIN
+  FOR i := 0 TO N - 1 DO FOR j := i + 1 TO N - 1 DO FOR k := j + 1 TO N - 1 DO
+    List.Clear(set); List.Add(set, Edge(i, j)); List.Add(set, Edge(i, k)); List.Add(set, Edge(j, k)); F.NotAll(f, set);
+    FOR l := k + 1 TO N - 1 DO
+      List.Clear(set); List.Add(set, Edge(i, j)); List.Add(set, Edge(i, k)); List.Add(set, Edge(i, l)); List.Add(set, Edge(j, k)); List.Add(set, Edge(j, l)); List.Add(set, Edge(k, l));
+      F.Clause(f, set)
+    END
+  END END END;
+  FOR i := 1 TO N - 1 DO FOR j := 0 TO N - 1 DO
+    IF i = j THEN List.Add(table, 0) ELSIF i < j THEN List.Add(table, Edge(i, j)) ELSE List.Add(table, Edge(j, i)) END
+  END END;
+  Breaking.Start(f, b); ASSERT(Breaking.Sort(b, table, N - 1, 0, at) = Breaking.Ok); ASSERT(Breaking.Solve(b, answer) = SAT.Unsatisfiable);
+  ASSERT(Proof.Check(f, answer.proof, at) = Proof.Ok); ASSERT(answer.conflicts < 2000)           (* without the order about 18,000 *)
+END Ramsey;
+
+(* Cases of the formula with the orders, stopped and gone on with, and one
+   proof for the original formula. *)
+PROCEDURE InCases;
+VAR f, g: F.Formula; b: Breaking.Order; run, again: Cases.Run; split: List.List; at, status: INTEGER; record: STRING;
+BEGIN
+  Pigeons(6, 5, f); Breaking.Start(f, b); SortBoth(b, 6, 5); Breaking.Formula(b, g); Cases.Busiest(g, 3, split); Cases.Start(g, split, run);
+  ASSERT(Cases.Next(run) = Cases.Ok); record := Cases.Record(run); Cases.Start(g, split, again); ASSERT(Cases.Resume(again, record, at) = Cases.Ok);
+  Cases.Start(f, split, run); ASSERT(Cases.Resume(run, record, at) = Cases.Foreign);                 (* a record of the original is another one *)
+  REPEAT status := Cases.Next(again) UNTIL status # Cases.Ok;
+  ASSERT(status = Cases.Unsatisfiable); ASSERT(Proof.Check(f, Breaking.FullProof(b, Cases.FullProof(again)), at) = Proof.Ok)
+END InCases;
+
+(* Tables that give no clear swap, and orders that take too long to prove. *)
+PROCEDURE Odd;
+VAR f: F.Formula; b: Breaking.Order; table: List.List; i, at: INTEGER; answer: SAT.Answer;
+
+  PROCEDURE Try(a, b, c, d, e, g: INTEGER; want, wantAt: INTEGER);
+  VAR t: List.List; o: Breaking.Order;
+  BEGIN
+    List.Add(t, a); List.Add(t, b); List.Add(t, c); List.Add(t, d); List.Add(t, e); List.Add(t, g); Breaking.Start(f, o);
+    ASSERT(Breaking.Sort(o, t, 3, 0, at) = want); ASSERT(at = wantAt)
+  END Try;
+
+BEGIN
+  F.Declare(f, 6000);                                  (* no clauses, so that only the table counts *)
+  Try(1, 4, 2, 5, 3, 6, Breaking.Ok, -1);
+  Try(1, 0, 2, 5, 3, 0, Breaking.Ok, -1);
+  Try(1, 4, 2, 4, 3, 6, Breaking.Ok, -1);              (* 4 stays where it is in the first swap *)
+  Try(1, 3, 2, 5, 3, 6, Breaking.NotInterchangeable, 0);     (* the swap of the first two moves the key of the third *)
+  Try(1, 4, 1, 5, 3, 6, Breaking.NotInterchangeable, 0);     (* one key for two objects *)
+  Try(1, 4, 2, 5, 3, 5, Breaking.Ok, -1);
+  Try(1, 4, 2, 1, 3, 6, Breaking.NotInterchangeable, 0);     (* 1 would become 2 and 4 *)
+  FOR i := 1 TO 3000 DO List.Add(table, i) END; Breaking.Start(f, b);
+  ASSERT(Breaking.Sort(b, table, 3000, 0, at) = Breaking.TooLarge); ASSERT((at = -1) & (Breaking.Lines(b) = 0));
+  List.Clear(table); List.Add(table, 5); ASSERT(Breaking.Sort(b, table, 1, 0, at) = Breaking.Ok); ASSERT(Breaking.Lines(b) = 0);   (* one object is in order *)
+  ASSERT(Breaking.Solve(b, answer) = SAT.Satisfiable)
+END Odd;
+
+PROCEDURE main(): INTEGER;
+BEGIN seed := 4711; Small; Birds; Ramsey; InCases; Odd
+RETURN 0
+END main;
+END Main.

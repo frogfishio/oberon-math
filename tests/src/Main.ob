@@ -1,0 +1,200 @@
+MODULE Main;
+(* The rules a caller relies on: statuses, untouched results, neighbours. *)
+IMPORT Math, N := Numbers, T := Numbers.Text, S := Numbers.Sums,
+  F := Numbers.Special, B := Numbers.Bessel, U := Numbers.Statistics, R := Numbers.Running, P := Numbers.Pairs, D := Numbers.Distributions, Random;
+
+PROCEDURE Neighbours;
+VAR x: REAL;
+BEGIN
+  ASSERT(N.NextUp(1.0) = 1.0 + N.Epsilon); ASSERT(N.NextDown(1.0) = 1.0 - 0.5 * N.Epsilon);
+  ASSERT(N.NextUp(0.0) = N.MinReal); ASSERT(N.NextUp(-0.0) = N.MinReal); ASSERT(N.NextDown(0.0) = -N.MinReal);
+  ASSERT((N.NextUp(-N.MinReal) = 0.0) & (N.MinReal > 0.0)); ASSERT(N.NextUp(N.MaxReal) = N.Infinity);
+  ASSERT(N.NextUp(N.Infinity) = N.Infinity); ASSERT(N.NextUp(-N.Infinity) = -N.MaxReal);
+  ASSERT(N.NextDown(N.Infinity) = N.MaxReal); x := N.NextUp(N.NaN); ASSERT(x # x);
+  ASSERT(N.NextDown(N.MinNormal) = 2.225073858507201E-308);
+  ASSERT(N.Ulp(1.0) = N.Epsilon); ASSERT(N.Ulp(-1.5) = N.Epsilon); ASSERT(N.Ulp(0.0) = N.MinReal);
+  ASSERT(N.Ulp(N.MaxReal) = N.MaxReal - N.NextDown(N.MaxReal)); ASSERT(N.Ulp(N.Infinity) = N.Infinity);
+  ASSERT(N.UlpsApart(1.0, N.NextUp(1.0)) = 1); ASSERT(N.UlpsApart(-N.MinReal, N.MinReal) = 2);
+  ASSERT(N.UlpsApart(0.0, -0.0) = 0); ASSERT(N.UlpsApart(N.NaN, 1.0) = Math.MaxInt);
+  ASSERT(N.UlpsApart(-N.Infinity, N.Infinity) = Math.MaxInt);
+  ASSERT(N.IsNegative(-0.0) & ~N.IsNegative(0.0) & N.IsNegative(-2.0) & N.IsNegative(-N.Infinity));
+  ASSERT(N.IsNaN(N.NaN) & ~N.IsNaN(N.Infinity)); ASSERT(N.IsInfinite(-N.Infinity) & ~N.IsInfinite(N.NaN) & ~N.IsInfinite(N.MaxReal));
+  ASSERT(N.UlpsApart(N.E, N.Expm1(1.0) + 1.0) <= 1); ASSERT(N.Pi = Math.Atan2(0.0, -1.0))
+END Neighbours;
+
+PROCEDURE Closeness;
+BEGIN
+  ASSERT(N.IsNear(1.0, 1.01, 0.01, 0.0)); ASSERT(~N.IsNear(1.0, 1.02, 0.01, 0.0));
+  ASSERT(~N.IsNear(0.0, 1.0E-300, 0.5, 0.0)); ASSERT(N.IsNear(0.0, 1.0E-300, 0.0, 1.0E-300));
+  ASSERT(N.IsNear(0.1 + 0.2, 0.3, 1.0E-15, 0.0)); ASSERT(N.IsNear(0.0, -0.0, 0.0, 0.0));
+  ASSERT(N.IsNear(N.MaxReal, 0.75 * N.MaxReal, 0.26, 0.0)); ASSERT(~N.IsNear(N.MaxReal, -N.MaxReal, 1.0, 1.0E+300));
+  ASSERT(N.IsNear(N.MaxReal, -N.MaxReal, 2.0, 0.0));
+  ASSERT(N.IsNear(N.Infinity, N.Infinity, 0.0, 0.0)); ASSERT(~N.IsNear(N.Infinity, N.MaxReal, 1.0, N.Infinity));
+  ASSERT(~N.IsNear(N.NaN, N.NaN, 1.0, 1.0)); ASSERT(~N.IsNear(1.0, 1.1, N.NaN, 0.01));
+  ASSERT(~N.IsNear(N.MinReal, 0.0, 0.0, 0.0)); ASSERT(N.IsNear(N.MinReal, 0.0, 0.0, N.MinReal)); ASSERT(~N.IsNear(N.MinReal, 0.0, 0.6, 0.0)); ASSERT(N.IsNear(N.MinReal, 0.0, 1.0, 0.0));
+  ASSERT(N.IsNear(5.0 * N.MinReal, 4.0 * N.MinReal, 0.2, 0.0)); ASSERT(~N.IsNear(5.0 * N.MinReal, 4.0 * N.MinReal, 0.19, 0.0))
+END Closeness;
+
+PROCEDURE Sums;
+VAR s, t: S.Sum; a, b: ARRAY 4 OF REAL; r: REAL; i: INTEGER;
+BEGIN
+  ASSERT(S.Value(s) = 0.0);
+  FOR i := 1 TO 10 DO S.Add(s, 0.1) END;
+  ASSERT(S.Value(s) = 1.0); ASSERT(S.Value(s) = 1.0);
+  t := s; S.Merge(s, s); ASSERT(S.Value(s) = 2.0); ASSERT(S.Value(t) = 1.0);
+  S.Add(t, N.Infinity); ASSERT(S.Value(t) = N.Infinity);
+  S.Merge(s, t); ASSERT(S.Value(s) = N.Infinity);
+  S.AddProduct(s, -N.Infinity, 2.0); r := S.Value(s); ASSERT(r # r);
+  S.Reset(s); ASSERT(S.Value(s) = 0.0);
+  a[0] := 1.0; a[1] := 2.0; a[2] := 3.0; a[3] := N.NaN; b := a; r := 7.0;
+  ASSERT(S.Total(a, 3, r) = N.Ok); ASSERT(r = 6.0);
+  ASSERT(S.Dot(a, b, 3, r) = N.Ok); ASSERT(r = 14.0);
+  ASSERT(S.Total(a, 5, r) = N.InvalidRange); ASSERT(r = 14.0);
+  ASSERT(S.Total(a, -1, r) = N.InvalidRange); ASSERT(r = 14.0);
+  ASSERT(S.Norm(a, 5, r) = N.InvalidRange); ASSERT(r = 14.0);
+  ASSERT(S.Dot(a, b, 5, r) = N.InvalidRange); ASSERT(r = 14.0);
+  ASSERT(S.Total(a, 0, r) = N.Ok); ASSERT(r = 0.0);
+  ASSERT(S.Total(a, 4, r) = N.Ok); ASSERT(r # r);
+  r := 14.0; a[0] := N.MaxReal; a[1] := N.MaxReal; ASSERT(S.Total(a, 2, r) = N.TooLarge); ASSERT(S.Dot(a, a, 2, r) = N.TooLarge); ASSERT(S.Norm(a, 2, r) = N.TooLarge);
+  a[0] := -N.MaxReal; a[1] := -N.MaxReal; ASSERT(S.Total(a, 2, r) = N.TooLarge); ASSERT(r = 14.0);
+  a[1] := -N.Infinity; ASSERT(S.Total(a, 2, r) = N.Ok); ASSERT(r = -N.Infinity); ASSERT(S.Norm(a, 2, r) = N.Ok); ASSERT(r = N.Infinity)
+END Sums;
+
+PROCEDURE Domains;
+BEGIN
+  ASSERT(N.IsNaN(F.Gamma(-1.0))); ASSERT(F.Gamma(0.0) = N.Infinity); ASSERT(F.Gamma(-0.0) = -N.Infinity);
+  ASSERT(N.IsNaN(F.GammaP(-1.0, 1.0))); ASSERT(N.IsNaN(F.GammaP(1.0, -1.0)));
+  ASSERT(F.GammaP(1.0, 0.0) = 0.0); ASSERT(F.GammaQ(1.0, 0.0) = 1.0); ASSERT(F.GammaQ(1.0, N.Infinity) = 0.0);
+  ASSERT(N.IsNaN(F.BetaP(1.0, 1.0, 1.5))); ASSERT(F.BetaP(2.0, 3.0, 1.0) = 1.0); ASSERT(F.BetaQ(2.0, 3.0, 1.0) = 0.0);
+  ASSERT(N.IsNaN(F.InverseErf(1.5))); ASSERT(F.InverseErf(1.0) = N.Infinity); ASSERT(F.InverseErfc(1.0) = 0.0);
+  ASSERT(N.IsNaN(F.InverseGammaP(1.0, 2.0))); ASSERT(N.IsNaN(F.InverseBetaP(1.0, 1.0, -0.5)));
+  ASSERT(B.J(0, 0.0) = 1.0); ASSERT(B.Y(0, 0.0) = -N.Infinity); ASSERT(N.IsNaN(B.Y(0, -1.0))); ASSERT(N.IsNaN(B.K(0, -1.0)));
+  ASSERT(~N.IsNaN(B.J(1000, 1.0))); ASSERT(N.IsNaN(B.J(B.MaxOrder + 1, 1.0))); ASSERT(N.IsNaN(B.J(-B.MaxOrder - 1, 1.0)))
+END Domains;
+
+PROCEDURE Between;
+VAR a, b: REAL; steps: INTEGER;
+BEGIN
+  ASSERT(N.Between(1.0, 1.0) = 1.0); ASSERT(N.Between(-1.0, 1.0) = 0.0); ASSERT(N.Between(1.0, N.NextUp(1.0)) = 1.0);
+  a := N.NextUp(1.0); ASSERT(N.Between(a, a) = a);
+  a := -N.MaxReal; b := N.MaxReal; steps := 0;
+  WHILE a < b DO
+    IF N.Between(a, b) < 0.3 THEN a := N.NextUp(N.Between(a, b)) ELSE b := N.Between(a, b) END; INC(steps)
+  END;
+  ASSERT(a = 0.3); ASSERT(steps <= 64)
+END Between;
+
+(* A part of an array, and every range that is not in it. *)
+PROCEDURE Parts;
+VAR x: ARRAY 9 OF REAL; part: ARRAY 5 OF REAL; r: REAL; i: INTEGER;
+BEGIN
+  FOR i := 0 TO 8 DO x[i] := FLT(i * i) END; FOR i := 0 TO 4 DO part[i] := -1.0 END;
+  ASSERT(U.Take(x, -1, 2, part) = N.InvalidRange); ASSERT(U.Take(x, 3, -1, part) = N.InvalidRange); ASSERT(U.Take(x, 10, 0, part) = N.InvalidRange);
+  ASSERT(U.Take(x, 5, 5, part) = N.InvalidRange); ASSERT(U.Take(x, 9223372036854775807, 1, part) = N.InvalidRange);
+  ASSERT(U.Take(x, 1, 9223372036854775807, part) = N.InvalidRange); ASSERT(U.Take(x, 0, 6, part) = N.NoSpace);
+  ASSERT(U.Take(x, 9, 0, part) = N.Ok); FOR i := 0 TO 4 DO ASSERT(part[i] = -1.0) END;
+  ASSERT(U.Take(x, 6, 3, part) = N.Ok); ASSERT((part[0] = 36.0) & (part[2] = 64.0) & (part[3] = -1.0));
+  ASSERT(U.Take(x, 3, 5, part) = N.Ok); ASSERT((part[0] = 9.0) & (part[4] = 49.0)); ASSERT(U.Mean(part, 5, r) = N.Ok); ASSERT(r = 27.0);
+  ASSERT(U.Take(x, 2, 7, x) = N.Ok); FOR i := 0 TO 6 DO ASSERT(x[i] = FLT((i + 2) * (i + 2))) END; ASSERT(x[7] = 49.0)
+END Parts;
+
+(* Every way to fail, with the result as it was. *)
+PROCEDURE Samples;
+VAR x, y: ARRAY 5 OF REAL; bins: ARRAY 4 OF INTEGER; s, t: R.Summary; p, q: P.Summary; line, old: P.Line; r: REAL; i: INTEGER;
+BEGIN
+  FOR i := 0 TO 4 DO x[i] := FLT(5 - i); y[i] := 2.0 * x[i] + 1.0 END; r := 7.0;
+  ASSERT(U.Mean(x, 0, r) = N.TooFew); ASSERT(U.Mean(x, -1, r) = N.InvalidRange); ASSERT(U.Mean(x, 6, r) = N.InvalidRange);
+  ASSERT(U.SampleVariance(x, 1, r) = N.TooFew); ASSERT(U.SampleDeviation(x, 1, r) = N.TooFew);
+  ASSERT(U.Median(x, 0, r) = N.TooFew); ASSERT(U.Median(x, 6, r) = N.InvalidRange); ASSERT(U.Quantile(x, 5, 1.01, r) = N.InvalidRange);
+  ASSERT(U.Quantile(x, 5, N.NaN, r) = N.InvalidRange); ASSERT(U.SortedQuantile(x, 5, 0.5, r) = N.InvalidRange);
+  ASSERT(U.Correlation(x, y, 1, r) = N.TooFew); ASSERT(U.SampleCovariance(x, y, 6, r) = N.InvalidRange);
+  ASSERT(R.SampleSkewness(s, r) = N.TooFew); ASSERT(R.Mean(s, r) = N.TooFew); ASSERT(P.Correlation(p, r) = N.TooFew);
+  y[4] := N.NaN; ASSERT(U.Mean(y, 5, r) = N.NotFinite); ASSERT(U.Median(y, 5, r) = N.NotFinite);
+  ASSERT(U.Correlation(x, y, 5, r) = N.NotFinite); ASSERT(U.Sort(y, 5) = N.NotFinite); ASSERT(y[0] = 11.0);
+  ASSERT(r = 7.0);
+  ASSERT(U.PopulationVariance(x, 1, r) = N.Ok); ASSERT(r = 0.0);
+  y[4] := 3.0;
+  ASSERT(U.FitLine(x, y, 5, line) = N.Ok); ASSERT((line.count = 5) & (line.slope = 2.0) & (line.intercept = 1.0) & (line.fit = 1.0));
+  ASSERT(P.At(line, 10.0) = 21.0); old := line;
+  ASSERT(U.FitLine(x, y, 1, line) = N.TooFew); ASSERT(U.FitLine(x, y, 9, line) = N.InvalidRange); ASSERT(line.slope = old.slope);
+  FOR i := 0 TO 4 DO y[i] := 4.0 END;
+  ASSERT(U.FitLine(y, x, 5, line) = N.Undefined); ASSERT(line.slope = old.slope); ASSERT(U.Correlation(x, y, 5, r) = N.Undefined);
+  ASSERT(U.FitLine(x, y, 5, line) = N.Ok); ASSERT((line.slope = 0.0) & N.IsNaN(line.fit));
+  ASSERT(U.Summarize(y, 5, s) = N.Ok); ASSERT(R.PopulationSkewness(s, r) = N.Undefined); ASSERT(r = 0.0);
+  (* An array that is not sorted is not changed by Median, and Sort sorts it. *)
+  ASSERT(U.Median(x, 5, r) = N.Ok); ASSERT((r = 3.0) & (x[0] = 5.0));
+  ASSERT(U.Sort(x, 5) = N.Ok); FOR i := 0 TO 4 DO ASSERT(x[i] = FLT(i + 1)) END;
+  ASSERT(U.SortedQuantile(x, 5, 0.25, r) = N.Ok); ASSERT(r = 2.0);
+  (* Both edges of the range are inside, and values beyond them are left out. *)
+  ASSERT(U.Histogram(x, 5, 1.0, 5.0, bins) = N.Ok); ASSERT((bins[0] = 1) & (bins[1] = 1) & (bins[2] = 1) & (bins[3] = 2));
+  ASSERT(U.Histogram(x, 5, 2.0, 2.0, bins) = N.InvalidRange); ASSERT(U.Histogram(x, 6, 1.0, 5.0, bins) = N.InvalidRange);
+  ASSERT(U.Histogram(x, 5, 0.0, N.Infinity, bins) = N.InvalidRange); ASSERT(bins[3] = 2);
+  ASSERT(U.Histogram(x, 5, 4.5, 8.5, bins) = N.Ok); ASSERT((bins[0] = 1) & (bins[1] + bins[2] + bins[3] = 0));
+  ASSERT(U.BinEdge(1.0, 5.0, 4, 4) = 5.0); ASSERT(U.BinEdge(1.0, 5.0, 4, 1) = 2.0); ASSERT(N.IsNaN(U.BinEdge(1.0, 5.0, 4, 5)));
+  (* The smallest and the widest range, and a tiny value beside a huge one. *)
+  y[0] := 0.0; y[1] := N.MinReal; y[2] := 1.2345678901234567E-300; y[3] := N.MaxReal; y[4] := -N.MaxReal;
+  ASSERT(U.Quantile(y, 5, 0.75, r) = N.Ok); ASSERT(r = y[2]);
+  ASSERT(U.BinEdge(y[2], y[3], 4, 0) = y[2]); ASSERT(U.BinEdge(y[4], y[2], 4, 4) = y[2]);
+  ASSERT(U.Histogram(y, 5, 0.0, N.MinReal, bins) = N.Ok); ASSERT((bins[0] = 1) & (bins[3] = 1));
+  ASSERT(U.Histogram(y, 5, -N.MaxReal, N.MaxReal, bins) = N.Ok); ASSERT((bins[0] = 1) & (bins[1] = 0) & (bins[2] = 3) & (bins[3] = 1));
+  (* A summary is a value, and may be merged with itself. *)
+  ASSERT(U.Summarize(x, 5, s) = N.Ok); t := s; R.Merge(s, s); ASSERT((R.Count(s) = 10) & (R.Count(t) = 5));
+  ASSERT(R.PopulationVariance(s, r) = N.Ok); ASSERT(r = 2.0); ASSERT(R.PopulationVariance(t, r) = N.Ok); ASSERT(r = 2.0);
+  R.Add(t, N.Infinity); ASSERT(R.Mean(t, r) = N.NotFinite); R.Merge(s, t); ASSERT(R.Maximum(s, r) = N.NotFinite); ASSERT(r = 2.0);
+  R.Reset(s); ASSERT(R.Count(s) = 0); R.Merge(s, s); ASSERT(R.Mean(s, r) = N.TooFew);
+  ASSERT(U.SummarizePairs(x, y, 5, p) = N.Ok); q := p; P.Merge(p, p); ASSERT((P.Count(p) = 10) & (P.Count(q) = 5));
+  P.Add(p, 1.0, N.NaN); ASSERT(P.Fit(p, line) = N.NotFinite); P.Reset(p); ASSERT(P.Count(p) = 0)
+END Samples;
+
+(* Every parameter out of range, what a distribution not set up gives, and the round
+   trip through both inverses. *)
+PROCEDURE Distributions;
+VAR d, e: D.Distribution; s: Random.State; x: ARRAY 3 OF REAL; k: INTEGER;
+BEGIN
+  Random.Seed(s, 1); x[0] := 7.0;
+  ASSERT(N.IsNaN(D.Density(d, 0.0)) & N.IsNaN(D.Lower(d, 0.0)) & N.IsNaN(D.Upper(d, 0.0)) & N.IsNaN(D.Sample(s, d)));
+  ASSERT(N.IsNaN(D.InverseLower(d, 0.5)) & N.IsNaN(D.InverseUpper(d, 0.5)) & N.IsNaN(D.Mean(d)) & N.IsNaN(D.Variance(d)));
+  ASSERT(D.Fill(s, d, 3, x) = N.InvalidRange); ASSERT(x[0] = 7.0);
+  ASSERT(D.Binomial(20, 0.3, d) = N.Ok);
+  ASSERT(D.Normal(0.0, 0.0, d) = N.InvalidRange); ASSERT(D.Normal(N.Infinity, 1.0, d) = N.InvalidRange);
+  ASSERT(D.Normal(0.0, N.NaN, d) = N.InvalidRange); ASSERT(D.LogNormal(0.0, -1.0, d) = N.InvalidRange);
+  ASSERT(D.Uniform(1.0, 1.0, d) = N.InvalidRange); ASSERT(D.Uniform(0.0, N.Infinity, d) = N.InvalidRange);
+  ASSERT(D.Exponential(0.0, d) = N.InvalidRange); ASSERT(D.Weibull(0.0, 1.0, d) = N.InvalidRange);
+  ASSERT(D.Gamma(1.0, -1.0, d) = N.InvalidRange); ASSERT(D.ChiSquared(0.0, d) = N.InvalidRange);
+  ASSERT(D.Beta(1.0, N.Infinity, d) = N.InvalidRange); ASSERT(D.Student(-1.0, d) = N.InvalidRange); ASSERT(D.F(1.0, 0.0, d) = N.InvalidRange);
+  ASSERT(D.Binomial(-1, 0.5, d) = N.InvalidRange); ASSERT(D.Binomial(D.MaxCount + 1, 0.5, d) = N.InvalidRange);
+  ASSERT(D.Binomial(9, N.NextUp(1.0), d) = N.InvalidRange); ASSERT(D.NegativeBinomial(0.0, 0.5, d) = N.InvalidRange);
+  ASSERT(D.Geometric(0.0, d) = N.InvalidRange); ASSERT(D.Poisson(0.0, d) = N.InvalidRange); ASSERT(D.Poisson(N.Infinity, d) = N.InvalidRange);
+  ASSERT(D.Hypergeometric(D.MaxPopulation + 1, 1, 1, d) = N.InvalidRange); ASSERT(D.Hypergeometric(10, 11, 1, d) = N.InvalidRange);
+  ASSERT(D.Hypergeometric(10, 1, 11, d) = N.InvalidRange); ASSERT(D.Hypergeometric(10, -1, 1, d) = N.InvalidRange);
+  ASSERT(D.Student(4.4501477170144023E-308, d) = N.InvalidRange); ASSERT(D.ChiSquared(4.4501477170144023E-308, d) = N.InvalidRange); ASSERT(D.F(1.0, N.MinReal, d) = N.InvalidRange);
+  (* Everything else goes from one end of the REALs to the other. *)
+  ASSERT(D.Beta(N.MinReal, N.MaxReal, e) = N.Ok); ASSERT(D.Gamma(N.MaxReal, N.MinReal, e) = N.Ok); ASSERT(D.Poisson(N.MaxReal, e) = N.Ok); ASSERT(D.Mean(e) = N.MaxReal);
+  ASSERT(D.Student(4.450147717014403E-308, e) = N.Ok); ASSERT(D.F(4.450147717014403E-308, N.MaxReal, e) = N.Ok); ASSERT(D.Geometric(N.MinReal, e) = N.Ok); ASSERT(D.Binomial(D.MaxCount, 0.5, e) = N.Ok);
+  (* d is still the binomial distribution. A value is found again from either tail. *)
+  ASSERT(D.Mean(d) = 6.0);
+  FOR k := 0 TO 20 DO
+    ASSERT(D.InverseLower(d, D.Lower(d, FLT(k))) = FLT(k)); ASSERT(D.InverseUpper(d, D.Upper(d, FLT(k))) = FLT(k));
+    IF k < 18 THEN ASSERT(D.InverseLower(d, N.NextUp(D.Lower(d, FLT(k)))) = FLT(k + 1)) END
+  END;
+  ASSERT(D.Fill(s, d, 4, x) = N.InvalidRange); ASSERT(D.Fill(s, d, -1, x) = N.InvalidRange); ASSERT(x[0] = 7.0);
+  ASSERT(D.Fill(s, d, 2, x) = N.Ok); ASSERT((x[0] >= 0.0) & (x[2] = 0.0));
+  (* The far tail keeps its digits, where 1 - Lower has none. *)
+  ASSERT(D.Normal(0.0, 1.0, d) = N.Ok); ASSERT(D.Lower(d, 10.0) = 1.0); ASSERT((D.Upper(d, 10.0) > 7.6E-24) & (D.Upper(d, 10.0) < 7.7E-24));
+  ASSERT(D.Upper(d, 10.0) = D.Lower(d, -10.0)); ASSERT(D.InverseUpper(d, 0.0) = N.Infinity); ASSERT(D.InverseLower(d, 0.0) = -N.Infinity)
+END Distributions;
+
+PROCEDURE Words;
+VAR i: INTEGER;
+BEGIN
+  FOR i := N.Ok TO N.DivideByZero DO ASSERT(T.Describe(i) # "Unknown status.") END;
+  ASSERT(T.Describe(-1) = "Unknown status.")
+END Words;
+
+PROCEDURE main(): INTEGER;
+BEGIN
+  ASSERT(N.Pi = 3.141592653589793);      (* as its comment says *)
+  Neighbours; Closeness; Between; Sums; Domains; Parts; Samples; Distributions; Words
+RETURN 0
+END main;
+END Main.

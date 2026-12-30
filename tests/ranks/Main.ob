@@ -1,0 +1,59 @@
+MODULE Main;
+(* MannWhitney against plain enumeration: every pattern of ties of up to 8 values and every split of
+   them, with every sum of ranks that occurs. Of 9 and 10 values every pattern and split, with one sum. *)
+IMPORT N := Numbers, H := Numbers.Tests;
+
+VAR value, doubled, ways: ARRAY 128 OF INTEGER; x, y: ARRAY 10 OF REAL; tried: INTEGER;
+
+(* Bit i of pattern: value i + 1 is larger than value i. doubled[i] is twice the middle rank. *)
+PROCEDURE Rank(n, pattern: INTEGER);
+VAR i, j, k, bits: INTEGER;
+BEGIN
+  value[0] := 0; bits := pattern; FOR i := 1 TO n - 1 DO value[i] := value[i - 1] + bits MOD 2; bits := bits DIV 2 END;
+  i := 0;
+  WHILE i < n DO
+    j := i; WHILE (j < n) & (value[j] = value[i]) DO INC(j) END;
+    FOR k := i TO j - 1 DO doubled[k] := i + j + 1 END; i := j
+  END
+END Rank;
+
+(* The sum of the doubled ranks of the values in set, or -1 if it does not hold m of them. *)
+PROCEDURE SumOf(n, m, set: INTEGER): INTEGER;
+VAR i, sum, held: INTEGER;
+BEGIN
+  sum := 0; held := 0; FOR i := 0 TO n - 1 DO IF ODD(ASR(set, i)) THEN INC(held); sum := sum + doubled[i] END END;
+  IF held # m THEN sum := -1 END
+RETURN sum
+END SumOf;
+
+PROCEDURE Ask(n, m, set, sum: INTEGER);
+VAR i, a, b, low, high, all: INTEGER; r: H.Result;
+BEGIN
+  a := 0; b := 0; low := 0; high := 0; all := 0;
+  FOR i := 0 TO n - 1 DO IF ODD(ASR(set, i)) THEN x[a] := FLT(value[i]); INC(a) ELSE y[b] := FLT(value[i]); INC(b) END END;
+  FOR i := 0 TO LEN(ways) - 1 DO all := all + ways[i]; IF i <= sum THEN low := low + ways[i] END; IF i >= sum THEN high := high + ways[i] END END;
+  ASSERT(H.MannWhitney(x, m, y, n - m, r) = N.Ok); ASSERT(r.exact);
+  ASSERT((r.less = FLT(low) / FLT(all)) & (r.greater = FLT(high) / FLT(all))); INC(tried)
+END Ask;
+
+PROCEDURE main(): INTEGER;
+VAR n, m, pattern, set, sum, i: INTEGER; asked: ARRAY 128 OF BOOLEAN;
+BEGIN
+  tried := 0;
+  FOR n := 2 TO 10 DO
+    FOR pattern := 1 TO LSL(1, n - 1) - 1 DO      (* 0 would be: all are the same *)
+      Rank(n, pattern);
+      FOR m := 1 TO n - 1 DO
+        FOR i := 0 TO LEN(ways) - 1 DO ways[i] := 0; asked[i] := FALSE END;
+        FOR set := 0 TO LSL(1, n) - 1 DO sum := SumOf(n, m, set); IF sum >= 0 THEN INC(ways[sum]) END END;
+        FOR set := 0 TO LSL(1, n) - 1 DO
+          sum := SumOf(n, m, set);
+          IF sum >= 0 THEN IF ~asked[sum] THEN Ask(n, m, set, sum); asked[sum] := TRUE; IF n > 8 THEN FOR i := 0 TO LEN(asked) - 1 DO asked[i] := TRUE END END END END
+        END
+      END
+    END
+  END;
+  ASSERT(tried > 15000)
+RETURN 0
+END main;
+END Main.

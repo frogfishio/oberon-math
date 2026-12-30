@@ -1,0 +1,146 @@
+MODULE Main;
+(* A draft against a plain array to which the same is done, at every size of piece. *)
+IMPORT D := Numbers.Draft, M := Numbers.Matrix, Time, Math, Text, IO.Console;
+
+CONST Most = 1000000;
+
+TYPE
+  Flat = ARRAY Most OF REAL; Holder = RECORD name: STRING; draft: D.Draft END;
+  Few = POINTER TO RECORD of: ARRAY 2 OF Holder END; Many = POINTER TO RECORD of: ARRAY 8 OF Holder END;
+
+VAR seed: INTEGER; plain, back: Flat; clock: Time.Clock;
+
+PROCEDURE Random(n: INTEGER): INTEGER;
+BEGIN seed := (seed * 48271) MOD 2147483647
+RETURN seed MOD n
+END Random;
+
+PROCEDURE Check(a: M.Matrix; rows, columns: INTEGER);
+VAR i: INTEGER;
+BEGIN
+  ASSERT((M.Rows(a) = rows) & (M.Columns(a) = columns)); M.GetRows(a, 0, rows, back);
+  FOR i := 0 TO rows * columns - 1 DO ASSERT(back[i] = plain[i]) END;
+  IF rows * columns > 0 THEN i := Random(rows * columns); ASSERT(M.Get(a, i DIV columns, i MOD columns) = plain[i]) END
+END Check;
+
+(* Start, write at random places, read back, make the matrix, change it again *)
+PROCEDURE Written(rows, columns: INTEGER);
+VAR d: D.Draft; a, b: M.Matrix; i, k, n, first, some: INTEGER;
+BEGIN
+  n := rows * columns; FOR i := 0 TO n - 1 DO plain[i] := 0.0 END;
+  ASSERT(D.Start(rows, columns, d) = D.Ok);
+  IF n > 0 THEN
+    FOR i := 1 TO Math.Min(3 * n, 200000) DO
+      k := Random(n); IF k MOD 5 = 0 THEN ASSERT(D.Get(d, k DIV columns, k MOD columns) = plain[k]) END;
+      plain[k] := FLT(i); D.Put(d, k DIV columns, k MOD columns, plain[k])
+    END;
+    ASSERT(D.Get(d, rows - 1, columns - 1) = plain[n - 1])
+  END;
+  ASSERT(D.Finish(d, a) = D.Ok); Check(a, rows, columns);
+  ASSERT(D.Edit(a, d) = D.Ok);
+  IF n > 0 THEN
+    k := Random(n); b := a; ASSERT(D.Get(d, k DIV columns, k MOD columns) = plain[k]);
+    D.Put(d, k DIV columns, k MOD columns, -0.5); ASSERT(M.Get(a, k DIV columns, k MOD columns) = plain[k]); ASSERT(D.Get(d, k DIV columns, k MOD columns) = -0.5);
+    ASSERT(D.Finish(d, b) = D.Ok); Check(a, rows, columns); plain[k] := -0.5; Check(b, rows, columns);
+    (* a block of rows, in and out, and nothing else changes *)
+    ASSERT(D.Edit(b, d) = D.Ok); first := Random(rows); some := 1 + Random(rows - first);
+    FOR i := 0 TO some * columns - 1 DO back[i] := FLT(i) + 0.25; plain[first * columns + i] := back[i] END;
+    D.PutRows(d, first, some, back); D.PutRows(d, rows, 0, back); ASSERT(D.Finish(d, b) = D.Ok); Check(b, rows, columns);
+    first := Random(rows); some := 1 + Random(rows - first); back[some * columns] := 77.0; M.GetRows(b, first, some, back);
+    FOR i := 0 TO some * columns - 1 DO ASSERT(back[i] = plain[first * columns + i]) END; ASSERT(back[some * columns] = 77.0);
+    FOR i := 1 TO 50 DO                         (* single rows, a small part of a large piece *)
+      first := Random(rows); k := Random(columns); M.GetRows(b, first, 1, back); ASSERT(back[k] = plain[first * columns + k])
+    END
+  ELSE D.PutRows(d, 0, rows, back); ASSERT(D.Finish(d, b) = D.Ok); Check(b, rows, columns)
+  END
+END Written;
+
+(* Rows that come one element at a time, from an empty draft and behind rows that are there *)
+PROCEDURE Appended(first, rows, columns: INTEGER);
+VAR d: D.Draft; a, keep: M.Matrix; i, n: INTEGER;
+BEGIN
+  n := rows * columns; FOR i := 0 TO n - 1 DO plain[i] := FLT(i) + 0.5 END;
+  ASSERT(D.Start(first, columns, d) = D.Ok); D.PutRows(d, 0, first DIV 2, plain);          (* the other half stays 0 *)
+  ASSERT(D.Finish(d, a) = D.Ok); ASSERT(D.Edit(a, d) = D.Ok);
+  FOR i := first * columns TO n - 2 DO D.Append(d, plain[i]) END;
+  IF columns > 1 THEN keep := a; ASSERT(D.Finish(d, a) = D.TooFew); ASSERT(M.Equal(a, keep)); ASSERT(D.Get(d, rows - 1, columns - 2) = plain[n - 2]) END;
+  D.Append(d, plain[n - 1]); D.Put(d, rows - 1, 0, -1.0); plain[(rows - 1) * columns] := -1.0;
+  FOR i := (first DIV 2) * columns TO first * columns - 1 DO plain[i] := 0.0 END;
+  ASSERT(D.Finish(d, a) = D.Ok); Check(a, rows, columns)
+END Appended;
+
+(* What is opened, finished, dropped and opened again *)
+PROCEDURE Life;
+VAR d: D.Draft; h: ARRAY 3 OF Holder; a, b: M.Matrix; i: INTEGER;
+
+  PROCEDURE Work(VAR h: Holder; x: REAL);
+  BEGIN ASSERT(D.Start(2, 2, h.draft) = D.Ok); D.Put(h.draft, 1, 0, x) END Work;
+
+BEGIN
+  D.Drop(d); ASSERT(D.Start(2, 2, d) = D.Ok); D.Put(d, 0, 1, 7.0); D.Drop(d); D.Drop(d);
+  ASSERT(D.Start(1, 2, d) = D.Ok); ASSERT(D.Get(d, 0, 1) = 0.0); D.Put(d, 0, 1, 8.0);
+  ASSERT(D.Start(1, 2, d) = D.Ok); ASSERT(D.Get(d, 0, 1) = 0.0); D.Put(d, 0, 0, 1.0 / 3.0);     (* a second Start gives the first draft up *)
+  ASSERT(D.Finish(d, a) = D.Ok); ASSERT(M.Format(a) = "0.3333333333333333 0.0"); D.Drop(d);
+  FOR i := 0 TO 2 DO Work(h[i], FLT(i + 1)) END;
+  FOR i := 2 TO 0 BY -1 DO ASSERT(D.Finish(h[i].draft, b) = D.Ok); ASSERT(M.Get(b, 1, 0) = FLT(i + 1)) END;
+  ASSERT(D.Start(1, 1, h[0].draft) = D.Ok); h[1] := h[0]; D.Put(h[0].draft, 0, 0, 4.0); ASSERT(D.Start(3, 1, h[1].draft) = D.Ok);          (* the copy becomes a draft of its own *)
+  D.Put(h[0].draft, 0, 0, 5.0); D.Put(h[1].draft, 2, 0, 6.0); ASSERT(D.Finish(h[0].draft, a) = D.Ok); ASSERT(D.Finish(h[1].draft, b) = D.Ok);
+  ASSERT(M.Format(a) = "5.0"); ASSERT(M.Format(b) = "0.0; 0.0; 6.0");
+  (* a draft goes on where its record goes *)
+  Work(h[0], 4.0); h[1] := h[0]; ASSERT(D.Get(h[0].draft, 1, 0) = 4.0); ASSERT(D.Get(h[1].draft, 1, 0) = 4.0); D.Put(h[1].draft, 0, 0, 5.0); D.Drop(h[0].draft); h[2] := h[1]; ASSERT(D.Finish(h[2].draft, a) = D.Ok); ASSERT(M.Format(a) = "5.0 0.0; 4.0 0.0");
+  D.Drop(h[1].draft); ASSERT(D.Start(1, 1, h[1].draft) = D.Ok); D.Put(h[1].draft, 0, 0, 9.0); ASSERT(D.Finish(h[1].draft, b) = D.Ok); ASSERT(M.Format(b) = "9.0"); ASSERT(M.Format(a) = "5.0 0.0; 4.0 0.0");
+  ASSERT(D.Start(200000, 200000, d) = D.TooLarge); D.Drop(d);
+  ASSERT(D.Start(1, 1, d) = D.Ok); D.Put(d, 0, 0, 3.0); ASSERT(D.Start(200000, 200000, d) = D.TooLarge); ASSERT(D.Get(d, 0, 0) = 3.0); D.Drop(d);
+  ASSERT(D.Start(5000, 5000, d) = D.Ok); D.Put(d, 4999, 4999, 1.0); ASSERT(D.Get(d, 4999, 4999) = 1.0); ASSERT(D.Get(d, 4999, 0) = 0.0); ASSERT(D.Finish(d, a) = D.Ok);
+  ASSERT((M.Get(a, 4999, 4999) = 1.0) & (M.Get(a, 4999, 4998) = 0.0) & (M.Norm(a) = 1.0))
+END Life;
+
+(* An array of drafts that grows in the middle of the work: all move to a larger one *)
+PROCEDURE Moved;
+VAR few: Few; many: Many; a: M.Matrix; i, k: INTEGER;
+BEGIN
+  NEW(few); NEW(many);
+  FOR i := 0 TO 1 DO ASSERT(D.Start(3000, 1, few.of[i].draft) = D.Ok); FOR k := 0 TO 1499 DO D.Put(few.of[i].draft, 2 * k, 0, FLT(k + i)) END END;
+  FOR i := 0 TO 1 DO many.of[i + 3] := few.of[i] END; FREE(few);
+  FOR i := 0 TO 1 DO FOR k := 0 TO 1499 DO D.Put(many.of[i + 3].draft, 2 * k + 1, 0, -FLT(k + i)) END END;
+  FOR i := 1 TO 0 BY -1 DO
+    ASSERT(D.Finish(many.of[i + 3].draft, a) = D.Ok); FOR k := 0 TO 1499 DO ASSERT((M.Item(a, 2 * k) = FLT(k + i)) & (M.Item(a, 2 * k + 1) = -FLT(k + i))) END
+  END;
+  FREE(many)
+END Moved;
+
+(* The time for n elements, written at random places and made into a matrix, the best of
+   three, in nanoseconds for each element *)
+PROCEDURE Cost(n: INTEGER): INTEGER;
+VAR d: D.Draft; a: M.Matrix; from, to: Time.Instant; took: Time.Duration; i, j, k, round, turns, best: INTEGER;
+BEGIN
+  best := 9223372036854775807; turns := Math.Max(1, 20000 DIV n);
+  FOR round := 1 TO 3 DO
+    Time.Now(clock, from);
+    FOR i := 1 TO turns DO
+      ASSERT(D.Start(n, 1, d) = D.Ok); k := 0; FOR j := 1 TO n DO D.Put(d, k, 0, 1.0); k := (k + 7919) MOD n END; ASSERT(D.Finish(d, a) = D.Ok)
+    END;
+    Time.Now(clock, to); ASSERT(Time.Elapsed(from, to, took)); best := Math.Min(best, Time.InNanoseconds(took) DIV (turns * n))
+  END
+RETURN best
+END Cost;
+
+PROCEDURE Growth;
+VAR small, middle, large: INTEGER;
+BEGIN
+  small := Cost(1000); middle := Cost(250000); ASSERT(middle < 4 * small + 200);
+  large := Cost(1000000); ASSERT(large < 4 * middle + 200);
+  ASSERT(Console.PrintLine("ns for each element, 1000, 250000 and 1000000: " + Text.FromInt(small) + " " + Text.FromInt(middle) + " " + Text.FromInt(large)) = 0)
+END Growth;
+
+PROCEDURE main(): INTEGER;
+BEGIN
+  seed := 1; Time.System(clock); Life; Moved; Growth;
+  Written(0, 0); Written(0, 3); Written(3, 0); Written(1, 1); Written(2, 3); Written(16, 1); Written(17, 1); Written(64, 16); Written(41, 25);
+  Written(5, 1500); Written(8192, 1); Written(8193, 1); Written(300, 217); Written(65537, 1); Written(724, 724); Written(3, 200000);
+  Appended(0, 1, 1); Appended(0, 7, 3); Appended(4, 9, 5); Appended(0, 1025, 1); Appended(30, 1100, 1); Appended(500, 1200, 7); Appended(3, 9, 8000); Appended(20, 600, 1000);
+  ASSERT(Console.PrintLine("good") = 0)
+RETURN 0
+END main;
+
+END Main.

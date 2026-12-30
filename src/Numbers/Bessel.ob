@@ -1,0 +1,298 @@
+(** The Bessel functions of whole order. J and Y solve x^2 y'' + x y' + (x^2 - n^2) y = 0,
+   I and K the equation with -(x^2 + n^2) instead.
+
+   No call traps. The time grows with the order, so an order beyond MaxOrder in
+   size gives a NaN, as do a NaN argument and x < 0 for Y and K. *)
+MODULE Numbers.Bessel;
+IMPORT Math, N := Numbers, W := Numbers.Internal.Wide, G := Numbers.Internal.Kernel;
+
+CONST
+  (* STOPGAP: an expansion for large orders is missing, whose time does not grow with the order. *)
+  (** The largest order, of either sign. The time of a call grows with the order. Beyond it the result is a NaN. *)
+  MaxOrder* = 1000000;  (* LIMITS.md#order-of-a-bessel-function *)
+  Far = 40.0;              (* from here the asymptotic series have 34 digits. LIMITS.md#changes-of-formula *)
+  Near = 1.0E-60;          (* below this only the leading term counts. LIMITS.md#parts-too-small-to-count *)
+  Done = 1.0E-33;  (* LIMITS.md#parts-too-small-to-count *)
+  Block = 300;             (* values are scaled by 2^Block to stay in range *)
+  Large = 2.037035976334486E+90;   (* 2^Block. LIMITS.md#staying-inside-the-reals *)
+
+(* (x/2)^k / k! for x > 0, or its inverse, as r * 2^n. *)
+PROCEDURE Lead(k: INTEGER; x: REAL; inverse: BOOLEAN; VAR r: W.Real; VAR n: INTEGER);
+VAR a, b: W.Real;
+BEGIN
+  W.Set(x, 0.0, a); W.LogScaled(a, -1, a); W.MultiplyReal(a, FLT(k), a);
+  W.Set(FLT(k + 1), 0.0, b); G.LogGamma(b, b); W.Subtract(a, b, a);
+  IF inverse THEN W.Negate(a, a) END;
+  W.Exp(a, r, n)
+END Lead;
+
+(* The sum over k of (sign x^2/4)^k n! / (k! (n + k)!), as r * 2^e. *)
+PROCEDURE Series(n: INTEGER; x, sign: REAL; VAR r: W.Real; VAR e: INTEGER);
+VAR q, t, u: W.Real; k: INTEGER;
+BEGIN
+  W.Product(0.5 * x, 0.5 * x, q); IF sign < 0.0 THEN W.Negate(q, q) END;
+  W.Set(1.0, 0.0, r); t := r; k := 0; e := 0;
+  REPEAT
+    INC(k); W.Set(FLT(k) * FLT(n + k), 0.0, u); W.Divide(q, u, u);
+    W.Multiply(t, u, t); W.Add(r, t, r);
+    IF ABS(r.hi) > Large THEN W.Scale(r, -Block); W.Scale(t, -Block); e := e + Block END
+  UNTIL ABS(t.hi) <= Done * ABS(r.hi)
+END Series;
+
+(* The two sums of Hankel's asymptotic series for order n: p takes the even terms
+   and q the odd ones of a(k) / x^k, with a(k) = product of (4n^2 - (2j - 1)^2) / 8j.
+   Signs alternate within each if turning. *)
+PROCEDURE Asymptotic(n: INTEGER; x: REAL; turning: BOOLEAN; VAR p, q: W.Real);
+VAR t, u: W.Real; k, d: INTEGER; last: REAL;
+BEGIN
+  W.Set(1.0, 0.0, p); W.Set(0.0, 0.0, q);
+  IF x < 1.0E+40 THEN  (* LIMITS.md#parts-too-small-to-count *)
+    t := p; k := 0;
+    REPEAT
+      last := ABS(t.hi); INC(k); d := 4 * n * n - (2 * k - 1) * (2 * k - 1);
+      W.Product(8.0 * FLT(k), x, u); W.MultiplyReal(t, FLT(d), t); W.Divide(t, u, t);
+      IF ODD(k) THEN W.Add(q, t, q)
+      ELSE IF turning THEN W.Negate(t, t) END; W.Add(p, t, p)
+      END
+    UNTIL (ABS(t.hi) <= Done) OR (k > 2 * n) & (ABS(t.hi) >= last)  (* LIMITS.md#changes-of-formula *)
+  END
+END Asymptotic;
+
+(* J and Y of orders 0 and 1 for x >= Far, as r * 2^e. *)
+PROCEDURE Waves(x: REAL; VAR j0, j1, y0, y1: W.Real; VAR e: INTEGER);
+VAR s, c, sum, gap, p, q, t, u: W.Real; m: REAL;
+BEGIN
+  W.SinCos(x, s, c); W.Add(s, c, sum); W.Subtract(s, c, gap);
+  Asymptotic(0, x, TRUE, p, q);
+  W.Multiply(p, sum, t); W.Multiply(q, gap, u); W.Subtract(t, u, j0);
+  W.Multiply(p, gap, t); W.Multiply(q, sum, u); W.Add(t, u, y0);
+  Asymptotic(1, x, TRUE, p, q);
+  W.Multiply(p, gap, t); W.Multiply(q, sum, u); W.Add(t, u, j1);
+  W.Multiply(q, gap, t); W.Multiply(p, sum, u); W.Subtract(t, u, y1);
+  (* All times the square root of 1 / (pi x). *)
+  m := x; UNPK(m, e); IF ODD(e) THEN m := 2.0 * m; DEC(e) END;
+  W.Set(W.PiHi, W.PiLo, t); W.MultiplyReal(t, m, t); W.Sqrt(t, t); e := -(e DIV 2);
+  W.Divide(j0, t, j0); W.Divide(j1, t, j1); W.Divide(y0, t, y0); W.Divide(y1, t, y1)
+END Waves;
+
+(* From orders 0 and 1 in f and g to order n in g, all times 2^e, by
+   f(k + 1) = (2k / x) f(k) - f(k - 1), or with a plus sign if growing. *)
+PROCEDURE Climb(n: INTEGER; x: REAL; growing: BOOLEAN; f: W.Real; VAR g: W.Real; VAR e: INTEGER);
+VAR a, b, t, u: W.Real; k: INTEGER;
+BEGIN
+  a := f; b := g;
+  IF n = 0 THEN b := a END;
+  FOR k := 1 TO n - 1 DO
+    IF x > 1.0E+100 THEN W.Set(0.0, 0.0, t) ELSE W.Ratio(2.0 * FLT(k), x, t) END;
+    W.Multiply(t, b, t);
+    IF ~growing THEN W.Negate(a, a) END;
+    W.Add(t, a, u); a := b; b := u;
+    IF ABS(b.hi) > Large THEN W.Scale(a, -Block); W.Scale(b, -Block); e := e + Block END
+  END;
+  g := b
+END Climb;
+
+(* J of order n as jn * 2^e, and J and Y of orders 0 and 1, for x from 1 to
+   about n + Far, by Miller's downward recurrence. The values are scaled so that
+   J0 + 2 J2 + 2 J4 + ... = 1. Neumann's sums over the same values give Y. *)
+PROCEDURE Miller(n: INTEGER; x: REAL; VAR jn: W.Real; VAR e: INTEGER; VAR j0, j1, y0, y1: W.Real);
+VAR a, b, t, u, sum, even, odd, l: W.Real; m, k, top: INTEGER;
+BEGIN
+  top := Math.Max(n, FLOOR(x) + 1);
+  m := top + 30 + FLOOR(20.0 * N.Cbrt(FLT(top)));
+  W.Set(0.0, 0.0, a); W.Set(1.0, 0.0, b); sum := a; even := a; odd := a; jn := a; e := 0;
+  FOR k := m TO 0 BY -1 DO
+    (* b is the value of order k, a that of order k + 1. *)
+    IF k = n THEN jn := b; e := 0 END;
+    IF k = 1 THEN j1 := b END;
+    IF k > 0 THEN
+      IF ODD(k) THEN
+        IF k > 1 THEN (* (2j + 1) / (j (j + 1)) for k = 2j + 1 *)
+          W.Ratio(FLT(k), FLT((k DIV 2) * (k DIV 2 + 1)), t); W.Multiply(t, b, t);
+          IF ODD(k DIV 2) THEN W.Negate(t, t) END; W.Add(odd, t, odd)
+        END
+      ELSE
+        W.Add(sum, b, sum);
+        W.Ratio(4.0, FLT(k), t); W.Multiply(t, b, t);
+        IF ODD(k DIV 2) THEN W.Negate(t, t) END; W.Add(even, t, even)
+      END;
+      W.Ratio(2.0 * FLT(k), x, t); W.Multiply(t, b, t); W.Subtract(t, a, u); a := b; b := u;
+      IF ABS(b.hi) > Large THEN
+        W.Scale(a, -Block); W.Scale(b, -Block); W.Scale(sum, -Block);
+        W.Scale(even, -Block); W.Scale(odd, -Block);
+        IF k <= n THEN e := e - Block END
+      END
+    END
+  END;
+  W.Scale(sum, 1); W.Add(sum, b, sum);
+  W.Divide(jn, sum, jn); W.Divide(b, sum, j0); W.Divide(a, sum, j1);
+  W.Divide(even, sum, even); W.Divide(odd, sum, odd);
+  (* pi/2 Y0 = (ln(x/2) + Euler) J0 - even
+     pi/2 Y1 = (ln(x/2) + Euler - 1) J1 - J0 / x - odd *)
+  W.Set(x, 0.0, l); W.LogScaled(l, -1, l); W.Set(W.EulerHi, W.EulerLo, t); W.Add(l, t, l);
+  W.Multiply(l, j0, t); W.Subtract(t, even, y0);
+  W.AddReal(l, -1.0, l); W.Multiply(l, j1, t); W.DivideReal(j0, x, u);
+  W.Subtract(t, u, t); W.Subtract(t, odd, y1);
+  W.Set(0.5 * W.PiHi, 0.5 * W.PiLo, t); W.Divide(y0, t, y0); W.Divide(y1, t, y1)
+END Miller;
+
+(* The functions of the second kind of orders 0 and 1 for x <= 2, by their power
+   series: pi/2 Y if turning, else K. *)
+PROCEDURE Second(x: REAL; turning: BOOLEAN; VAR f0, f1: W.Real);
+VAR q, l, h, t, u, v, s0, s1, i0, i1: W.Real; k: INTEGER;
+BEGIN
+  W.Product(0.5 * x, 0.5 * x, q); IF turning THEN W.Negate(q, q) END;
+  W.Set(x, 0.0, l); W.LogScaled(l, -1, l); W.Set(W.EulerHi, W.EulerLo, t); W.Add(l, t, l);
+  (* i0 = sum of t(k), i1 = sum of t(k) / (k + 1), with t(k) = q^k / k!^2.
+     s0 = sum of h(k) t(k), s1 = sum of (h(k) + h(k + 1)) / 2 * t(k) / (k + 1),
+     with h(k) = 1 + 1/2 + ... + 1/k. *)
+  W.Set(1.0, 0.0, t); i0 := t; i1 := t; W.Set(0.0, 0.0, h); s0 := h; W.Set(0.5, 0.0, s1); k := 0;
+  REPEAT
+    INC(k); W.Multiply(t, q, t); W.DivideReal(t, FLT(k) * FLT(k), t);
+    W.Ratio(1.0, FLT(k), u); W.Add(h, u, h);
+    W.Add(i0, t, i0); W.Multiply(h, t, u); W.Add(s0, u, s0);
+    W.DivideReal(t, FLT(k + 1), v); W.Add(i1, v, i1);
+    W.Ratio(0.5, FLT(k + 1), u); W.Add(h, u, u); W.Multiply(u, v, u); W.Add(s1, u, s1)
+  UNTIL ABS(t.hi) <= 1.0E-36;  (* LIMITS.md#parts-too-small-to-count *)
+  (* K0 = s0 - l i0 and K1 = 1/x + x/2 (l i1 - s1). *)
+  W.Multiply(l, i0, u); W.Subtract(s0, u, f0);
+  W.Multiply(l, i1, u); W.Subtract(u, s1, u); W.MultiplyReal(u, 0.5 * x, u); W.Ratio(1.0, x, v);
+  IF turning THEN W.Negate(f0, f0); W.Subtract(u, v, f1) ELSE W.Add(u, v, f1) END
+END Second;
+
+(* K of orders 0 and 1, both times 2^e, for x > 0. *)
+PROCEDURE Decays(x: REAL; VAR k0, k1: W.Real; VAR e: INTEGER);
+CONST Points = 16.0;
+VAR t, u, c, v, p, q: W.Real; j, n: INTEGER;
+BEGIN
+  IF x <= 2.0 THEN Second(x, FALSE, k0, k1); e := 0  (* LIMITS.md#changes-of-formula *)
+  ELSE
+    IF x < Far THEN
+      (* The trapezoidal rule on exp(-x cosh t) cosh(n t): for this integrand its
+         error falls like exp(-2 pi^2 / step). *)
+      W.Set(0.5, 0.0, k0); k1 := k0; j := 0;
+      REPEAT
+        INC(j); W.Set(FLT(j) / Points, 0.0, t); W.Exp(t, t, n); W.Scale(t, n);
+        W.Set(1.0, 0.0, u); W.Divide(u, t, u); W.Add(t, u, c); W.Scale(c, -1);
+        W.AddReal(c, -1.0, t); W.MultiplyReal(t, -x, t);
+        W.Exp(t, v, n); W.Scale(v, n);
+        W.Add(k0, v, k0); W.Multiply(v, c, v); W.Add(k1, v, k1)
+      UNTIL v.hi <= Done;
+      W.Scale(k0, -4); W.Scale(k1, -4); e := 0
+    ELSE
+      Asymptotic(0, x, FALSE, p, q); W.Add(p, q, k0);
+      Asymptotic(1, x, FALSE, p, q); W.Add(p, q, k1);
+      e := 0; v := k0; W.Set(x, 0.0, t); IF x > 1.0E+100 THEN W.Set(1.0E+100, 0.0, t) END;  (* LIMITS.md#staying-inside-the-reals *)
+      W.Set(0.5 * W.PiHi, 0.5 * W.PiLo, u); W.Divide(u, t, u); W.Sqrt(u, u);
+      W.Multiply(k0, u, k0); W.Multiply(k1, u, k1)
+    END;
+    W.Set(-x, 0.0, t); W.Exp(t, t, n); W.Multiply(k0, t, k0); W.Multiply(k1, t, k1); e := e + n
+  END
+END Decays;
+
+(* The order as given, and whether the value changes sign with it: f(-n) = (-1)^n f(n). *)
+PROCEDURE Order(VAR n: INTEGER; VAR negative: BOOLEAN): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN
+  ok := (n >= -MaxOrder) & (n <= MaxOrder);
+  IF ok THEN negative := (n < 0) & ODD(n); n := ABS(n) END
+RETURN ok
+END Order;
+
+(** The first kind, bounded: J(0, 0) = 1. J(-n, x) = J(n, -x) = (-1)^n J(n, x).
+   Right beside a zero, such as 2.404825557695773 for J(0, x), only 30 digits after the point are good. *)
+PROCEDURE J*(n: INTEGER; x: REAL): REAL;
+VAR y: REAL; negative: BOOLEAN; r, s, j0, j1, y0, y1: W.Real; e, k: INTEGER;
+BEGIN
+  IF ~Order(n, negative) OR (x # x) THEN y := N.NaN
+  ELSE
+    IF (x < 0.0) & ODD(n) THEN negative := ~negative END; x := ABS(x);
+    IF x = 0.0 THEN y := FLT(ORD(n = 0))
+    ELSIF x = N.Infinity THEN y := 0.0
+    ELSE
+      IF 0.25 * x * x <= 2.0 * FLT(n + 1) THEN  (* LIMITS.md#changes-of-formula *)
+        Lead(n, x, FALSE, r, e); Series(n, x, -1.0, s, k); W.Multiply(r, s, r); e := e + k
+      ELSIF (x >= Far) & (FLT(n) <= x) THEN Waves(x, j0, r, y0, y1, e); Climb(n, x, FALSE, j0, r, e)
+      ELSE Miller(n, x, r, e, j0, j1, y0, y1)
+      END;
+      y := W.Round(r, e)
+    END;
+    IF negative THEN y := -y END
+  END
+RETURN y
+END J;
+
+(** The second kind. -Infinity at 0. Y(-n, x) = (-1)^n Y(n, x).
+   Right beside a zero, such as 0.8935769662791675 for Y(0, x), only 30 digits after the point are good. *)
+PROCEDURE Y*(n: INTEGER; x: REAL): REAL;
+VAR y: REAL; negative: BOOLEAN; r, s, y0, j0, j1: W.Real; e, k: INTEGER;
+BEGIN
+  IF ~Order(n, negative) OR ~(x >= 0.0) THEN y := N.NaN
+  ELSE
+    IF x = 0.0 THEN y := -N.Infinity
+    ELSIF x = N.Infinity THEN y := 0.0
+    ELSE
+      IF (n > 0) & (x < Near) THEN
+        (* -(n - 1)! (2/x)^n / pi *)
+        Lead(n, x, TRUE, r, e); W.MultiplyReal(r, -FLT(n), r);
+        W.Set(W.PiHi, W.PiLo, s); W.MultiplyReal(s, FLT(n) * FLT(n), s); W.Divide(r, s, r)
+      ELSE
+        IF x <= 2.0 THEN  (* LIMITS.md#changes-of-formula *)
+          Second(x, TRUE, y0, r); W.Set(0.5 * W.PiHi, 0.5 * W.PiLo, s);
+          W.Divide(y0, s, y0); W.Divide(r, s, r); e := 0
+        ELSIF x < Far THEN Miller(0, x, s, k, j0, j1, y0, r); e := 0
+        ELSE Waves(x, j0, j1, y0, r, e)
+        END;
+        Climb(n, x, FALSE, y0, r, e)
+      END;
+      y := W.Round(r, e)
+    END;
+    IF negative THEN y := -y END
+  END
+RETURN y
+END Y;
+
+(** The modified function of the first kind, which grows like exp(|x|).
+   I(-n, x) = I(n, x) and I(n, -x) = (-1)^n I(n, x). *)
+PROCEDURE I*(n: INTEGER; x: REAL): REAL;
+VAR y: REAL; negative: BOOLEAN; r, s, p, q: W.Real; e, k: INTEGER;
+BEGIN
+  IF ~Order(n, negative) OR (x # x) THEN y := N.NaN
+  ELSE
+    negative := (x < 0.0) & ODD(n); x := ABS(x);
+    IF x = 0.0 THEN y := FLT(ORD(n = 0))
+    ELSIF x - FLT(n) * FLT(n) / (2.0 * x) > 800.0 THEN y := N.Infinity  (* LIMITS.md#results-outside-the-reals *)
+    ELSE
+      IF (x >= Far) & (FLT(n) * FLT(n) <= x) THEN
+        Asymptotic(n, x, FALSE, p, q); W.Subtract(p, q, r);
+        W.Set(2.0 * W.PiHi, 2.0 * W.PiLo, s); W.MultiplyReal(s, x, s); W.Sqrt(s, s);
+        W.Divide(r, s, r); W.Set(x, 0.0, s); W.Exp(s, s, e); W.Multiply(r, s, r)
+      ELSE Lead(n, x, FALSE, r, e); Series(n, x, 1.0, s, k); W.Multiply(r, s, r); e := e + k
+      END;
+      y := W.Round(r, e)
+    END;
+    IF negative THEN y := -y END
+  END
+RETURN y
+END I;
+
+(** The modified function of the second kind, which falls like exp(-x). Infinity at
+   0. K(-n, x) = K(n, x). *)
+PROCEDURE K*(n: INTEGER; x: REAL): REAL;
+VAR y: REAL; negative: BOOLEAN; r, k0: W.Real; e: INTEGER;
+BEGIN
+  IF ~Order(n, negative) OR ~(x >= 0.0) THEN y := N.NaN
+  ELSIF x = 0.0 THEN y := N.Infinity
+  ELSIF x > 1.0E+15 THEN y := 0.0  (* LIMITS.md#results-outside-the-reals *)
+  ELSE
+    IF (n > 0) & (x < Near) THEN
+      (* (n - 1)! (2/x)^n / 2 *)
+      Lead(n, x, TRUE, r, e); W.DivideReal(r, FLT(n), r); W.Scale(r, -1)
+    ELSE Decays(x, k0, r, e); Climb(n, x, TRUE, k0, r, e)
+    END;
+    y := W.Round(r, e)
+  END
+RETURN y
+END K;
+
+END Numbers.Bessel.

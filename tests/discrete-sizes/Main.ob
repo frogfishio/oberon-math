@@ -1,0 +1,39 @@
+(* A size that Catalogue.Start does not take stops the program, so each pair of
+   sizes is tried in a copy of this one. Above all 0, which a caller may have
+   computed by mistake, must not pass for "no condition". The four copies with a wrong
+   size are meant to stop at an assertion, with exit status 1. A program that stops so
+   writes no heap report, so four of the eight copies have none. *)
+MODULE Main;
+IMPORT Catalogue := Numbers.Catalogue, Process, Children := Process.Children, Text;
+
+CONST Second = 1000;                                   (* milliseconds *)
+
+PROCEDURE Size(index: INTEGER): INTEGER;
+VAR text: STRING; value, at: INTEGER;
+BEGIN ASSERT(Process.Argument(index, text) = 0); ASSERT(Text.ParseInt(text, value, at) = 0)
+RETURN value
+END Size;
+
+(* FALSE if the copy stopped at an assertion. Any other ending is an error of the test. *)
+PROCEDURE Taken(clique, independent: INTEGER): BOOLEAN;
+VAR name: STRING; args: ARRAY 2 OF STRING; child: Children.Child; outcome: Children.Outcome;
+BEGIN
+  ASSERT(Process.ProgramName(name) = 0); args[0] := Text.FromInt(clique); args[1] := Text.FromInt(independent);
+  ASSERT(Children.Start(child, name, args, 2) = Children.Ok); ASSERT(Children.Wait(child, 60 * Second, outcome) = Children.Ok);
+  ASSERT(Children.Kind(outcome) = Children.Exited); ASSERT((Children.Code(outcome) = 0) OR (Children.Code(outcome) = 1))
+RETURN Children.Code(outcome) = 0
+END Taken;
+
+PROCEDURE main(): INTEGER;
+VAR c: Catalogue.Catalogue;
+BEGIN
+  IF Process.ArgumentCount() = 2 THEN Catalogue.Start(Size(0), Size(1), c); ASSERT(Catalogue.Count(c) = 1)
+  ELSE
+    ASSERT(Taken(3, 5)); ASSERT(Taken(1, 1)); ASSERT(Taken(3, Catalogue.Any)); ASSERT(Taken(Catalogue.Any, 3));
+    ASSERT(~Taken(0, 5));
+    ASSERT(~Taken(3, 0));
+    ASSERT(~Taken(-2, 5)); ASSERT(~Taken(3, -2))
+  END
+RETURN 0
+END main;
+END Main.

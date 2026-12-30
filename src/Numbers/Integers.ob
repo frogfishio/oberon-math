@@ -1,0 +1,477 @@
+(** Number theory on INTEGER, exact over the whole range.
+
+     IF I.IsPrime(n) THEN ... END;
+     status := I.Factor(360, f);          (* 2^3 3^2 5 *)
+     x := I.PowerMod(3, 1000000, 97)
+
+   A result that does not fit gives Numbers.TooLarge and leaves the caller's variable
+   alone. Nothing overflows on the way to a result that fits. *)
+MODULE Numbers.Integers;
+IMPORT SYSTEM, Math, N := Numbers, R := Numbers.Internal.Remainders;
+
+CONST
+  (** The largest INTEGER, 2^63 - 1. *)
+  MaxInteger* = 9223372036854775807;  (* LIMITS.md#what-an-integer-holds *)
+  (** The length of the arrays in Factors: no INTEGER has more different prime factors. *)
+  MaxPrimes* = 15;  (* LIMITS.md#what-an-integer-holds *)
+
+TYPE
+  (** The prime factors of a number: it is the product of prime[i]^power[i] for i < count. The primes
+     are different, and rise. *)
+  Factors* = RECORD
+    count*: INTEGER;
+    prime*, power*: ARRAY MaxPrimes OF INTEGER
+  END;
+
+PROCEDURE Word(x: INTEGER): UINT64;
+BEGIN RETURN SYSTEM.VAL(UINT64, x) END Word;
+
+PROCEDURE Whole(x: UINT64): INTEGER;
+BEGIN RETURN SYSTEM.VAL(INTEGER, x) END Whole;
+
+(* ---- Divisors in common ---- *)
+
+(** The greatest common divisor, never negative. GCD(0, 0) is 0. Traps, as -MIN(INTEGER)
+   does, where it would be 2^63: for the least INTEGER with itself or with 0. *)
+PROCEDURE GCD*(a, b: INTEGER): INTEGER;
+VAR t: INTEGER;
+BEGIN
+  WHILE b # 0 DO IF b = -1 THEN t := 0 ELSE t := a MOD b END; a := b; b := t END;
+  IF a < 0 THEN a := -a END
+RETURN a
+END GCD;
+
+(** The least common multiple, never negative. *)
+PROCEDURE LCM*(a, b: INTEGER; VAR multiple: INTEGER): INTEGER;
+VAR status, r: INTEGER; fits: BOOLEAN;
+BEGIN
+  IF (a = 0) OR (b = 0) THEN multiple := 0; status := N.Ok
+  ELSIF (a = -MaxInteger - 1) OR (b = -MaxInteger - 1) THEN status := N.TooLarge
+  ELSE
+    fits := Math.Multiply(ABS(a) DIV GCD(a, b), ABS(b), r); status := N.TooLarge;
+    IF fits THEN multiple := r; status := N.Ok END
+  END
+RETURN status
+END LCM;
+
+(** gcd = a x + b y. *)
+PROCEDURE ExtendedGCD*(a, b: INTEGER; VAR gcd, x, y: INTEGER): INTEGER;
+VAR status, r, q, x0, y0, x1, y1, t: INTEGER;
+BEGIN
+  IF (a = -MaxInteger - 1) & ((b = 0) OR (b = a)) OR (b = -MaxInteger - 1) & (a = 0) THEN status := N.TooLarge
+  ELSE
+    x0 := 1; y0 := 0; x1 := 0; y1 := 1; status := N.Ok;
+    IF b = -1 THEN gcd := 1; x := 0; y := -1
+    ELSE
+      r := b; IF b # 0 THEN r := a MOD b END;
+      WHILE (b # 0) & (r # 0) DO
+        q := a DIV b; t := x0 - q * x1; x0 := x1; x1 := t; t := y0 - q * y1; y0 := y1; y1 := t;
+        a := b; b := r; r := a MOD b
+      END;
+      IF b # 0 THEN a := b; x0 := x1; y0 := y1 END;
+      IF a < 0 THEN a := -a; x0 := -x0; y0 := -y0 END;
+      gcd := a; x := x0; y := y0
+    END
+  END
+RETURN status
+END ExtendedGCD;
+
+(* ---- Remainders ---- *)
+
+(** a b MOD m, for m > 0. A modulus below 1 traps, here and below, as MOD does for 0. *)
+PROCEDURE MulMod*(a, b, m: INTEGER): INTEGER;
+VAR r: INTEGER; q, t: UINT64;
+BEGIN
+  ASSERT(m > 0); a := a MOD m; b := b MOD m;
+  IF (a < 2147483648) & (b < 2147483648) THEN r := a * b MOD m
+  ELSE R.Shorten(SYSTEM.MULHI64(Word(a), Word(b)), SYSTEM.MUL64(Word(a), Word(b)), Word(m), q, t); r := Whole(t)
+  END
+RETURN r
+END MulMod;
+
+(** (a + b) MOD m. *)
+PROCEDURE AddMod*(a, b, m: INTEGER): INTEGER;
+VAR r: INTEGER;
+BEGIN
+  ASSERT(m > 0); a := a MOD m; b := b MOD m;
+  IF a >= m - b THEN r := a - (m - b) ELSE r := a + b END
+RETURN r
+END AddMod;
+
+(** base^exponent MOD m, for exponent >= 0. A negative exponent traps: see InverseMod. *)
+PROCEDURE PowerMod*(base, exponent, m: INTEGER): INTEGER;
+VAR r: INTEGER; f: R.Field;
+BEGIN
+  ASSERT((m > 0) & (exponent >= 0)); base := base MOD m;
+  IF ODD(m) THEN R.SetUp(m, f); r := Whole(R.Times(R.Raise(R.Times(Word(base), f.square, f), exponent, f), Word(1), f))
+  ELSE
+    r := 1 MOD m;
+    WHILE exponent > 0 DO IF ODD(exponent) THEN r := MulMod(r, base, m) END; base := MulMod(base, base, m); exponent := exponent DIV 2 END
+  END
+RETURN r
+END PowerMod;
+
+(** The x with a x MOD m = 1 MOD m. Undefined if a and m have a divisor in common. *)
+PROCEDURE InverseMod*(a, m: INTEGER; VAR inverse: INTEGER): INTEGER;
+VAR status, g, x, y: INTEGER;
+BEGIN
+  IF m < 1 THEN status := N.InvalidRange
+  ELSE
+    status := ExtendedGCD(a MOD m, m, g, x, y);
+    IF g = 1 THEN inverse := x MOD m ELSE status := N.Undefined END
+  END
+RETURN status
+END InverseMod;
+
+(** The least x >= 0 with x MOD moduli[i] = remainders[i] MOD moduli[i] for i < count. x is
+   unique up to multiples of modulus, the least common multiple of all. The moduli may
+   have divisors in common. If no x exists it gives Undefined, whatever the order and the size of the
+   moduli. TooLarge says that there is an x, but modulus does not fit into an INTEGER: then every pair
+   was compared, which takes a while for thousands of moduli. *)
+PROCEDURE ChineseRemainder*(remainders, moduli: ARRAY OF INTEGER; count: INTEGER; VAR x, modulus: INTEGER): INTEGER;
+VAR status, i, j, r, m, n, g, d, t, y, all: INTEGER;
+BEGIN
+  status := N.Ok; r := 0; m := 1; i := 0;
+  IF (count < 0) OR (count > LEN(remainders)) OR (count > LEN(moduli)) THEN status := N.InvalidRange ELSIF count = 0 THEN status := N.TooFew END;
+  IF status = N.Ok THEN FOR j := 0 TO count - 1 DO IF moduli[j] < 1 THEN status := N.InvalidRange END END END;
+  WHILE (status = N.Ok) & (i < count) DO
+    n := moduli[i]; status := ExtendedGCD(m, n, g, t, y); d := remainders[i] MOD n - r;
+    IF d MOD g # 0 THEN status := N.Undefined
+    ELSE
+      status := LCM(m, n, all);
+      IF status = N.Ok THEN r := r + m * MulMod(d DIV g, t, n DIV g); m := all; INC(i) END
+    END
+  END;
+  IF status = N.TooLarge THEN      (* there is an x if and only if each two of the remainders agree *)
+    FOR i := 1 TO count - 1 DO FOR j := 0 TO i - 1 DO
+      IF (remainders[i] MOD moduli[i] - remainders[j] MOD moduli[j]) MOD GCD(moduli[i], moduli[j]) # 0 THEN status := N.Undefined END
+    END END
+  END;
+  IF status = N.Ok THEN x := r; modulus := m END
+RETURN status
+END ChineseRemainder;
+
+(** The symbol of Jacobi (a / n), that is of Legendre for a prime n: 1 if a is a square
+   modulo n, -1 if not, 0 if they have a divisor in common. Kronecker's extension serves
+   an even or negative n. *)
+PROCEDURE Jacobi*(a, n: INTEGER): INTEGER;
+VAR r, t: INTEGER;
+BEGIN
+  r := 1;
+  IF n = 0 THEN r := ORD((a = 1) OR (a = -1))
+  ELSIF ~ODD(a) & ~ODD(n) THEN r := 0
+  ELSE
+    WHILE ~ODD(n) DO n := n DIV 2; IF (a MOD 8 = 3) OR (a MOD 8 = 5) THEN r := -r END END;
+    IF n < 0 THEN n := -n; IF a < 0 THEN r := -r END END;
+    a := a MOD n;
+    WHILE a # 0 DO
+      WHILE ~ODD(a) DO a := a DIV 2; IF (n MOD 8 = 3) OR (n MOD 8 = 5) THEN r := -r END END;
+      IF (a MOD 4 = 3) & (n MOD 4 = 3) THEN r := -r END;
+      t := n MOD a; n := a; a := t
+    END;
+    IF n # 1 THEN r := 0 END
+  END
+RETURN r
+END Jacobi;
+
+(* ---- Primes ---- *)
+
+(* Whether n passes for a prime to this base, by the test of Miller and Rabin. *)
+PROCEDURE Passes(base: INTEGER; f: R.Field; odd, twos: INTEGER): BOOLEAN;
+VAR x, minus: UINT64; i: INTEGER; yes: BOOLEAN;
+BEGIN
+  minus := SYSTEM.SUB64(f.n, f.one); x := R.Raise(R.Times(Word(base), f.square, f), odd, f); yes := (x = f.one) OR (x = minus); i := 1;
+  WHILE ~yes & (i < twos) DO x := R.Times(x, x, f); yes := x = minus; INC(i) END
+RETURN yes
+END Passes;
+
+(** Certain for every INTEGER, not only probable: no composite below 3.18e23 passes for a
+   prime to all of the first 12 primes (Sorenson and Webster, 2015). *)
+PROCEDURE IsPrime*(n: INTEGER): BOOLEAN;
+VAR p, k, odd, twos: INTEGER; f: R.Field; yes: BOOLEAN; small: ARRAY 12 OF INTEGER;  (* LIMITS.md#bases-of-a-prime-test *)
+BEGIN
+  small[0] := 2; small[1] := 3; small[2] := 5; small[3] := 7; small[4] := 11; small[5] := 13;
+  small[6] := 17; small[7] := 19; small[8] := 23; small[9] := 29; small[10] := 31; small[11] := 37;
+  yes := n >= 2; k := 0;  (* LIMITS.md#facts-of-mathematics *)
+  WHILE yes & (k < 12) DO      (* LIMITS.md#bases-of-a-prime-test *)
+    p := small[k]; INC(k); IF n MOD p = 0 THEN yes := n = p; k := 13 END
+  END;
+  IF yes & (k = 12) & (n >= 1681) THEN      (* LIMITS.md#bases-of-a-prime-test *)
+    odd := n - 1; twos := 0; WHILE ~ODD(odd) DO odd := odd DIV 2; INC(twos) END;
+    R.SetUp(n, f); k := 0; WHILE yes & (k < 12) DO yes := Passes(small[k], f, odd, twos); INC(k) END      (* LIMITS.md#bases-of-a-prime-test *)
+  END
+RETURN yes
+END IsPrime;
+
+(** The least prime above n. TooLarge above the last one, 2^63 - 25. *)
+PROCEDURE NextPrime*(n: INTEGER; VAR prime: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := N.Ok;
+  IF n < 2 THEN prime := 2  (* LIMITS.md#facts-of-mathematics *)
+  ELSE
+    n := n - 1 + n MOD 2;      (* odd, and the step of 2 leads above the old n *)
+    REPEAT IF n > MaxInteger - 2 THEN status := N.TooLarge ELSE n := n + 2 END UNTIL (status # N.Ok) OR IsPrime(n);
+    IF status = N.Ok THEN prime := n END
+  END
+RETURN status
+END NextPrime;
+
+(** The greatest prime below n. Undefined for n up to 2. *)
+PROCEDURE PreviousPrime*(n: INTEGER; VAR prime: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := N.Ok;
+  IF n <= 2 THEN status := N.Undefined  (* LIMITS.md#facts-of-mathematics *)
+  ELSIF n = 3 THEN prime := 2
+  ELSE
+    n := n - 1 - n MOD 2;      (* the next odd number below *)
+    WHILE ~IsPrime(n) DO n := n - 2 END; prime := n
+  END
+RETURN status
+END PreviousPrime;
+
+(** base^exponent. 0^0 is 1. A negative exponent gives InvalidRange. *)
+PROCEDURE Power*(base, exponent: INTEGER; VAR power: INTEGER): INTEGER;
+VAR status, r: INTEGER; fits: BOOLEAN;
+BEGIN
+  IF exponent < 0 THEN status := N.InvalidRange
+  ELSE
+    r := 1; fits := TRUE; status := N.Ok;
+    IF (base >= -1) & (base <= 1) THEN IF exponent > 0 THEN r := base; IF ~ODD(exponent) THEN r := base * base END END
+    ELSE WHILE fits & (exponent > 0) DO fits := Math.Multiply(r, base, r); DEC(exponent) END
+    END;
+    IF fits THEN power := r ELSE status := N.TooLarge END
+  END
+RETURN status
+END Power;
+
+(** The greatest root with root^degree <= n, exactly. For a negative n the degree must
+   be odd. *)
+PROCEDURE Root*(n, degree: INTEGER; VAR root: INTEGER): INTEGER;
+VAR status, low, high, m, p: INTEGER;
+BEGIN
+  IF (degree < 1) OR (n < 0) & ~ODD(degree) THEN status := N.InvalidRange
+  ELSE
+    status := N.Ok;
+    IF degree = 1 THEN root := n
+    ELSE      (* low^degree <= n < high^degree *)
+      IF n < 0 THEN low := -2097152; high := 0 ELSE low := 0; high := 3037000500 END;
+      WHILE high - low > 1 DO
+        m := low + (high - low) DIV 2;
+        IF Power(m, degree, p) = N.Ok THEN IF p <= n THEN low := m ELSE high := m END
+        ELSIF m < 0 THEN low := m
+        ELSE high := m
+        END
+      END;
+      root := low
+    END
+  END
+RETURN status
+END Root;
+
+(** prime[i] tells whether from + i is a prime, for the whole array. Much faster than
+   IsPrime for many numbers in a row. from is at least 0 and the end at most MaxInteger. *)
+PROCEDURE Sieve*(from: INTEGER; VAR prime: ARRAY OF BOOLEAN): INTEGER;
+CONST Dear = 512;      (* about so many divisors cost as much as one call of IsPrime. LIMITS.md#two-ways-to-the-same-result *)
+VAR status, i, d, root: INTEGER;
+BEGIN
+  status := N.InvalidRange;
+  IF (from >= 0) & (from <= MaxInteger - (LEN(prime) - 1)) THEN
+    status := Root(from + (LEN(prime) - 1), 2, root);
+    IF root DIV Dear > LEN(prime) THEN FOR i := 0 TO LEN(prime) - 1 DO prime[i] := IsPrime(from + i) END
+    ELSE
+      FOR i := 0 TO LEN(prime) - 1 DO prime[i] := ODD(from + i) & (from + i > 1) OR (from + i = 2) END;
+      FOR d := 3 TO root BY 2 DO
+        (* i is where the first odd multiple of d stands that is at least d * d *)
+        IF d * d >= from THEN i := d * d - from ELSE i := (d - from MOD d) MOD d; IF ~ODD(from MOD 2 + i) THEN i := i + d END END;
+        WHILE i < LEN(prime) DO prime[i] := FALSE; i := i + 2 * d END
+      END
+    END
+  END
+RETURN status
+END Sieve;
+
+(* ---- Factors ---- *)
+
+(* A divisor of the odd composite n other than 1 and n, by Pollard's rho in the form of
+   Brent. The steps are fixed, so the time is the same on every run. *)
+PROCEDURE Split(n: INTEGER): INTEGER;
+VAR f: R.Field; x, y, back, product, c: UINT64; g, r, i, k, seed: INTEGER;
+
+  PROCEDURE Step(y: UINT64): UINT64;
+  BEGIN
+    y := SYSTEM.ADD64(R.Times(y, y, f), c); IF y >= f.n THEN y := SYSTEM.SUB64(y, f.n) END
+  RETURN y
+  END Step;
+
+  PROCEDURE Gap(a, b: UINT64): UINT64;
+  BEGIN IF a < b THEN a := SYSTEM.SUB64(b, a) ELSE a := SYSTEM.SUB64(a, b) END RETURN a END Gap;
+
+BEGIN
+  R.SetUp(n, f); seed := 0;
+  REPEAT
+    INC(seed); c := Word(seed); y := Word(2); product := f.one; g := 1; r := 1;
+    REPEAT
+      x := y; FOR i := 1 TO r DO y := Step(y) END; k := 0;
+      REPEAT
+        back := y;
+        FOR i := 1 TO Math.Min(128, r - k) DO y := Step(y); product := R.Times(product, Gap(x, y), f) END;  (* LIMITS.md#two-ways-to-the-same-result *)
+        g := GCD(Whole(product), n); k := k + 128
+      UNTIL (k >= r) OR (g # 1);
+      r := 2 * r
+    UNTIL g # 1;
+    IF g = n THEN      (* both factors at once: go over the last steps one by one *)
+      REPEAT back := Step(back); g := GCD(Whole(Gap(x, back)), n) UNTIL g # 1
+    END
+  UNTIL g # n
+RETURN g
+END Split;
+
+(* Put the primes of n, which has no factor below 100, into f. *)
+PROCEDURE Collect(n: INTEGER; VAR f: Factors);
+VAR d, i, j: INTEGER;
+BEGIN
+  IF n > 1 THEN
+    IF IsPrime(n) THEN
+      i := 0; WHILE (i < f.count) & (f.prime[i] < n) DO INC(i) END;
+      IF (i = f.count) OR (f.prime[i] # n) THEN
+        FOR j := f.count TO i + 1 BY -1 DO f.prime[j] := f.prime[j - 1]; f.power[j] := f.power[j - 1] END;
+        f.prime[i] := n; f.power[i] := 0; INC(f.count)
+      END;
+      INC(f.power[i])
+    ELSE d := Split(n); Collect(d, f); Collect(n DIV d, f)
+    END
+  END
+END Collect;
+
+(** The prime factors of n, for n >= 1. 1 has none. The hardest, products of two primes
+   near 3e9, take longest. *)
+PROCEDURE Factor*(n: INTEGER; VAR factors: Factors): INTEGER;
+VAR status, d: INTEGER; f: Factors;
+BEGIN
+  IF n < 1 THEN status := N.InvalidRange
+  ELSE
+    d := 2;
+    WHILE d < 100 DO  (* LIMITS.md#two-ways-to-the-same-result *)
+      IF n MOD d = 0 THEN
+        f.prime[f.count] := d; REPEAT INC(f.power[f.count]); n := n DIV d UNTIL n MOD d # 0; INC(f.count)
+      END;
+      INC(d)
+    END;
+    Collect(n, f); factors := f; status := N.Ok
+  END
+RETURN status
+END Factor;
+
+(** How many of 1 to n have no divisor in common with n: Euler's phi. 0 for n < 1. *)
+PROCEDURE Totient*(n: INTEGER): INTEGER;
+VAR f: Factors; i, r: INTEGER;
+BEGIN
+  r := 0;
+  IF Factor(n, f) = N.Ok THEN r := n; FOR i := 0 TO f.count - 1 DO r := r DIV f.prime[i] * (f.prime[i] - 1) END END
+RETURN r
+END Totient;
+
+(** 1 or -1 for an even or odd number of different primes, 0 if a square divides n or
+   n < 1: the function of Moebius. *)
+PROCEDURE Moebius*(n: INTEGER): INTEGER;
+VAR f: Factors; i, r: INTEGER;
+BEGIN
+  r := 0;
+  IF Factor(n, f) = N.Ok THEN r := 1; FOR i := 0 TO f.count - 1 DO IF f.power[i] = 1 THEN r := -r ELSE r := 0 END END END
+RETURN r
+END Moebius;
+
+(** How many numbers divide n, 1 and n among them. 0 for n < 1. Never above 103680. *)
+PROCEDURE DivisorCount*(n: INTEGER): INTEGER;
+VAR f: Factors; i, r: INTEGER;
+BEGIN
+  r := 0;
+  IF Factor(n, f) = N.Ok THEN r := 1; FOR i := 0 TO f.count - 1 DO r := r * (f.power[i] + 1) END END
+RETURN r
+END DivisorCount;
+
+(** The sum of all divisors, 1 and n among them. *)
+PROCEDURE DivisorSum*(n: INTEGER; VAR sum: INTEGER): INTEGER;
+VAR f: Factors; i, j, r, t, status: INTEGER; fits: BOOLEAN;
+BEGIN
+  status := Factor(n, f);
+  IF status = N.Ok THEN
+    r := 1; fits := TRUE;
+    FOR i := 0 TO f.count - 1 DO
+      t := 1; FOR j := 1 TO f.power[i] DO fits := fits & Math.Multiply(t, f.prime[i], t) & Math.Add(t, 1, t) END;
+      fits := fits & Math.Multiply(r, t, r)
+    END;
+    IF fits THEN sum := r ELSE status := N.TooLarge END
+  END
+RETURN status
+END DivisorSum;
+
+(** All divisors of n in rising order, and how many. *)
+PROCEDURE Divisors*(n: INTEGER; VAR divisors: ARRAY OF INTEGER; VAR count: INTEGER): INTEGER;
+VAR f: Factors; status, i, j, k, m, q, all: INTEGER;
+
+  PROCEDURE Sink(i, count: INTEGER);
+  VAR j, v: INTEGER;
+  BEGIN
+    v := divisors[i]; j := 2 * i + 1;
+    WHILE j < count DO
+      IF (j + 1 < count) & (divisors[j + 1] > divisors[j]) THEN INC(j) END;
+      IF divisors[j] > v THEN divisors[i] := divisors[j]; i := j; j := 2 * i + 1 ELSE j := count END
+    END;
+    divisors[i] := v
+  END Sink;
+
+BEGIN
+  status := Factor(n, f); all := 1; FOR i := 0 TO f.count - 1 DO all := all * (f.power[i] + 1) END;
+  IF (status = N.Ok) & (all > LEN(divisors)) THEN status := N.NoSpace END;
+  IF status = N.Ok THEN
+    divisors[0] := 1; m := 1;
+    FOR i := 0 TO f.count - 1 DO
+      q := 1; k := m;
+      FOR j := 1 TO f.power[i] DO q := q * f.prime[i]; FOR all := 0 TO m - 1 DO divisors[k] := divisors[all] * q; INC(k) END END;
+      m := k
+    END;
+    FOR i := m DIV 2 - 1 TO 0 BY -1 DO Sink(i, m) END;
+    FOR i := m - 1 TO 1 BY -1 DO q := divisors[0]; divisors[0] := divisors[i]; divisors[i] := q; Sink(0, i) END;
+    count := m
+  END
+RETURN status
+END Divisors;
+
+(* ---- Squares and counts ---- *)
+
+(** Whether n is the square of a whole number. *)
+PROCEDURE IsSquare*(n: INTEGER): BOOLEAN;
+VAR r: INTEGER;
+BEGIN RETURN (Root(n, 2, r) = N.Ok) & (r * r = n) END IsSquare;
+
+(** The product of 1 to n, for n >= 0. 20 is the last that fits. *)
+PROCEDURE Factorial*(n: INTEGER; VAR factorial: INTEGER): INTEGER;
+VAR status, i, r: INTEGER;
+BEGIN
+  IF n < 0 THEN status := N.InvalidRange
+  ELSIF n > 20 THEN status := N.TooLarge      (* LIMITS.md#what-an-integer-holds *)
+  ELSE r := 1; FOR i := 2 TO n DO r := r * i END; factorial := r; status := N.Ok
+  END
+RETURN status
+END Factorial;
+
+(** How many ways there are to choose k of n, for n >= 0. 0 if k < 0 or k > n. *)
+PROCEDURE Binomial*(n, k: INTEGER; VAR ways: INTEGER): INTEGER;
+VAR status, i, r, g: INTEGER; fits: BOOLEAN;
+BEGIN
+  IF n < 0 THEN status := N.InvalidRange
+  ELSIF (k < 0) OR (k > n) THEN ways := 0; status := N.Ok
+  ELSE
+    IF k > n - k THEN k := n - k END; r := 1; i := 1; fits := TRUE; status := N.Ok;
+    WHILE fits & (i <= k) DO      (* r is C(n - k + i, i), and rises *)
+      g := GCD(r, i); fits := Math.Multiply(r DIV g, (n - k + i) DIV (i DIV g), r); INC(i)
+    END;
+    IF fits THEN ways := r ELSE status := N.TooLarge END
+  END
+RETURN status
+END Binomial;
+
+END Numbers.Integers.
